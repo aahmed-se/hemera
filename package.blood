@@ -1,10 +1,10 @@
 Package {
     name: "hemera"
-    version: "0.8.0"
+    version: "0.9.0"
     entry: "hemera.demo.main"
     toolchain: "0.0.22"
     ffi: Ffi {
-        symbols: ["hm_*", "cblas_sgemm", "@indirect",
+        symbols: ["hm_*", "cblas_sgemm", "vvexpf", "@indirect",
             "MTLCreateSystemDefaultDevice",
             "MPSSupportsMTLDevice",
             "objc_autoreleasePoolPush",

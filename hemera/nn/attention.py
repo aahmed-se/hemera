@@ -54,7 +54,7 @@ def _attention_weights(q, k, is_causal, key_padding_mask=None):
 
 def scaled_dot_product_attention(query, key, value, *, is_causal=False, key_padding_mask=None,
                                  implementation="streaming"):
-    """Stream one score row at a time, or use 'dense' for comparison."""
+    """Stream bounded blocks of score rows, or use 'dense' for comparison."""
     if min(query.ndim, key.ndim, value.ndim) < 2:
         raise ValueError("Expected query, key and value sequences")
     if query.shape[-1] != key.shape[-1] or key.shape[-2] != value.shape[-2]:

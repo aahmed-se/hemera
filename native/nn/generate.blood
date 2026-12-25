@@ -1,0 +1,127 @@
+namespace hemera
+
+// Greedy decoding owns a short-lived cache, never shared across calls or
+// model updates. Each KV head has a contiguous [capacity, head_width] panel.
+priv struct DecodeCache { keys: Matrix, values: Matrix }
+
+priv fn project_rows(x: Matrix, t: Tape, weight: Tensor) -> Matrix needs { Compute } fails { Error } {
+    if t.dims(weight)?.len() != 2 { fail Error.Shape }
+    Compute.gemm(x, t.nodes[weight.id].value, Gemm { tb: true })?
+}
+
+priv fn cached_attention(t: Tape, p: [Tensor], h: Matrix, cfg: DecoderConfig, mut cache: DecodeCache,
+        table: Matrix, start: u64, last: bool) -> Matrix needs { Compute } fails { Error } {
+    let d = cfg.width / cfg.heads
+    let length = start + h.dims[0]
+    let keys = project_rows(h, t, p[1])?
+    let values = project_rows(h, t, p[2])?
+    let kv = cfg.kv_heads * d
+    if keys.dims[1] != kv || values.dims[1] != kv { fail Error.Shape }
+    pack_heads(mut cache.keys.data.view_of_mut(), keys.data, cfg.kv_heads, table, start, start, true)
+    pack_heads(mut cache.values.data.view_of_mut(), values.data, cfg.kv_heads, table, start, start, false)
+
+    // Subsequent layers need the whole prefix. In the last block only the
+    // last query can influence the next token, even during prefill.
+    let rows = if last { 1u64 } else { h.dims[0] }
+    let queries = if last && h.dims[0] > 1 {
+        let tail = panel(h.data, h.data.len() - cfg.width, 1, cfg.width)?
+        project_rows(tail, t, p[0])?
+    } else { project_rows(h, t, p[0])? }
+    if queries.dims[1] != cfg.width { fail Error.Shape }
+    let q = zeros([cfg.kv_heads, cfg.heads / cfg.kv_heads, rows, d])?
+    pack_heads(mut q.data.view_of_mut(), queries.data, cfg.heads, table, length - rows, 0, true)
+    let spec = AttentionSpec { value: 0, padding: 0, use_mask: false, causal: rows > 1 }
+    let plan = attention_plan(q, cache.keys, cache.values, q, spec)?
+    let (data, _, _) = attention_pass(q, cache.keys, cache.values, q, spec, plan, [], [],
+        t.blocked_attention, length)?
+    let merged = if rows == 1 {
+        Matrix { dims: [rows, cfg.width], data: move data }
+    } else {
+        let Matrix { data: packed, .. } = swap_axes([1, cfg.heads, rows, d], data, 1, 2)?
+        Matrix { dims: [rows, cfg.width], data: move packed }
+    }
+    project_rows(merged, t, p[3])?
+}
+
+priv fn next_id(t: Tape, cfg: DecoderConfig, params: [Tensor], tokens: [f32], start: u64,
+        table: Matrix, mut cache: [DecodeCache]) -> u64 needs { Compute } fails { Error } {
+    let embedding = t.nodes[params[0].id].value
+    let x = zeros([tokens.len(), cfg.width])?
+    for i in 0..tokens.len() {
+        let offset = tokens[i].to_u64() * cfg.width
+        for j in 0..cfg.width { x.data[i * cfg.width + j] = embedding.data[offset + j] }
+    }
+    for layer in 0..cfg.layers {
+        let p = params[1 + 9 * layer..10 + 9 * layer]
+        let h = weighted_rms(x, t.nodes[p[0].id].value)?
+        let attn = cached_attention(t, p[1..5], h, cfg, mut cache[layer], table, start, layer + 1 == cfg.layers)?
+        if attn.dims[1] != cfg.width { fail Error.Shape }
+        let skip = x.data.len() - attn.data.len()
+        for i in 0..attn.data.len() { attn.data[i] += x.data[skip + i] }
+        let y = weighted_rms(attn, t.nodes[p[5].id].value)?
+        let gate = project_rows(y, t, p[6])?
+        let up = project_rows(y, t, p[7])?
+        let hidden = gated_product(gate, up)?
+        let down = project_rows(hidden, t, p[8])?
+        if !same(down.dims, attn.dims) { fail Error.Shape }
+        for i in 0..down.data.len() { down.data[i] += attn.data[i] }
+        x = move down
+    }
+    let norm = weighted_rms(x, t.nodes[params[params.len() - 1].id].value)?
+    let scores = project_rows(norm, t, params[0])?
+    let best = 0u64
+    for i in 0..scores.data.len() {
+        if !scores.data[i].is_finite() { fail Error.NonfiniteLogits }
+        if scores.data[i] > scores.data[best] { best = i }
+    }
+    best
+}
+
+priv fn greedy_tokens(t: Tape, cfg: DecoderConfig, params: [Tensor], prompt: [f32], steps: u64,
+        eos: u64) -> Vec<u64> needs { Compute } fails { Error } {
+    if prompt.len() == 0 || steps > MAX_ITEMS || t.mixed { fail Error.Shape }
+    let tokens: Vec<f32> = []
+    for id in prompt {
+        if !id.is_finite() || id < 0.0f32 || id >= cfg.vocab_size.to_f32() || std.f32.floor(id) != id {
+            fail Error.Shape
+        }
+        tokens.push(id)
+    }
+    let generated: Vec<u64> = []
+    if steps == 0 { return move generated }
+    let limit = prompt.len() + steps - 1
+    let capacity = if limit < cfg.context_length { limit } else { cfg.context_length }
+    let d = cfg.width / cfg.heads
+    let _ = size(capacity, cfg.width)?
+    let table = rotation_table(capacity, d, cfg.rope_base)?
+    let cache: Vec<DecodeCache> = []
+    for i in 0..cfg.layers {
+        let keys = zeros([cfg.kv_heads, 1, capacity, d])?
+        let values = zeros([cfg.kv_heads, 1, capacity, d])?
+        cache.push(DecodeCache { keys: move keys, values: move values })
+    }
+    for step in 0..steps {
+        // Removing a token changes positions and every deeper hidden state.
+        // Rebuild the entire visible window on each slide.
+        let append = step > 0 && tokens.len() <= capacity
+        let first = if append { tokens.len() - 1 }
+            else if tokens.len() > capacity { tokens.len() - capacity } else { 0u64 }
+        let position = if append { first } else { 0u64 }
+        let id = next_id(t, cfg, params, tokens[first..tokens.len()], position, table, mut cache.view_of_mut())?
+        generated.push(id)
+        if id == eos { break }
+        tokens.push(id.to_f32())
+    }
+    move generated
+}
+
+/// Greedily generate a continuation for a single [1, time] prompt on an FP32
+/// tape. Returns new IDs only, including an optional stop token when emitted.
+pub fn BoundLM.greedy(net: BoundLM, t: Tape, ids: Tensor, steps: u64, eos: Option<u64> = .None)
+        -> Vec<u64> needs { Compute } fails { Error } {
+    if t.dims(ids)?.len() != 2 || t.dims(ids)?[0] != 1 { fail Error.Shape }
+    for p in net.params { let _ = t.dims(p)? }
+    if eos is .Some(id) && id >= net.config.vocab_size { fail Error.Shape }
+    let stop = match eos { .Some(v) => v, .None => net.config.vocab_size }
+    greedy_tokens(t, net.config, net.params, t.values(ids)?, steps, stop)?
+}

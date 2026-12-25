@@ -2,12 +2,24 @@ namespace hemera
 
 pub extern service Apple {
     @target(os = "macos")
+    priv fn exp(@ptr mut dst: [f32], @ptr src: [f32], @ptr count: [i32]) = "vvexpf";
+
+    @target(os = "macos")
     priv fn gemm(order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32,
             @ptr a: [f32], lda: i32, @ptr b: [f32], ldb: i32, beta: f32,
             @ptr mut c: [f32], ldc: i32) = "cblas_sgemm";
 }
 
 pub layer Accelerate: Compute needs { Apple } {
+    fn exp(mut dst: [f32], src: [f32]) fails { Error } {
+        // vForce takes an int32 count.
+        if dst.len() != src.len() || src.len() > MAX_ITEMS { fail Error.Shape }
+        if src.len() == 0 { return }
+        if std.os.target() is .MacOs {
+            Apple.exp(mut dst, src, [src.len().to_i32()])
+        } else { fail Error.BackendUnavailable }
+    }
+
     fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
         let ta = options.ta
         let tb = options.tb
@@ -22,12 +34,30 @@ pub layer Accelerate: Compute needs { Apple } {
 
 priv fn accelerated_product(a: Matrix, b: Matrix, ta: bool, tb: bool) -> Matrix needs { Apple } fails { Error } {
     if std.os.target() is .MacOs {
+        let trans_a: i32 = if ta { 112 } else { 111 }
+        let trans_b: i32 = if tb { 112 } else { 111 }
+        // Attention panels and shared projections have a single right
+        // matrix. No broadcast strides are needed for these products.
+        let rank = a.dims.len()
+        if rank >= 2 && b.dims.len() == 2 && (!ta || rank == 2) {
+            let k = if ta { a.dims[0] } else { a.dims[rank - 1] }
+            let inner = if tb { b.dims[1] } else { b.dims[0] }
+            if k != inner { fail Error.Shape }
+            let n = if tb { b.dims[0] } else { b.dims[1] }
+            let dims = a.dims.clone()
+            if ta { dims[0] = a.dims[1] }
+            dims[rank - 1] = n
+            let result = zeros(move dims)?
+            let rows = a.data.len() / k
+            Apple.gemm(101, trans_a, trans_b, rows.to_i32(), n.to_i32(), k.to_i32(), 1.0f32,
+                a.data, a.dims[rank - 1].to_i32(), b.data, b.dims[1].to_i32(),
+                0.0f32, mut result.data.view_of_mut(), n.to_i32())
+            return move result
+        }
         let p = product(a, b, ta, tb)?
         let result = product_output(p)?
         let lda = if ta { p.m } else { p.k }
         let ldb = if tb { p.k } else { p.n }
-        let trans_a: i32 = if ta { 112 } else { 111 }
-        let trans_b: i32 = if tb { 112 } else { 111 }
         for i in 0..count(p.batch)? {
             let x = project(p.batch, p.left, i) * p.m * p.k
             let y = project(p.batch, p.right, i) * p.k * p.n
@@ -40,4 +70,21 @@ priv fn accelerated_product(a: Matrix, b: Matrix, ta: bool, tb: bool) -> Matrix 
         return move result
     }
     fail Error.BackendUnavailable
+}
+
+// Eager dense CPU matmul can borrow the two leaf buffers for the duration
+// of a synchronous call. No packing, tape nodes or intermediate output.
+@export("hm_mm_accelerate")
+pub fn direct_matmul(a: [f32], b: [f32], mut result: [f32], m: u64, k: u64, n: u64) -> i32 {
+    if m == 0 || k == 0 || n == 0 || m > MAX_ITEMS || k > MAX_ITEMS || n > MAX_ITEMS ||
+            a.len() != m * k || b.len() != k * n || result.len() != m * n ||
+            a.len() > MAX_ITEMS || b.len() > MAX_ITEMS || result.len() > MAX_ITEMS { return 1 }
+    if std.os.target() is .MacOs {
+        provide { Apple } {
+            Apple.gemm(101, 111, 111, m.to_i32(), n.to_i32(), k.to_i32(), 1.0f32,
+                a, k.to_i32(), b, n.to_i32(), 0.0f32, mut result, n.to_i32())
+        }
+        return 0
+    }
+    6
 }

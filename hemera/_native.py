@@ -25,6 +25,8 @@ for _key, _signature in {
     "hm_adamw": _fs * 4 + [_u, _f, _f, _f, _f, _f],
     "hm_weighted_mean": _fs + [ct.POINTER(ct.c_double), _n] + _fs,
     "hm_dropout_mask": _fs + [_f, _u],
+    "hm_mm_accelerate": _fs * 3 + [_u, _u, _u],
+    "hm_accumulate": _fs * 2,
     "hm_clip": _fs + [_f, ct.POINTER(ct.c_double), _n],
     "hm_adam": _fs * 4 + [_u, _f, _f, _f, _f],
     "blood_last_trap_code": [], "blood_thread_enter": [], "blood_thread_leave": [],
@@ -39,6 +41,7 @@ _lib.blood_last_trap_msg.restype = ct.c_char_p
 _ERRORS = {
     1: "incompatible shape or buffer length", 2: "tensor exceeds 16,777,216 elements",
     3: "unrelated tape", 4: "missing gradient", 5: "loss must have one element",
+    11: "Nonfinite generation logits",
     10: "nonfinite value or FP16 overflow in matrix input",
     6: "backend unavailable", 7: "invalid graph", 8: "invalid optimizer configuration",
 }
@@ -68,7 +71,9 @@ def _slice(buf):
     kind = _f if buf.typecode == "f" else _u
     if buf.itemsize != ct.sizeof(kind):
         raise RuntimeError("Unsupported scalar width")
-    return ((kind * len(buf)).from_buffer(buf) if buf else None, len(buf))
+    # A view of element zero pins the whole array for the synchronous call.
+    # ctypes passes it by reference for the typed pointer argument.
+    return (kind.from_buffer(buf) if buf else None, len(buf))
 
 
 def _checked(fn, *args):
@@ -77,8 +82,11 @@ def _checked(fn, *args):
         raise ValueError(_ERRORS.get(code, f"Blood error {code}"))
 
 
+_ZERO = array("f", [0])
+
+
 def zeros(n):
-    return array("f", [0]) * n
+    return _ZERO * n
 
 
 def evaluate(program, inputs, count, backward, backend, seed=None, residents=()):
@@ -157,3 +165,13 @@ def pack_half(data):
     packed = array("H", [0]) * (len(data) + len(data) % 2)
     _checked(_lib.hm_pack_half, *_slice(data), (ct.c_uint16 * len(packed)).from_buffer(packed), len(packed))
     return packed
+
+
+def accumulate(grad, delta):
+    _checked(_lib.hm_accumulate, *_slice(grad), *_slice(delta))
+
+
+def mm_accelerate(a, b, m, k, n):
+    result = zeros(m * n)
+    _checked(_lib.hm_mm_accelerate, *_slice(a), *_slice(b), *_slice(result), m, k, n)
+    return result

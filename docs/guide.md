@@ -9,7 +9,7 @@ On Apple Silicon with macOS 15 or later and a native Python 3.15+ interpreter, r
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --no-index ./hemera_blood-0.8.0-py315-none-macosx_15_0_arm64.whl
+python -m pip install --no-index ./hemera_blood-0.9.0-py315-none-macosx_15_0_arm64.whl
 python -c 'import hemera as hm; print(hm.__version__, hm.available_backends())'
 ```
 
@@ -108,7 +108,9 @@ with hm.no_grad():
 
 Check `hm.available_backends()` and put evaluation inside `with hm.backend("metal"):` or `with hm.backend("accelerate"):`. The default is `"reference"`. Backend selection is local to the execution context. Unsupported backends raise a clear error.
 
-On compatible Macs, [Metal Performance Shaders](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication) runs the forward and backward matrix products on the GPU, including decoder projections. The Python training graph reuses Metal buffers for linear weights between updates. Other inputs and outputs cross the host boundary synchronously. Streaming attention, normalization, reductions and AdamW run on the CPU. Accelerate uses CPU BLAS. See [execution](execution.md) for FP16, persistent buffers and parallel workers.
+On compatible Macs, [Metal Performance Shaders](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication) runs the forward and backward matrix products on the GPU, including decoder projections. The Python training graph reuses Metal buffers for linear weights between updates. Other inputs and outputs cross the host boundary synchronously. Streaming attention, normalization, reductions and AdamW run on the CPU. Accelerate uses CPU BLAS and vForce. In FP32 the built-in tied decoder can send the complete model to the Blood tape in one graph instruction on either CPU backend. The tape still tracks each parameter, records dropout seeds and supports repeated backward calls. Padding masks, untied heads, autocast and customized layers use the ordinary module path. See the [CPU benchmarks](../benchmarks/) for timing and numerical checks.
+
+When updating an existing checkout, run `make inplace` to refresh the shared library. Custom native `Compute` layers now supply `exp(mut dst: [f32], src: [f32]) fails { Error }` in addition to `gemm`. Each destination element is the exponential of the corresponding input element. See [execution](execution.md) for FP16, persistent buffers and parallel workers.
 
 ## Data, checkpoints and image models
 

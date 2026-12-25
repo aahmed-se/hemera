@@ -18,6 +18,7 @@ _LIMIT = 16_777_216
 _ADD, _SUB, _MUL, _DIV, _MM, _T, _RELU, _TANH, _SIGMOID, _EXP, _LOG, _SUM, _MEAN, _SUM_DIM, _MEAN_DIM, _LOGSM, _CE, _RESHAPE, _BCE = range(1, 20)
 _UNFOLD, _MAXPOOL, _AVGPOOL, _SWAP, _RSQRT, _CAUSAL, _GATHER = range(20, 27)
 _ROPE, _MASK_KEYS, _TOKEN_LOSS, _ATTENTION, _MM16 = range(27, 32)
+_DECODER, _GREEDY = 34, 35
 
 
 def available_backends():
@@ -162,6 +163,10 @@ def _run(root, backward=False, seed=None, only=None):
                     from .webgpu import _weight_buffer
                 residents.append(_weight_buffer(parents[1], node.op == _MM16))
                 plan.extend((33 if node.op == _MM16 else 32, src, indices[parents[1]]))
+            elif node.op in (_DECODER, _GREEDY):
+                plan.extend((node.op, src, len(parents) - 1, *node.axis[:4]))
+                plan.extend(indices[p] for p in parents[1:])
+                plan.extend(node.axis[4:])
             elif node.op == _ATTENTION:
                 refs = [indices[p] for p in node.parents]
                 plan.extend((_ATTENTION, *refs[:3], refs[3] + 1 if len(refs) == 4 else 0, node.axis))
@@ -188,9 +193,7 @@ def _run(root, backward=False, seed=None, only=None):
         if leaf.grad is None:
             leaf.grad = delta
         else:
-            # Accumulate across backward calls with the same f32 kernel.
-            code = array("Q", [0, 1, len(delta), 0, 1, len(delta), _ADD, 0, 1])
-            leaf.grad, _ = native.evaluate(code, leaf.grad + delta, len(delta), False, "reference")
+            native.accumulate(leaf.grad, delta)
     return out
 
 
@@ -344,12 +347,24 @@ class Tensor[*Dims]:
 
     def matmul(self, other):
         other = _as_tensor(other)
-        if not self.ndim or not other.ndim or self.shape[-1] != other.shape[-min(other.ndim, 2)]:
-            raise ValueError(f"Cannot multiply {self.shape} @ {other.shape}")
-        batch = _broadcast(self.shape[:-2], other.shape[:-2])
-        rows = self.shape[-2:-1]
-        cols = other.shape[-1:] if other.ndim > 1 else ()
-        return _op(_MM16 if _mixed.get() else _MM, _shape(batch + rows + cols), self, other)
+        a, b = self._node, other._node
+        left, right = a.shape, b.shape
+        if not left or not right or left[-1] != right[-2 if len(right) >= 2 else -1]:
+            raise ValueError(f"Cannot multiply {left} @ {right}")
+        if len(right) == 2:
+            # A shared right matrix preserves every leading dimension.
+            # Only the number of output elements needs rechecking.
+            k, n = right
+            shape = left[:-1] + (n,)
+            if math.prod(shape) > _LIMIT:
+                raise ValueError(f"Matrix product exceeds {_LIMIT} elements")
+            if (not _record.get() and not _mixed.get() and get_backend() == "accelerate"
+                    and not a.op and not b.op and len(left) >= 2):
+                return _leaf(shape, native.mm_accelerate(a.values, b.values, len(a.values) // k, k, n))
+        else:
+            batch = _broadcast(left[:-2], right[:-2])
+            shape = _shape(batch + left[-2:-1] + (right[-1:] if len(right) > 1 else ()))
+        return _op(_MM16 if _mixed.get() else _MM, shape, self, other)
 
     __matmul__ = matmul
 

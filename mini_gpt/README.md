@@ -6,7 +6,7 @@ Start with a tiny byte-level decoder, watch it learn the patterns in a text file
 
 From the root of the [Hemera repository](https://github.com/aahmed-se/hemera), run `make mini-gpt` with Blood 0.0.22 and Python 3.15+. This builds Hemera and runs `python3 -m mini_gpt.evaluate`.
 
-If you already installed the Hemera 0.8.0 wheel, put the `mini_gpt/` folder outside the source checkout and run the Python commands from its parent directory.
+If you already installed the Hemera 0.9.0 wheel, put the `mini_gpt/` folder outside the source checkout and run the Python commands from its parent directory.
 
 ```sh
 python3 -m mini_gpt.evaluate

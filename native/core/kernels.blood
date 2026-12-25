@@ -7,17 +7,19 @@ pub struct Gemm {
 }
 
 pub service Compute {
+    fn exp(mut dst: [f32], src: [f32]) fails { Error };
     fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error };
 }
 
 @derive(Copy, Eq, Show)
-pub enum Error { Shape, TooLarge, InvalidTensor, MissingGradient, NonScalar, BackendUnavailable, InvalidProgram, InvalidOptimizer, InvalidCheck, PrecisionOverflow }
+pub enum Error { Shape, TooLarge, InvalidTensor, MissingGradient, NonScalar, BackendUnavailable, InvalidProgram, InvalidOptimizer, InvalidCheck, PrecisionOverflow, NonfiniteLogits }
 
 @derive(Copy, Eq)
 priv enum Op {
     Leaf, Add, Sub, Mul, Div, Matmul, Transpose, Relu, Tanh, Sigmoid, Exp, Log,
     Sum, Mean, SumDim, MeanDim, LogSoftmax, Reshape, Bce,
-    Windowed(Window), Swap { x: u64, y: u64 }, Rsqrt, Causal, Gather, Rope, MaskKeys, TokenLoss, Attention(AttentionSpec), Projection(u64)
+    Windowed(Window), Swap { x: u64, y: u64 }, Rsqrt, Causal, Gather, Rope, MaskKeys, TokenLoss, Attention(AttentionSpec), Projection(u64),
+    WeightedRms, SwiGlu, Heads { kv: u64, groups: u64 }
 }
 
 // Dense row-major storage. GEMM treats leading dimensions as batch axes.
@@ -101,6 +103,15 @@ priv fn project(output: [u64], steps: [u64], flat: u64) -> u64 {
 
 priv fn binary(op: Op, a: Matrix, b: Matrix) -> Matrix fails { Error } {
     let y = zeros(broadcast(a.dims, b.dims)?)?
+    // Identical shapes need no coordinate decoding or broadcast strides.
+    if same(a.dims, b.dims) && (op == Op.Add || op == Op.Mul) {
+        if op == Op.Add {
+            for i in 0..y.data.len() { y.data[i] = a.data[i] + b.data[i] }
+        } else {
+            for i in 0..y.data.len() { y.data[i] = a.data[i] * b.data[i] }
+        }
+        return move y
+    }
     let left = strides(a.dims)
     let right = strides(b.dims)
     for i in 0..y.data.len() {
@@ -126,15 +137,21 @@ priv fn sigmoid(x: f32) -> f32 {
     if x >= 0.0f32 { 1.0f32 / (1.0f32 + e) } else { e / (1.0f32 + e) }
 }
 
-priv fn unary(op: Op, a: Matrix) -> Matrix fails { Error } {
+priv fn unary(op: Op, a: Matrix) -> Matrix needs { Compute } fails { Error } {
     let y = zeros(a.dims.clone())?
+    if op == Op.Exp {
+        Compute.exp(mut y.data.view_of_mut(), a.data)?
+        return move y
+    }
+    if op == Op.Sigmoid {
+        gate_sigmoid(mut y.data.view_of_mut(), a.data)?
+        return move y
+    }
     for i in 0..a.data.len() {
         let x = a.data[i]
         y.data[i] = match op {
             .Relu => if x < 0.0f32 { 0.0f32 } else { x }
             .Tanh => std.f32.tanh(x)
-            .Sigmoid => sigmoid(x)
-            .Exp => std.f32.exp(x)
             .Log => std.f32.ln(x)
             .Rsqrt => 1.0f32 / std.f32.sqrt(x)
             _ => fail Error.InvalidProgram
@@ -233,4 +250,9 @@ priv fn rounded(a: Matrix) -> Matrix fails { Error } {
     let data: Vec<f32> = Vec.with_capacity(a.data.len())
     for x in a.data { data.push(std.f16.to_f32(narrow(x)?)) }
     Matrix { dims: a.dims.clone(), data: move data }
+}
+
+priv fn scalar_exp(mut dst: [f32], src: [f32]) fails { Error } {
+    if dst.len() != src.len() { fail Error.Shape }
+    for i in 0..src.len() { dst[i] = std.f32.exp(src[i]) }
 }

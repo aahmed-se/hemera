@@ -2,9 +2,16 @@
 
 | Version | Main additions |
 |---|---|
+| 0.9 | Native greedy decoding with a per-call KV cache, tiled CPU attention, SIMD matrix multiplication, fused decoder operations and reproducible PyTorch benchmarks |
 | 0.8 | Offline mini-GPT starter, row-wise attention with recomputed gradients, FP16 matrix inputs, persistent Metal and WebGPU buffers, Vulkan support for NVIDIA and synchronous data parallelism |
 | 0.7 | Causal decoder, rotary positions, grouped-query attention, RMSNorm, SwiGLU, tied embeddings, byte batches and sampling |
 | 0.6 | AdamW, global gradient clipping, dropout, train/eval modes, padding masks, ignored token targets and reproducible checkpoint resume |
 | 0.5 | Python 3.15 shape contracts, Metal, embeddings and transformer encoders |
 | 0.4 | Convolution, pooling, data loaders and portable checkpoints |
 | 0.1–0.3 | Tensors, autograd, gradient checks, dense layers and optimizers |
+
+## Upgrading to 0.9.0
+
+Install the matching Python wheel, or run `make inplace` after updating the source. The Python wrapper needs two new native exports. Custom Blood `Compute` layers need an `exp` implementation, and exhaustive matches on `Error` need to handle `NonfiniteLogits`.
+
+The built-in FP32 CPU decoder reuses keys and values until the context slides. At that point it rebuilds the visible window. Greedy generation uses the existing Python API. Blood callers can use `BoundLM.greedy`. See the [language model guide](docs/language-models.md) and [benchmark protocol](benchmarks/).

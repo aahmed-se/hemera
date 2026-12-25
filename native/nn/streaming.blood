@@ -30,17 +30,86 @@ priv fn attention_plan(q: Matrix, k: Matrix, v: Matrix, mask: Matrix, spec: Atte
         v_step: strides(v.dims[0..c]), queries: q.dims[a], keys, width, features: v.dims[c + 1] }
 }
 
+// Use contiguous feature vectors. Accumulate dot products in lane order to
+// keep the same reduction order as the scalar path.
+@inline
+priv fn feature_dot(a: [f32], i: u64, b: [f32], j: u64, width: u64) -> f32 {
+    if width == 8 {
+        let lo = std.simd.f32x4.load_slice(a, i) * std.simd.f32x4.load_slice(b, j)
+        let hi = std.simd.f32x4.load_slice(a, i + 4) * std.simd.f32x4.load_slice(b, j + 4)
+        return std.simd.f32x4.reduce_add(lo) + std.simd.f32x4.lane(hi, 0) +
+            std.simd.f32x4.lane(hi, 1) + std.simd.f32x4.lane(hi, 2) + std.simd.f32x4.lane(hi, 3)
+    }
+    let sum = 0.0f32
+    let d = 0u64
+    while d + 4 <= width {
+        let prod = std.simd.f32x4.load_slice(a, i + d) * std.simd.f32x4.load_slice(b, j + d)
+        sum += std.simd.f32x4.lane(prod, 0)
+        sum += std.simd.f32x4.lane(prod, 1)
+        sum += std.simd.f32x4.lane(prod, 2)
+        sum += std.simd.f32x4.lane(prod, 3)
+        d += 4
+    }
+    for tail in d..width { sum += a[i + tail] * b[j + tail] }
+    sum
+}
+
+@inline
+priv fn add_scaled(mut dst: [f32], i: u64, src: [f32], j: u64, width: u64, scale: f32) {
+    let factor = std.simd.f32x4.splat(scale)
+    let d = 0u64
+    while d + 4 <= width {
+        let x = std.simd.f32x4.load_slice(src, j + d)
+        let y = std.simd.f32x4.load_slice(dst, i + d)
+        std.simd.f32x4.store_slice(y + factor * x, mut dst, i + d)
+        d += 4
+    }
+    for tail in d..width { dst[i + tail] += scale * src[j + tail] }
+}
+
+// Hold each eight-feature output tile in registers across the full key row.
+priv fn mix_values(mut dst: [f32], values: [f32], row: [f32], total: f32, features: u64) {
+    for tile in 0..(features / 8) {
+        let start = tile * 8
+        let lo = std.simd.f32x4.splat(0.0f32)
+        let hi = lo
+        for key in 0..row.len() {
+            if row[key] == 0.0f32 { continue }
+            let weight = std.simd.f32x4.splat(row[key] / total)
+            let pos = key * features + start
+            lo = lo + weight * std.simd.f32x4.load_slice(values, pos)
+            hi = hi + weight * std.simd.f32x4.load_slice(values, pos + 4)
+        }
+        std.simd.f32x4.store_slice(lo, mut dst, start)
+        std.simd.f32x4.store_slice(hi, mut dst, start + 4)
+    }
+}
+
 // Reuse one row of softmax probabilities. Backward recomputes each row,
 // using dot(dOutput, output) for the softmax Jacobian's scalar correction.
 priv fn attention_pass(q: Matrix, k: Matrix, v: Matrix, mask: Matrix, spec: AttentionSpec,
-        p: AttentionPlan, saved: [f32], grad: [f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) fails { Error } {
+        p: AttentionPlan, saved: [f32], grad: [f32], blocked: bool, valid_keys: u64 = 0)
+        -> (Vec<f32>, Vec<f32>, Vec<f32>) needs { Compute } fails { Error } {
     let reverse = grad.len() != 0
     let batches = count(p.batch)?
     let n = count([batches, p.queries, p.features])?
     let out = Vec.filled(if reverse { q.data.len() } else { n }, 0.0f32)
     let dk = Vec.filled(if reverse { k.data.len() } else { 0u64 }, 0.0f32)
     let dv = Vec.filled(if reverse { v.data.len() } else { 0u64 }, 0.0f32)
-    let row = Vec.filled(p.keys, 0.0f32)
+    // A decoding cache can have unused capacity at the end of each head.
+    let visible = if valid_keys == 0 { p.keys } else { valid_keys }
+    if visible > p.keys { fail Error.Shape }
+    // Each tile must fit the element cap. Causal prefill only reads K/V
+    // rows up to the last live query, even if a cache reserves more space.
+    let tile_keys = if spec.causal && p.queries < p.keys { p.queries } else { p.keys }
+    if blocked && tile_keys <= visible && tile_keys <= MAX_ITEMS / 32 && !spec.use_mask &&
+            p.queries >= 16 && tile_keys >= 16 && p.width >= 8 && p.features >= 8 &&
+            finite_block(q.data) && finite_block(k.data) && finite_block(v.data) && finite_block(grad) {
+        tiled_attention(q, k, v, p, spec.causal, batches, saved, grad,
+            mut out.view_of_mut(), mut dk.view_of_mut(), mut dv.view_of_mut())?
+        return (move out, move dk, move dv)
+    }
+    let row = Vec.filled(visible, 0.0f32)
     let scale = 1.0f32 / std.f32.sqrt(p.width.to_f32())
     for h in 0..batches {
         let qa = project(p.batch, p.q_step, h) * p.queries * p.width
@@ -50,13 +119,12 @@ priv fn attention_pass(q: Matrix, k: Matrix, v: Matrix, mask: Matrix, spec: Atte
         for i in 0..p.queries {
             let x = qa + i * p.width
             let y = (h * p.queries + i) * p.features
-            let end = if spec.causal && i + 1 < p.keys { i + 1 } else { p.keys }
+            let end = if spec.causal && i + 1 < visible { i + 1 } else { visible }
             let peak = std.f32.from_bits(0xff800000u32)
             for j in 0..end {
                 if spec.use_mask && mask.data[ma + j] == 1.0f32 { continue }
-                let score = 0.0f32
                 let z = ka + j * p.width
-                for d in 0..p.width { score += q.data[x + d] * k.data[z + d] }
+                let score = feature_dot(q.data, x, k.data, z, p.width)
                 row[j] = score * scale
                 if row[j] > peak { peak = row[j] }
             }
@@ -67,28 +135,28 @@ priv fn attention_pass(q: Matrix, k: Matrix, v: Matrix, mask: Matrix, spec: Atte
                 total += row[j]
             }
             if total == 0.0f32 { continue }
+            if !reverse && p.features % 8 == 0 {
+                mix_values(mut out.slice_mut(y, y + p.features), v.data[va..va + end * p.features],
+                    row[0..end], total, p.features)
+                continue
+            }
             let correction = 0.0f32
             if reverse {
-                for d in 0..p.features { correction += grad[y + d] * saved[y + d] }
+                correction = feature_dot(grad, y, saved, y, p.features)
             }
             for j in 0..end {
                 if row[j] == 0.0f32 { continue }
                 let prob = row[j] / total
                 let w = va + j * p.features
                 if reverse {
-                    let dp = 0.0f32
-                    for d in 0..p.features {
-                        dp += grad[y + d] * v.data[w + d]
-                        dv[w + d] += prob * grad[y + d]
-                    }
+                    let dp = feature_dot(grad, y, v.data, w, p.features)
+                    add_scaled(mut dv.view_of_mut(), w, grad, y, p.features, prob)
                     let ds = prob * (dp - correction) * scale
                     let z = ka + j * p.width
-                    for d in 0..p.width {
-                        out[x + d] += ds * k.data[z + d]
-                        dk[z + d] += ds * q.data[x + d]
-                    }
+                    add_scaled(mut out.view_of_mut(), x, k.data, z, p.width, ds)
+                    add_scaled(mut dk.view_of_mut(), z, q.data, x, p.width, ds)
                 } else {
-                    for d in 0..p.features { out[y + d] += prob * v.data[w + d] }
+                    add_scaled(mut out.view_of_mut(), y, v.data, w, p.features, prob)
                 }
             }
         }
@@ -96,14 +164,14 @@ priv fn attention_pass(q: Matrix, k: Matrix, v: Matrix, mask: Matrix, spec: Atte
     (move out, move dk, move dv)
 }
 
-priv fn stream_attention(t: Tape, a: u64, b: u64, spec: AttentionSpec) -> Matrix fails { Error } {
+priv fn stream_attention(t: Tape, a: u64, b: u64, spec: AttentionSpec) -> Matrix needs { Compute } fails { Error } {
     if spec.value >= t.nodes.len() || spec.padding >= t.nodes.len() { fail Error.InvalidTensor }
     let q = t.nodes[a].value
     let k = t.nodes[b].value
     let v = t.nodes[spec.value].value
     let mask = t.nodes[spec.padding].value
     let p = attention_plan(q, k, v, mask, spec)?
-    let (data, _, _) = attention_pass(q, k, v, mask, spec, p, [], [])?
+    let (data, _, _) = attention_pass(q, k, v, mask, spec, p, [], [], t.blocked_attention)?
     let dims = p.batch.clone()
     dims.push(p.queries)
     dims.push(p.features)
@@ -111,11 +179,11 @@ priv fn stream_attention(t: Tape, a: u64, b: u64, spec: AttentionSpec) -> Matrix
 }
 
 priv fn attention_backward(t: Tape, node: Node, spec: AttentionSpec, grad: [f32])
-        -> (Vec<f32>, Vec<f32>, Vec<f32>) fails { Error } {
+        -> (Vec<f32>, Vec<f32>, Vec<f32>) needs { Compute } fails { Error } {
     let q = t.nodes[node.a].value
     let k = t.nodes[node.b].value
     let v = t.nodes[spec.value].value
     let mask = t.nodes[spec.padding].value
     let p = attention_plan(q, k, v, mask, spec)?
-    attention_pass(q, k, v, mask, spec, p, node.value.data, grad)?
+    attention_pass(q, k, v, mask, spec, p, node.value.data, grad, t.blocked_attention)?
 }

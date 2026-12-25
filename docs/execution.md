@@ -1,6 +1,6 @@
 # Training on CPU and GPU
 
-Hemera 0.8 adds CUDA-free GPU execution, mixed-precision matrix inputs, streaming attention and synchronous data parallelism. The host tape, FP32 master parameters, normalization, attention, loss and AdamW still run in Blood on the CPU. GPU backends handle matrix products. Each worker holds a whole model and optimizer. Plan memory for both the host and device copies.
+Hemera supports CUDA-free GPU execution, mixed-precision matrix inputs, streaming attention and synchronous data parallelism. The host tape, FP32 master parameters, normalization, attention, loss and AdamW still run in Blood on the CPU. GPU backends handle matrix products. Each worker holds a whole model and optimizer. Plan memory for both the host and device copies.
 
 ## NVIDIA via Vulkan
 
@@ -9,7 +9,7 @@ Use a machine with an NVIDIA GPU exposed through a [Vulkan-capable driver](https
 With Python 3.15 or newer, install the Linux x86-64 glibc wheel outside the checkout. The optional extra downloads wgpu and its dependencies. The base wheel can run without them.
 
 ```sh
-python3 -m pip install './hemera_blood-0.8.0-py315-none-linux_x86_64.whl[webgpu]'
+python3 -m pip install './hemera_blood-0.9.0-py315-none-linux_x86_64.whl[webgpu]'
 python3 -m hemera.gpu_check --backend nvidia
 ```
 
@@ -77,7 +77,7 @@ The reverse pass uses FP32 upstream gradients and FP32 products with the rounded
 
 ## Attention memory
 
-`nn.scaled_dot_product_attention` and native `Tape.attention` process one score row at a time. The stable softmax subtracts the row maximum and backward recomputes the probabilities. The score scratch space is linear in key length. Arithmetic remains quadratic for full self-attention. Broadcast batch and group axes, different value widths, causal masking and binary padding masks are supported. Fully hidden rows yield zero output and zero gradient.
+On CPU, `nn.scaled_dot_product_attention` uses blocks of up to 32 query rows for eligible inputs without a padding mask. For causal attention, each block multiplies only the keys visible to its last query and masks later positions within each row. Other shapes and padded inputs stream one row at a time. Native `Tape.attention` defaults to one row. Use `Tape.tiled()` to enable the same block selection in Blood. The stable softmax subtracts the row maximum and backward recomputes the probabilities. The score scratch space is linear in key length. Arithmetic remains quadratic for full self-attention. Broadcast batch and group axes, different value widths, causal masking and binary padding masks are supported. Fully hidden rows yield zero output and zero gradient.
 
 Use `implementation="dense"` in Python to compare results. Requesting weights from `MultiheadAttention` uses the dense path. Set `need_weights=False` for streaming. Both paths still impose the per-tensor limit of 16,777,216 elements.
 

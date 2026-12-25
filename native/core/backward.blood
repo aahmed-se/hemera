@@ -7,6 +7,14 @@ priv fn sum_to(move g: Matrix, target: Matrix) -> Vec<f32> {
         return move data
     }
     let result = Vec.filled(target.data.len(), 0.0f32)
+    if target.dims.len() == 2 {
+        let n = result.len()
+        for batch in 0..(g.data.len() / n) {
+            let offset = batch * n
+            for j in 0..n { result[j] += g.data[offset + j] }
+        }
+        return move result
+    }
     let steps = strides(target.dims)
     for i in 0..g.data.len() {
         result[project(g.dims, steps, i)] += g.data[i]
@@ -22,7 +30,14 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
         let left = if node.axis == 1 {
             Compute.gemm(g, rounded(b)?, Gemm { ta: false, tb: false, half: false })?
         } else { cached_projection(g, b, handle, false, false)? }
-        let right = if node.axis == 1 {
+        // One shared projection has a single weight gradient. Flatten
+        // the token axes before the reduction to avoid batch copies of dW.
+        let right = if handle == 0 && a.dims.len() > 2 && node.axis == 0 {
+            let rows = a.data.len() / b.dims[1]
+            g.dims = [rows, b.dims[0]]
+            let flat = Matrix { dims: [rows, b.dims[1]], data: a.data.clone() }
+            Compute.gemm(g, flat, Gemm { ta: true })?
+        } else if node.axis == 1 {
             Compute.gemm(g, rounded(a)?, Gemm { ta: true, tb: false, half: false })?
         } else { Compute.gemm(g, a, Gemm { ta: true, tb: false, half: false })? }
         return (sum_to(move left, a), sum_to(move right, b))
@@ -47,11 +62,38 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
         let Matrix { data, .. } = rotary(a, grad, node.axis, true)?
         return (move data, [])
     }
+    if node.op == Op.Add && same(a.dims, b.dims) { return (grad.clone(), grad.clone()) }
     let ga = Vec.filled(a.data.len(), 0.0f32)
     let gb: Vec<f32> = []
     match node.op {
+        .Heads { kv, groups } => {
+            let Matrix { data, .. } = transform_heads(node.value.dims, grad, kv, groups, b, node.axis == 1)?
+            ga = move data
+        }
+        .WeightedRms => {
+            gb = Vec.filled(b.data.len(), 0.0f32)
+            rms_backward(a.data, b.data, grad, mut ga.view_of_mut(), mut gb.view_of_mut())
+        }
+        .SwiGlu => {
+            gb = Vec.filled(b.data.len(), 0.0f32)
+            gate_sigmoid(mut ga.view_of_mut(), a.data)?
+            for i in 0..grad.len() {
+                let x = a.data[i]
+                let s = ga[i]
+                let dy = grad[i] * b.data[i]
+                ga[i] = dy * s + (dy * x) * s * (1.0f32 - s)
+                gb[i] = grad[i] * (x * s)
+            }
+        }
         .Add | .Sub | .Mul | .Div | .Bce => {
             gb = Vec.filled(b.data.len(), 0.0f32)
+            if node.op == Op.Mul && same(a.dims, b.dims) {
+                for i in 0..grad.len() {
+                    ga[i] = grad[i] * b.data[i]
+                    gb[i] = grad[i] * a.data[i]
+                }
+                return (move ga, move gb)
+            }
             let left = strides(a.dims)
             let right = strides(b.dims)
             for i in 0..grad.len() {

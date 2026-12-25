@@ -22,6 +22,10 @@ priv fn batch_step(s: [u64], reverse_axis: u64) -> u32 {
 }
 
 priv layer WebGPU(callback: u64): Compute needs { GpuDispatch } {
+    fn exp(mut dst: [f32], src: [f32]) fails { Error } {
+        scalar_exp(mut dst, src)?
+    }
+
     fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
         let p = product(a, b, options.ta, options.tb)?
         let out = product_output(p)?

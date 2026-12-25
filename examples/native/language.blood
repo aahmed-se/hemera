@@ -34,5 +34,7 @@ pub fn main() fails { hemera.Error } {
         let probs = t.softmax(output)?
         let p = t.values(probs)?
         std.sys.Stdio.eprintln("P(next token = 3)   ${p[11]}")
+        let continuation = bound.greedy(t, ids, 4)?
+        std.sys.Stdio.eprintln("Next four tokens   ${continuation[0]} ${continuation[1]} ${continuation[2]} ${continuation[3]}")
     }
 }

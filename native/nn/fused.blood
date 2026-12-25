@@ -1,0 +1,71 @@
+namespace hemera
+
+// Fused decoder operations keep the tape differentiable without constructing
+// broadcast indices or saving intermediate tensors for each arithmetic step.
+@inline
+priv fn rms_scale(row: [f32]) -> f32 {
+    let s = 0.0f32
+    for x in row { s += x * x }
+    1.0f32 / std.f32.sqrt(s / row.len().to_f32() + 0.000001f32)
+}
+
+priv fn weighted_rms(a: Matrix, weight: Matrix) -> Matrix fails { Error } {
+    let rank = a.dims.len()
+    if rank == 0 || !same(weight.dims, [a.dims[rank - 1]]) { fail Error.Shape }
+    let width = weight.data.len()
+    let out = zeros(a.dims.clone())?
+    for row in 0..(a.data.len() / width) {
+        let start = row * width
+        let scale = rms_scale(a.data[start..start + width])
+        for j in 0..width { out.data[start + j] = a.data[start + j] * scale * weight.data[j] }
+    }
+    move out
+}
+
+priv fn rms_backward(x: [f32], w: [f32], g: [f32], mut dx: [f32], mut dw: [f32]) {
+    let width = w.len()
+    for row in 0..(x.len() / width) {
+        let base = row * width
+        let scale = rms_scale(x[base..base + width])
+        let dot = 0.0f32
+        for j in 0..width {
+            let i = base + j
+            let dy = g[i] * w[j]
+            dw[j] += g[i] * (x[i] * scale)
+            dx[i] = dy * scale
+            dot += dy * x[i]
+        }
+        let ds = -0.5f32 * dot * scale * scale * scale / width.to_f32()
+        for j in base..(base + width) {
+            let v = ds * x[j]
+            dx[j] = (dx[j] + v) + v
+        }
+    }
+}
+
+// Stable sigmoid evaluates exp on non-positive arguments only. Use bounded
+// scratch space even on a long sequence, reusing the result for the derivative.
+priv fn gate_sigmoid(mut output: [f32], x: [f32]) needs { Compute } fails { Error } {
+    let tile = if x.len() < 1024 { x.len() } else { 1024u64 }
+    let tmp = Vec.filled(tile, 0.0f32)
+    let pos = 0u64
+    while pos < x.len() {
+        let len = if x.len() - pos < tile { x.len() - pos } else { tile }
+        for i in 0..len { tmp[i] = -x[pos + i].abs() }
+        Compute.exp(mut output[pos..pos + len], tmp[0..len])?
+        for i in pos..(pos + len) {
+            let e = output[i]
+            let numerator = if x[i] >= 0.0f32 { 1.0f32 } else { e }
+            output[i] = numerator / (1.0f32 + e)
+        }
+        pos += len
+    }
+}
+
+priv fn gated_product(a: Matrix, b: Matrix) -> Matrix needs { Compute } fails { Error } {
+    if !same(a.dims, b.dims) { fail Error.Shape }
+    let y = zeros(a.dims.clone())?
+    gate_sigmoid(mut y.data.view_of_mut(), a.data)?
+    for i in 0..a.data.len() { y.data[i] = a.data[i] * y.data[i] * b.data[i] }
+    move y
+}

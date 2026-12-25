@@ -1,11 +1,14 @@
 """Decoder-only model for next-token prediction. All tensor math runs in Blood."""
+from array import array
 from dataclasses import dataclass
 import math
 import operator
 import random
+import struct
 
 from ..shapes import ShapeError, check_shapes
-from ..tensor import Tensor, _op, _ROPE, ones, tensor, no_grad
+from ..tensor import (Tensor, _op, _ROPE, _DECODER, _GREEDY, _LIMIT, _leaf, _shape, _mixed, _rng, _record,
+                      get_backend, ones, no_grad)
 from .modules import Module, Parameter, Linear, Dropout
 from .attention import Embedding, scaled_dot_product_attention
 from .losses import token_cross_entropy
@@ -111,6 +114,10 @@ class DecoderBlock(Module):
         return x + self.dropout(self.ffn(self.ffn_norm(x)))
 
 
+def _stock(module, expected):
+    return type(module) is expected and "forward" not in vars(module)
+
+
 class CausalLM(Module):
     """Batch-first decoder. The target at [b,t] is the token following input [b,t]."""
     def __init__(self, config: DecoderConfig):
@@ -120,11 +127,62 @@ class CausalLM(Module):
         self.norm = RMSNorm(config.width)
         self.head = None if config.tie_embeddings else Linear(config.width, config.vocab_size, bias=False)
 
+    def _decoder_parameters(self):
+        """Lower the built-in tied decoder only. Custom modules keep their own forward."""
+        cfg = self.config
+        if (self.head is not None or _mixed.get() or get_backend() not in ("reference", "accelerate")
+                or len(self.blocks) != cfg.layers or not _stock(self.embedding, Embedding)
+                or not _stock(self.norm, RMSNorm) or self.norm.eps != 1e-6
+                or self.embedding.weight.shape != (cfg.vocab_size, cfg.width)
+                or self.norm.weight.shape != (cfg.width,)):
+            return None
+        d = cfg.width
+        kv = (d // cfg.heads) * cfg.kv_heads
+        sizes = ((d, d), (kv, d), (kv, d), (d, d), (cfg.hidden, d), (cfg.hidden, d), (d, cfg.hidden))
+        params = [self.embedding.weight]
+        for block in self.blocks:
+            if not _stock(block, DecoderBlock):
+                return None
+            a, f, drop = block.attention, block.ffn, block.dropout
+            if (not _stock(a, GroupedQueryAttention) or a.config != cfg
+                    or a.head_dim != cfg.width // cfg.heads or not _stock(f, SwiGLU)
+                    or not _stock(drop, Dropout) or drop.p != cfg.dropout or drop.training != self.training
+                    or not _stock(block.attn_norm, RMSNorm) or block.attn_norm.eps != 1e-6
+                    or not _stock(block.ffn_norm, RMSNorm) or block.ffn_norm.eps != 1e-6
+                    or block.attn_norm.weight.shape != (d,) or block.ffn_norm.weight.shape != (d,)):
+                return None
+            for proj, size in zip((a.q, a.k, a.v, a.out, f.gate, f.up, f.down), sizes, strict=True):
+                if not _stock(proj, Linear) or proj.bias is not None or proj.weight.shape != size:
+                    return None
+            params.extend((block.attn_norm.weight, a.q.weight, a.k.weight, a.v.weight, a.out.weight,
+                           block.ffn_norm.weight, f.gate.weight, f.up.weight, f.down.weight))
+        params.append(self.norm.weight)
+        return params
+
+    def _decoder(self, ids):
+        params = self._decoder_parameters()
+        if params is None:
+            return None
+        if ids.requires_grad:
+            raise ValueError("Expected untracked indices")
+        cfg = self.config
+        d = cfg.width
+        _shape((*ids.shape, max(d, cfg.hidden)))
+        p = cfg.dropout if self.training else 0.0
+        bits = int.from_bytes(struct.pack("<f", p), "little")
+        seeds = tuple(_rng.getrandbits(64) for _ in range(2 * cfg.layers)) if p else (0,) * (2 * cfg.layers)
+        return _op(_DECODER, _shape((*ids.shape, cfg.vocab_size)), ids, *params,
+                   axis=(cfg.heads, cfg.kv_heads, cfg.rope_base, bits, *seeds))
+
     @check_shapes
     def forward[B, T](self, ids: Tensor[B, T], *, key_padding_mask: Tensor[B, T] | None = None
                       ) -> Tensor[B, T, int]:
         if ids.shape[1] > self.config.context_length:
             raise ShapeError(f"Sequence length {ids.shape[1]} exceeds context {self.config.context_length}")
+        if key_padding_mask is None:
+            logits = self._decoder(ids)
+            if logits is not None:
+                return logits
         x = self.embedding(ids)
         for block in self.blocks:
             x = block(x, key_padding_mask=key_padding_mask)
@@ -134,6 +192,14 @@ class CausalLM(Module):
     @check_shapes
     def loss[B, T](self, ids: Tensor[B, T], targets: Tensor[B, T], *,
                    key_padding_mask: Tensor[B, T] | None = None) -> Tensor[()]:
+        # Keep logits inside the tape even in no_grad. Materialize only the
+        # scalar loss, and preserve custom forward implementations.
+        if (not _record.get() and key_padding_mask is None and _stock(self, CausalLM)
+                and ids.shape[1] <= self.config.context_length):
+            with _record.set(True):
+                logits = self._decoder(ids)
+            if logits is not None:
+                return token_cross_entropy(logits, targets)
         return token_cross_entropy(self(ids, key_padding_mask=key_padding_mask), targets)
 
     def generate(self, prompt, max_new_tokens, *, temperature=0.0, top_k=None, seed=None, eos_id=None):
@@ -153,14 +219,34 @@ class CausalLM(Module):
         try:
             self.eval()
             with no_grad():
+                if (temperature == 0 and 0 < steps <= _LIMIT and _stock(self, CausalLM)
+                        and (eos_id is None or type(eos_id) is int)):
+                    params = self._decoder_parameters()
+                    if params is not None:
+                        cfg = self.config
+                        window = tokens[-cfg.context_length:]
+                        ids = _leaf((1, len(window)), array("f", window))
+                        # Only allocate positions that can actually be used.
+                        capacity = min(cfg.context_length, len(window) + steps - 1)
+                        axis = (cfg.heads, cfg.kv_heads, cfg.rope_base, 0,
+                                capacity, steps, vocab if eos_id is None else eos_id)
+                        generated = _op(_GREEDY, (steps,), ids, *params, axis=axis)
+                        for token in generated._read():
+                            if token < 0:  # unused positions after EOS
+                                break
+                            tokens.append(int(token))
+                        return tokens
                 for _ in range(steps):
-                    context = tensor([tokens[-self.config.context_length:]])
+                    window = tokens[-self.config.context_length:]
+                    context = _leaf((1, len(window)), array("f", window))
                     scores = self(context)._read()[-vocab:]
                     if not all(map(math.isfinite, scores)):
                         raise ValueError("Nonfinite generation logits")
-                    order = sorted(range(vocab), key=scores.__getitem__, reverse=True)[:k]
-                    choice = order[0]
-                    if temperature > 0:
+                    if temperature == 0:
+                        choice = max(range(vocab), key=scores.__getitem__)
+                    else:
+                        order = sorted(range(vocab), key=scores.__getitem__, reverse=True)[:k]
+                        choice = order[0]
                         probs = [math.exp((scores[i] - scores[choice]) / temperature) for i in order]
                         choice = rng.choices(order, weights=probs, k=1)[0]
                     tokens.append(choice)

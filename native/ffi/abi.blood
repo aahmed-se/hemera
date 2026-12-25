@@ -46,15 +46,17 @@ priv fn status(err: Error) -> i32 {
         .InvalidOptimizer => 8
         .InvalidCheck => 9
         .PrecisionOverflow => 10
+        .NonfiniteLogits => 11
     }
 }
 
-priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut result: [f32], mut grads: [f32])
+priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut result: [f32], mut grads: [f32],
+        blocked_attention: bool = false)
     needs { Compute } fails { Error } {
     if program.len() == 0 { fail Error.InvalidProgram }
     if grads.len() != 0 && grads.len() != data.len() { fail Error.Shape }
     if seed.len() != 0 && (seed.len() != result.len() || grads.len() == 0) { fail Error.Shape }
-    let tape = Tape.new()
+    let tape = if blocked_attention { Tape.tiled() } else { Tape.new() }
     let tensors: Vec<Tensor> = []
     let leaves: Vec<Tensor> = []
     let projection = 0u64
@@ -79,7 +81,18 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
             if a >= tensors.len() || pc == program.len() { fail Error.InvalidProgram }
             let b = program[pc]
             pc += 1
-            if code == 18 {
+            if code == 34 || code == 35 {
+                // Parameter count, four config words, refs, then dropout
+                // seeds (34) or window size, step count and EOS (35).
+                if code == 35 && grads.len() != 0 { fail Error.InvalidProgram }
+                if b < 11 || (b - 2) % 9 != 0 || b > program.len() - pc { fail Error.InvalidProgram }
+                let extra = if code == 35 { 3u64 } else { 2 * ((b - 2) / 9) }
+                let words = 4 + b + extra
+                if words > program.len() - pc { fail Error.InvalidProgram }
+                let decoded = decode_graph(mut tape, tensors, tensors[a], program[pc..pc + words], b, code == 35)?
+                tensors.push(decoded)
+                pc += words
+            } else if code == 18 {
                 if b > program.len() - pc { fail Error.InvalidProgram }
                 tensors.push(tape.reshape(tensors[a], program[pc..pc + b])?)
                 pc += b
@@ -100,7 +113,7 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
                 tensors.push(tape.swap_axes(tensors[a], b, program[pc])?)
                 pc += 1
             } else if code == 32 || code == 33 {
-                if b >= tensors.len() || projection >= weights.len() { fail Error.InvalidProgram }
+                if b >= tensors.len() || projection >= weights.len() || weights[projection] == 0 { fail Error.InvalidProgram }
                 let op = Op.Projection(weights[projection])
                 tensors.push(record(mut tape, op, tensors[a], tensors[b], code - 32, [])?)
                 projection += 1
@@ -153,9 +166,9 @@ pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }
 pub fn run_graph(mode: i32, program: [u64], data: [f32], seed: [f32], mut result: [f32], mut grads: [f32]) -> i32 {
     try {
         if mode == 0 {
-            provide { Reference } { evaluate(program, [], data, seed, mut result, mut grads)? }
+            provide { Reference } { evaluate(program, [], data, seed, mut result, mut grads, true)? }
         } else if mode == 1 && std.os.macos() {
-            provide { Apple, Accelerate } { evaluate(program, [], data, seed, mut result, mut grads)? }
+            provide { Apple, Accelerate } { evaluate(program, [], data, seed, mut result, mut grads, true)? }
         } else if mode == 2 && std.os.macos() {
             provide { MetalSys, Metal } { evaluate(program, [], data, seed, mut result, mut grads)? }
         } else {
@@ -193,4 +206,47 @@ pub fn run_resident_graph(program: [u64], weights: [u64], data: [f32], seed: [f3
             0
         } catch { err => status(err) }
     }
+}
+
+priv fn decode_graph(mut t: Tape, tensors: [Tensor], ids: Tensor, args: [u64], n: u64, greedy: bool)
+        -> Tensor needs { Compute } fails { Error } {
+    let heads = args[0]
+    let kv_heads = args[1]
+    let rope_base = args[2]
+    if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || rope_base == 0 ||
+            args[3] > 0xffffffffu64 { fail Error.InvalidProgram }
+    let dropout = std.f32.from_bits(args[3].to_u32())
+    if !dropout.is_finite() || dropout < 0.0f32 || dropout > 1.0f32 { fail Error.InvalidProgram }
+    let params: Vec<Tensor> = []
+    for index in args[4..4 + n] {
+        if index >= tensors.len() { fail Error.InvalidProgram }
+        params.push(tensors[index])
+    }
+    if t.dims(ids)?.len() != 2 || t.dims(params[0])?.len() != 2 ||
+            t.dims(params[7])?.len() != 2 { fail Error.Shape }
+    let width = t.dims(params[0])?[1]
+    if width % heads != 0 || (width / heads) % 2 != 0 { fail Error.Shape }
+    let cfg = DecoderConfig { vocab_size: t.dims(params[0])?[0], context_length: t.dims(ids)?[1],
+        width, layers: (n - 2) / 9, heads, kv_heads, hidden: t.dims(params[7])?[0], rope_base, dropout }
+    if greedy {
+        let context = args[4 + n]
+        let steps = args[5 + n]
+        let eos = args[6 + n]
+        if dropout != 0.0f32 || context == 0 || steps == 0 || steps > MAX_ITEMS ||
+                eos > cfg.vocab_size || t.dims(ids)?[0] != 1 { fail Error.InvalidProgram }
+        cfg.context_length = context
+        let result = greedy_tokens(t, cfg, params, t.values(ids)?, steps, eos)?
+        let values = Vec.filled(steps, -1.0f32)
+        for i in 0..result.len() { values[i] = result[i].to_f32() }
+        return t.nd([steps], values)?
+    }
+    let start = if dropout == 0.0f32 { args.len() } else { 4 + n }
+    decoder_forward(mut t, cfg, params, ids, .None, args[start..args.len()])?
+}
+
+@export("hm_accumulate")
+pub fn accumulate_gradient(mut dest: [f32], delta: [f32]) -> i32 {
+    if dest.len() != delta.len() { return status(Error.Shape) }
+    for i in 0..dest.len() { dest[i] += delta[i] }
+    0
 }

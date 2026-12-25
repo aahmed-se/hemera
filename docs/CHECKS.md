@@ -1,4 +1,28 @@
-# Hemera 0.8.0 verification
+# Hemera 0.9.0 verification
+
+Tested on an Apple M1 Pro with Blood 0.0.22 and Python 3.15.3.
+
+| Check | Result |
+|---|---|
+| Source and build | Blood checks passed with zero lint findings. All 29 native tests and 3 build tests passed. Pyright reported no diagnostics |
+| Python | All 88 tests passed with Metal and WebGPU available |
+| PyTorch 2.16.0 | 325 comparisons passed on each of four backends. Maximum absolute difference was 1.43e-6 on reference and 9.54e-7 on Accelerate, Metal and WebGPU over Metal |
+| Mini-GPT | The bundled checkpoint scored 2.94367 nats per byte on 7,032 targets, compared with 5.58295 at initialization |
+| Wheels | All eight passed metadata, RECORD, architecture, binary format and 25 ABI export checks. The macOS arm64 wheel passed 84 tests in a fresh environment with 4 optional tests skipped. The other seven were cross-built and inspected only |
+
+## Mini-GPT CPU timings
+
+These are median wall times over 11 interleaved rounds after two warmups. The run used the same native binary as the 0.9.0 source build, with FP32 weights, 26,784 parameters and a 24-byte context.
+
+| Workload | Blood reference | Apple Accelerate | Eager PyTorch 2.16.0 |
+|---|---:|---:|---:|
+| 20 AdamW updates | 38.81 ms | 24.09 ms | 57.38 ms |
+| 32 greedy bytes | 5.73 ms | 1.32 ms | 11.04 ms |
+| 7,032 validation targets | 40.37 ms | 19.37 ms | 22.57 ms |
+
+PyTorch ran fastest with one intra-op thread in these tests. The generation comparison uses its final-query optimization. Hemera used its normal backend settings. The prompt filled the context, so the window slid at every step. Both frameworks generated identical bytes. PyTorch was faster in the separate matrix multiplication and 128-token attention tests. These timings apply to the measured workloads and machine. See the [benchmark protocol](../benchmarks/) to reproduce the comparisons.
+
+## Historical results for 0.8.0
 
 Tested on macOS arm64 with Blood 0.0.22 and Python 3.15.3. The installed wheel was verified in a fresh virtual environment outside the source tree.
 
@@ -25,7 +49,7 @@ Tested on macOS arm64 with Blood 0.0.22 and Python 3.15.3. The installed wheel w
 
 The numerical comparison uses deterministic small inputs and tolerances of 2e-5 absolute and relative. The decoder comparison uses separate PyTorch projections, explicit repetition of K/V heads, and the same initial weights to compare logits, masked token loss, parameter gradients and updated weights. It includes the tied embedding. Tests demonstrate agreement on the covered cases. The examples do not establish model quality or a speedup from GPU execution.
 
-## Attention memory
+### Attention memory in 0.8.0
 
 On the reference CPU, the following isolated processes measured 41,549,824 bytes of peak resident memory for streaming and 225,869,824 bytes for dense attention. The loss differed by about 1.5e-8. This is process memory for this input on one Mac, including the Python interpreter. The suite also checks forward and backward at 4,097 tokens, where a dense square score tensor exceeds the element limit.
 
@@ -58,6 +82,6 @@ See [execution](execution.md) for optional dependency installation and NVIDIA de
 
 Run `python3 -m examples.train_lm --backend metal` on a supported Mac. The native Metal test checks availability and runs its matrix assertions when a device is present. To run optional static checks, use `pyright --pythonversion 3.15 hemera mini_gpt examples/typed.py examples/train_lm.py examples/resident.py`.
 
-Run `python3 -m tests.torch_parity` for the independent [PyTorch comparison](../tests/torch_parity.py). Set `TORCH_PYTHON` to a Python executable with PyTorch if it lives in a separate environment. Only the standalone oracle ran on Python 3.11 during verification. Hemera requires Python 3.15 or newer.
+Run `python3 -m tests.torch_parity` for the independent [PyTorch comparison](../tests/torch_parity.py). Set `TORCH_PYTHON` to a Python executable with PyTorch if it lives in a separate environment. Hemera requires Python 3.15 or newer.
 
 The [language model tests](../tests/test_language.py) cover sampling, mode restoration, checkpoint resume with dropout, shifted labels, causal masking, gradient checking and global clipping. [Native tests](../tests/native/language_tests.blood) exercise the corresponding Blood operations. [Shape tests](../tests/test_shapes.py) cover runtime dimension checks. Other operating systems and large models have not been verified for this release.

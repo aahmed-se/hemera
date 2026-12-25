@@ -1,6 +1,10 @@
 namespace hemera
 
 pub layer Reference: Compute {
+    fn exp(mut dst: [f32], src: [f32]) fails { Error } {
+        scalar_exp(mut dst, src)?
+    }
+
     fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
         let ta = options.ta
         let tb = options.tb
@@ -16,19 +20,84 @@ pub layer Reference: Compute {
 priv fn reference_product(a: Matrix, b: Matrix, ta: bool, tb: bool) -> Matrix fails { Error } {
     let p = product(a, b, ta, tb)?
     let result = product_output(p)?
+    // Decoding projects just one row at a time. Read the original weight
+    // rows directly instead of transposing a full vocabulary matrix per token.
+    if tb && !ta && p.m == 1 && a.dims.len() == 2 && b.dims.len() == 2 {
+        for j in 0..p.n { result.data[j] = feature_dot(a.data, 0, b.data, j * p.k, p.k) }
+        return move result
+    }
+    // Pack the right operand once, including when it broadcasts to many batches.
+    if tb {
+        let packed = transpose_of(b)?
+        multiply_batches(p, a.data, packed.data, ta, mut result.data.view_of_mut())?
+    } else {
+        multiply_batches(p, a.data, b.data, ta, mut result.data.view_of_mut())?
+    }
+    move result
+}
+
+priv fn multiply_batches(p: Product, a: [f32], b: [f32], ta: bool, mut out: [f32]) fails { Error } {
+    let rs = if ta { 1u64 } else { p.k }
+    let ks = if ta { p.m } else { 1u64 }
     for batch in 0..count(p.batch)? {
         let x = project(p.batch, p.left, batch) * p.m * p.k
         let y = project(p.batch, p.right, batch) * p.k * p.n
         let z = batch * p.m * p.n
+        for r in 0..(p.m / 4) {
+            let i = r * 4
+            for col in 0..(p.n / 8) {
+                let j = col * 8
+                tile4x8(a, x + i * rs, rs, ks, b, y + j, p.k, p.n, mut out, z + i * p.n + j)
+            }
+        }
+        // Narrow matrices and partial tiles never load past a row.
         for i in 0..p.m {
+            let first = if i < p.m - p.m % 4 { p.n - p.n % 8 } else { 0u64 }
+            if first == p.n { continue }
             for t in 0..p.k {
-                let av = if ta { a.data[x + t * p.m + i] } else { a.data[x + i * p.k + t] }
-                for j in 0..p.n {
-                    let bv = if tb { b.data[y + j * p.k + t] } else { b.data[y + t * p.n + j] }
-                    result.data[z + i * p.n + j] += av * bv
-                }
+                let av = a[x + i * rs + t * ks]
+                for j in first..p.n { out[z + i * p.n + j] += av * b[y + t * p.n + j] }
             }
         }
     }
-    move result
+}
+
+// One lane per column, accumulating in the original k order. The four
+// rows share each pair of contiguous loads and write back only once.
+priv fn tile4x8(a: [f32], x: u64, rs: u64, ks: u64, b: [f32], y: u64,
+        k: u64, n: u64, mut out: [f32], z: u64) {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let c0 = zero
+    let c1 = zero
+    let c2 = zero
+    let c3 = zero
+    let c4 = zero
+    let c5 = zero
+    let c6 = zero
+    let c7 = zero
+    for t in 0..k {
+        let pos = x + t * ks
+        let lo = std.simd.f32x4.load_slice(b, y + t * n)
+        let hi = std.simd.f32x4.load_slice(b, y + t * n + 4)
+        let a0 = std.simd.f32x4.splat(a[pos])
+        c0 = c0 + a0 * lo
+        c1 = c1 + a0 * hi
+        let a1 = std.simd.f32x4.splat(a[pos + 1 * rs])
+        c2 = c2 + a1 * lo
+        c3 = c3 + a1 * hi
+        let a2 = std.simd.f32x4.splat(a[pos + 2 * rs])
+        c4 = c4 + a2 * lo
+        c5 = c5 + a2 * hi
+        let a3 = std.simd.f32x4.splat(a[pos + 3 * rs])
+        c6 = c6 + a3 * lo
+        c7 = c7 + a3 * hi
+    }
+    std.simd.f32x4.store_slice(c0, mut out, z)
+    std.simd.f32x4.store_slice(c1, mut out, z + 4)
+    std.simd.f32x4.store_slice(c2, mut out, z + 1 * n)
+    std.simd.f32x4.store_slice(c3, mut out, z + 1 * n + 4)
+    std.simd.f32x4.store_slice(c4, mut out, z + 2 * n)
+    std.simd.f32x4.store_slice(c5, mut out, z + 2 * n + 4)
+    std.simd.f32x4.store_slice(c6, mut out, z + 3 * n)
+    std.simd.f32x4.store_slice(c7, mut out, z + 3 * n + 4)
 }

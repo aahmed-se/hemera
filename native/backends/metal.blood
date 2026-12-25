@@ -127,6 +127,10 @@ priv fn matrix_view(buffer: Object, offset: u64, desc: Object) -> Object needs {
 }
 
 pub layer Metal: Compute needs { MetalSys } {
+    fn exp(mut dst: [f32], src: [f32]) fails { Error } {
+        scalar_exp(mut dst, src)?
+    }
+
     fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
         metal_gemm(a, b, options.ta, options.tb, options.half, options.cached)?
     }

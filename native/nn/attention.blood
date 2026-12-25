@@ -5,6 +5,21 @@ priv fn swap_axes(dims: [u64], data: [f32], x: u64, y: u64) -> Matrix fails { Er
     let shape = dimensions(dims)
     shape[x] = dims[y]
     shape[y] = dims[x]
+    // Split or merge attention heads by copying contiguous feature rows.
+    if dims.len() == 4 && ((x == 1 && y == 2) || (x == 2 && y == 1)) {
+        let out = zeros(move shape)?
+        let width = dims[3]
+        for b in 0..dims[0] {
+            for i in 0..dims[1] {
+                for j in 0..dims[2] {
+                    let a = ((b * dims[1] + i) * dims[2] + j) * width
+                    let dest = ((b * dims[2] + j) * dims[1] + i) * width
+                    for k in 0..width { out.data[dest + k] = data[a + k] }
+                }
+            }
+        }
+        return move out
+    }
     let steps = strides(dims)
     let old = steps[x]
     steps[x] = steps[y]

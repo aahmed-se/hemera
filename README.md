@@ -2,7 +2,7 @@
 
 A small tensor and automatic differentiation engine written in [Blood](https://github.com/anomalyco/blood). Train a decoder in Python or Blood, then follow its gradients all the way down to the kernels. The reference CPU backend is pure Blood and the Python API uses the same engine.
 
-[Mini-GPT](mini_gpt/) · [Python and Blood APIs](docs/guide.md) · [Build](docs/build.md) · [GPU execution](docs/execution.md) · [Test results](docs/CHECKS.md)
+[Download wheels](https://github.com/aahmed-se/hemera/releases/tag/v0.9.0) · [Mini-GPT](mini_gpt/) · [Python and Blood APIs](docs/guide.md) · [Build](docs/build.md) · [GPU execution](docs/execution.md) · [Test results](docs/CHECKS.md)
 
 ## Try mini-GPT
 
@@ -25,6 +25,8 @@ python3 -m mini_gpt.train --epochs 3
 python3 -m mini_gpt.evaluate --checkpoint runs/mini-gpt.json
 python3 -m mini_gpt.train --resume --epochs 2
 ```
+
+On a Mac, try `python3 -m mini_gpt.train --backend accelerate --epochs 3` to use Apple’s CPU math libraries. The default `reference` backend runs in pure Blood. [Run the CPU benchmarks](benchmarks/) to compare both paths with eager PyTorch on your own machine.
 
 The [starter walkthrough](mini_gpt/) shows how to reproduce the bundled run, train on another file and interpret the loss curve.
 
@@ -54,7 +56,7 @@ For a native training loop, run `blood run hemera.language.main`. The [Blood exa
 | Execution | [Streaming attention](native/nn/streaming.blood), [resident buffers](examples/resident.py), FP16 matrix inputs and [local data parallelism](docs/execution.md) |
 | Packaging | [Build Python wheels](docs/build.md#cross-compilation) for macOS, Windows and Linux with glibc or musl on x86-64 and ARM64 |
 
-**Scope.** Hemera 0.8 is experimental. Each tensor is capped at 16,777,216 elements. Decoder attention, activations and optimizer state stay on the CPU. Accelerate, Metal and WebGPU can accelerate matrix products. Each local worker keeps a full model replica.
+**Scope.** Hemera 0.9 is experimental. Each tensor is capped at 16,777,216 elements. Decoder attention, activations and optimizer state stay on the CPU. Accelerate provides CPU matrix multiplication and vector exponentials. Metal and WebGPU can accelerate matrix products. Each local worker keeps a full model replica.
 
 The NVIDIA backend uses Vulkan through wgpu and requires no CUDA toolkit. Metal and WebGPU have been tested on Apple Silicon. The NVIDIA path still needs a hardware run. See [device checks](docs/execution.md) before choosing a backend.
 

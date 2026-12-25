@@ -1,0 +1,99 @@
+namespace hemera
+
+priv fn finite_block(data: [f32]) -> bool {
+    for x in data { if !x.is_finite() { return false } }
+    true
+}
+
+priv fn panel(data: [f32], offset: u64, rows: u64, width: u64) -> Matrix fails { Error } {
+    let block = zeros([rows, width])?
+    for i in 0..block.data.len() { block.data[i] = data[offset + i] }
+    move block
+}
+
+priv fn add_panel(mut dst: [f32], offset: u64, block: Matrix) {
+    for i in 0..block.data.len() { dst[offset + i] += block.data[i] }
+}
+
+// P = softmax(Q K.T / sqrt(d)). Only the visible prefix participates in
+// each row. Zero the upper triangle before multiplying by V.
+priv fn probabilities(mut scores: [f32], rows: u64, keys: u64, first: u64, causal: bool,
+        scale: f32, mut scratch: [f32]) needs { Compute } fails { Error } {
+    for i in 0..rows {
+        let base = i * keys
+        let end = if causal && first + i + 1 < keys { first + i + 1 } else { keys }
+        let _ = centered_logits(mut scratch, scores[base..base + end], scale)
+        Compute.exp(mut scores[base..base + end], scratch[0..end])?
+        let total = 0.0f32
+        for j in 0..end { total += scores[base + j] }
+        let normalizer = std.simd.f32x4.splat(total)
+        let stop = end - end % 4
+        for v in 0..(stop / 4) {
+            let x = std.simd.f32x4.load_slice(scores, base + 4 * v)
+            std.simd.f32x4.store_slice(x / normalizer, mut scores, base + 4 * v)
+        }
+        for j in stop..end { scores[base + j] /= total }
+        for j in end..keys { scores[base + j] = 0.0f32 }
+    }
+}
+
+// Only append columns that become visible to a new block of queries.
+// Every K/V row is copied at most once per head, including partial tiles.
+priv fn extend_panel(mut block: Matrix, src: [f32], offset: u64, rows: u64) {
+    let end = offset + rows * block.dims[1]
+    for x in src[offset + block.data.len()..end] { block.data.push(x) }
+    block.dims[0] = rows
+}
+
+// Recompute the same tile for the reverse pass. K and V are packed once per
+// head. Accumulation into the original offsets handles broadcast GQA heads.
+priv fn tiled_attention(q: Matrix, k: Matrix, v: Matrix, p: AttentionPlan, causal: bool,
+        batches: u64, saved: [f32], grad: [f32], mut out: [f32], mut dk: [f32], mut dv: [f32])
+        needs { Compute } fails { Error } {
+    let scale = 1.0f32 / std.f32.sqrt(p.width.to_f32())
+    let limit = if causal && p.queries < p.keys { p.queries } else { p.keys }
+    let scratch = Vec.filled(limit, 0.0f32)
+    for h in 0..batches {
+        let qa = project(p.batch, p.q_step, h) * p.queries * p.width
+        let ka = project(p.batch, p.k_step, h) * p.keys * p.width
+        let va = project(p.batch, p.v_step, h) * p.keys * p.features
+        let keys = Matrix { dims: [0, p.width], data: Vec.with_capacity(limit * p.width) }
+        let values = Matrix { dims: [0, p.features], data: Vec.with_capacity(limit * p.features) }
+        let first = 0u64
+        while first < p.queries {
+            let rows = if p.queries - first > 32 { 32u64 } else { p.queries - first }
+            let visible = if causal && first + rows < p.keys { first + rows } else { p.keys }
+            if keys.dims[0] < visible {
+                extend_panel(mut keys, k.data, ka, visible)
+                extend_panel(mut values, v.data, va, visible)
+            }
+            let x = qa + first * p.width
+            let y = (h * p.queries + first) * p.features
+            let query = panel(q.data, x, rows, p.width)?
+            let probs = Compute.gemm(query, keys, Gemm { tb: true })?
+            probabilities(mut probs.data.view_of_mut(), rows, visible, first, causal, scale,
+                mut scratch.view_of_mut())?
+            if grad.len() == 0 {
+                let output = Compute.gemm(probs, values, Gemm {})?
+                for i in 0..output.data.len() { out[y + i] = output.data[i] }
+            } else {
+                let g = panel(grad, y, rows, p.features)?
+                add_panel(mut dv, va, Compute.gemm(probs, g, Gemm { ta: true })?)
+                let ds = Compute.gemm(g, values, Gemm { tb: true })?
+                for i in 0..rows {
+                    let pos = y + i * p.features
+                    let correction = feature_dot(grad, pos, saved, pos, p.features)
+                    for j in 0..visible {
+                        let index = i * visible + j
+                        let weight = probs.data[index]
+                        ds.data[index] = if weight == 0.0f32 { 0.0f32 }
+                            else { weight * (ds.data[index] - correction) * scale }
+                    }
+                }
+                add_panel(mut out, x, Compute.gemm(ds, keys, Gemm {})?)
+                add_panel(mut dk, ka, Compute.gemm(ds, query, Gemm { ta: true })?)
+            }
+            first += rows
+        }
+    }
+}

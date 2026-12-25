@@ -1,0 +1,88 @@
+namespace hemera
+
+// One RoPE table per decoder pass, reused by all layers and their gradients.
+priv fn rotation_table(length: u64, width: u64, base: u64) -> Matrix fails { Error } {
+    let table = zeros([length, width])?
+    for pair in 0..(width / 2) {
+        let freq = 1.0f32 / std.f32.pow(base.to_f32(), (2 * pair).to_f32() / width.to_f32())
+        for pos in 0..length {
+            let index = pos * width + 2 * pair
+            table.data[index] = std.f32.cos(pos.to_f32() * freq)
+            table.data[index + 1] = std.f32.sin(pos.to_f32() * freq)
+        }
+    }
+    move table
+}
+
+// Pack tokens into contiguous [head, time, width] panels, optionally
+// rotating each pair in the same pass. Decoding can write a subrange of
+// a cache, with absolute positions independent of the destination offset.
+priv fn pack_heads(mut dst: [f32], src: [f32], heads: u64, table: Matrix,
+        position: u64, offset: u64, rotate: bool) {
+    let d = table.dims[1]
+    let stride = dst.len() / heads
+    let rows = src.len() / (heads * d)
+    for r in 0..rows {
+        let phase = (position + r) * d
+        for h in 0..heads {
+            let x = (r * heads + h) * d
+            let y = h * stride + (offset + r) * d
+            if rotate {
+                for j in 0..(d / 2) {
+                    let i = 2 * j
+                    let c = table.data[phase + i]
+                    let s = table.data[phase + i + 1]
+                    dst[y + i] = src[x + i] * c - src[x + i + 1] * s
+                    dst[y + i + 1] = src[x + i] * s + src[x + i + 1] * c
+                }
+            } else {
+                for j in 0..d { dst[y + j] = src[x + j] }
+            }
+        }
+    }
+}
+
+// The inverse permutation and negative rotation are also the adjoint.
+priv fn unpack_heads(mut dst: [f32], src: [f32], heads: u64, table: Matrix, rotate: bool) {
+    let d = table.dims[1]
+    let rows = table.dims[0]
+    for r in 0..rows {
+        for h in 0..heads {
+            let x = (h * rows + r) * d
+            let y = (r * heads + h) * d
+            if rotate {
+                for j in 0..(d / 2) {
+                    let i = 2 * j
+                    let c = table.data[r * d + i]
+                    let s = table.data[r * d + i + 1]
+                    dst[y + i] = src[x + i] * c + src[x + i + 1] * s
+                    dst[y + i + 1] = src[x + i + 1] * c - src[x + i] * s
+                }
+            } else {
+                for j in 0..d { dst[y + j] = src[x + j] }
+            }
+        }
+    }
+}
+
+priv fn transform_heads(shape: [u64], data: [f32], kv: u64, groups: u64, table: Matrix,
+        rotate: bool) -> Matrix fails { Error } {
+    let heads = kv * groups
+    let time = table.dims[0]
+    let d = table.dims[1]
+    let batch = shape[0]
+    let split = shape.len() == 3
+    if split {
+        if !same(shape, [batch, time, heads * d]) { fail Error.Shape }
+    } else if !same(shape, [batch, kv, groups, time, d]) { fail Error.Shape }
+    let result = if split { zeros([batch, kv, groups, time, d])? }
+        else { zeros([batch, time, heads * d])? }
+    let block = time * heads * d
+    for b in 0..batch {
+        let i = b * block
+        let dst = result.data.slice_mut(i, i + block)
+        if split { pack_heads(mut dst, data[i..i + block], heads, table, 0, 0, rotate) }
+        else { unpack_heads(mut dst, data[i..i + block], heads, table, rotate) }
+    }
+    move result
+}

@@ -61,36 +61,23 @@ pub fn CausalLM.bind(model: CausalLM, mut t: Tape) -> BoundLM fails { Error } {
 }
 
 priv fn project_tokens(mut t: Tape, x: Tensor, weight: Tensor) -> Tensor needs { Compute } fails { Error } {
-    let w = t.transpose(weight)?
-    t.matmul(x, w)?
-}
-
-priv fn groups(mut t: Tape, x: Tensor, kv: u64, group: u64, width: u64) -> Tensor needs { Compute } fails { Error } {
-    let batch = t.dims(x)?[0]
-    let length = t.dims(x)?[1]
-    let heads = t.reshape(x, [batch, length, kv * group, width])?
-    let split = t.swap_axes(heads, 1, 2)?
-    t.reshape(split, [batch, kv, group, length, width])?
+    let precision = if t.mixed { 1u64 } else { 0u64 }
+    record(mut t, .Projection(0), x, weight, precision, [])?
 }
 
 priv fn self_attention(mut t: Tape, x: Tensor, p: [Tensor], cfg: DecoderConfig,
-        padding: Option<Tensor>) -> Tensor needs { Compute } fails { Error } {
-    let batch = t.dims(x)?[0]
-    let time = t.dims(x)?[1]
-    let d = cfg.width / cfg.heads
-    let n = cfg.kv_heads
+        padding: Option<Tensor>, table: Tensor) -> Tensor needs { Compute } fails { Error } {
+    let kv = cfg.kv_heads
+    let q_layout = Op.Heads { kv, groups: cfg.heads / kv }
+    let kv_layout = Op.Heads { kv, groups: 1 }
     let queries = project_tokens(mut t, x, p[0])?
     let keys = project_tokens(mut t, x, p[1])?
     let values = project_tokens(mut t, x, p[2])?
-    let q = groups(mut t, queries, n, cfg.heads / n, d)?
-    let k = groups(mut t, keys, n, 1, d)?
-    let v = groups(mut t, values, n, 1, d)?
-    let qr = t.rope(q, cfg.rope_base)?
-    let kr = t.rope(k, cfg.rope_base)?
-    let attended = t.attention(qr, kr, v, true, padding)?
-    let heads = t.reshape(attended, [batch, cfg.heads, time, d])?
-    let merged = t.swap_axes(heads, 1, 2)?
-    let tokens = t.reshape(merged, [batch, time, cfg.width])?
+    let q = record(mut t, q_layout, queries, table, 1, [])?
+    let k = record(mut t, kv_layout, keys, table, 1, [])?
+    let v = record(mut t, kv_layout, values, table, 0, [])?
+    let attended = t.attention(q, k, v, true, padding)?
+    let tokens = record(mut t, q_layout, attended, table, 0, [])?
     project_tokens(mut t, tokens, p[3])?
 }
 
@@ -102,27 +89,41 @@ pub fn BoundLM.forward(net: BoundLM, mut t: Tape, ids: Tensor, padding: Option<T
     let seed = match training_seed { .Some(v) => v, .None => 0u64 }
     let rng = std.rand.seeded(seed)
     let training = training_seed is .Some(_) && cfg.dropout > 0.0f32
-    let x = t.gather(net.params[0], ids)?
+    let seeds: Vec<u64> = []
+    if training {
+        for i in 0..cfg.layers {
+            seeds.push(rng.next())
+            seeds.push(rng.next())
+        }
+    }
+    decoder_forward(mut t, cfg, net.params, ids, padding, seeds)?
+}
+
+// Both native and Python callers use the same tape. The caller owns the
+// dropout seeds so replaying a lazy graph also replays the same masks.
+priv fn decoder_forward(mut t: Tape, cfg: DecoderConfig, params: [Tensor], ids: Tensor,
+        padding: Option<Tensor>, seeds: [u64]) -> Tensor needs { Compute } fails { Error } {
+    let training = seeds.len() > 0
+    let phases = rotation_table(t.dims(ids)?[1], cfg.width / cfg.heads, cfg.rope_base)?
+    let table = t.nd(phases.dims, phases.data)?
+    let x = t.gather(params[0], ids)?
     for i in 0..cfg.layers {
         let start = 1 + i * 9
-        let p = net.params[start..start + 9]
-        let a = t.rms_norm(x)?
-        let h = t.mul(a, p[0])?
-        let attn = self_attention(mut t, h, p[1..5], cfg, padding)?
-        let residual = if training { t.dropout(attn, cfg.dropout, rng.next())? } else { attn }
+        let p = params[start..start + 9]
+        let h = record(mut t, .WeightedRms, x, p[0], 0, [])?
+        let attn = self_attention(mut t, h, p[1..5], cfg, padding, table)?
+        let residual = if training { t.dropout(attn, cfg.dropout, seeds[2 * i])? } else { attn }
         x = t.add(x, residual)?
-        let b = t.rms_norm(x)?
-        let y = t.mul(b, p[5])?
+        let y = record(mut t, .WeightedRms, x, p[5], 0, [])?
         let gate = project_tokens(mut t, y, p[6])?
         let up = project_tokens(mut t, y, p[7])?
         let hidden = t.swiglu(gate, up)?
         let down = project_tokens(mut t, hidden, p[8])?
-        let ff = if training { t.dropout(down, cfg.dropout, rng.next())? } else { down }
+        let ff = if training { t.dropout(down, cfg.dropout, seeds[2 * i + 1])? } else { down }
         x = t.add(x, ff)?
     }
-    let norm = t.rms_norm(x)?
-    let features = t.mul(norm, net.params[net.params.len() - 1])?
-    project_tokens(mut t, features, net.params[0])?
+    let features = record(mut t, .WeightedRms, x, params[params.len() - 1], 0, [])?
+    project_tokens(mut t, features, params[0])?
 }
 
 pub fn BoundLM.clip_grad_norm(net: BoundLM, mut t: Tape, limit: f32) -> f64 fails { Error } {

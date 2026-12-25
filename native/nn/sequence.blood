@@ -43,9 +43,32 @@ priv fn mask_keys(a: Matrix, mask: Matrix, data: [f32], inverse: bool) -> Matrix
     move out
 }
 
+priv fn centered_logits(mut shifted: [f32], row: [f32], scale: f32 = 1.0f32) -> f32 {
+    let classes = row.len()
+    let top = row[0]
+    let peak = std.simd.f32x4.splat(top)
+    let stop = classes - (classes % 4)
+    for v in 0..(stop / 4) {
+        peak = std.simd.f32x4.max(peak, std.simd.f32x4.load_slice(row, 4 * v))
+    }
+    top = std.simd.f32x4.reduce_max(peak)
+    for j in stop..classes { if row[j] > top { top = row[j] } }
+    // Attention scales by a positive constant, so the maximum can be
+    // selected before scaling. Keep scale-before-subtract FP32 rounding.
+    top *= scale
+    let offset = std.simd.f32x4.splat(top)
+    let factor = std.simd.f32x4.splat(scale)
+    for v in 0..(stop / 4) {
+        let logits = std.simd.f32x4.load_slice(row, 4 * v)
+        std.simd.f32x4.store_slice(logits * factor - offset, mut shifted, 4 * v)
+    }
+    for j in stop..classes { shifted[j] = row[j] * scale - top }
+    top
+}
+
 // Cross entropy over the last axis. Skip -100 labels entirely. One row of
 // logits is reduced at a time, without materializing one-hot or log-prob tables.
-priv fn token_loss(x: Matrix, ids: Matrix, seed: [f32]) -> Matrix fails { Error } {
+priv fn token_loss(x: Matrix, ids: Matrix, seed: [f32]) -> Matrix needs { Compute } fails { Error } {
     let rank = x.dims.len()
     if rank < 2 || !same(x.dims[0..rank - 1], ids.dims) { fail Error.Shape }
     let classes = x.dims[rank - 1]
@@ -58,22 +81,37 @@ priv fn token_loss(x: Matrix, ids: Matrix, seed: [f32]) -> Matrix fails { Error 
     if live == 0 { fail Error.Shape }
     let reverse = seed.len() != 0
     let out = if reverse { zeros(x.dims.clone())? } else { zeros([])? }
+    let vector = classes >= 32
+    let scratch = if vector { classes } else { 0u64 }
+    let shifted = Vec.filled(scratch, 0.0f32)
+    let exps = Vec.filled(scratch, 0.0f32)
     let total = 0.0f64
     for i in 0..ids.data.len() {
         if ids.data[i] == -100.0f32 { continue }
         let start = i * classes
         let target = start + ids.data[i].to_u64()
         let top = x.data[start]
-        for j in start..(start + classes) { if x.data[j] > top { top = x.data[j] } }
         let z = 0.0f64
-        for j in start..(start + classes) {
-            let exp = std.f32.exp(x.data[j] - top)
-            z += exp.to_f64()
-            if reverse { out.data[j] = exp }
+        if vector {
+            top = centered_logits(mut shifted.view_of_mut(), x.data[start..start + classes])
+            Compute.exp(mut exps.view_of_mut(), shifted)?
+            for e in exps { z += e.to_f64() }
+        } else {
+            for j in start..(start + classes) { if x.data[j] > top { top = x.data[j] } }
+            for j in start..(start + classes) {
+                let exp = std.f32.exp(x.data[j] - top)
+                z += exp.to_f64()
+                if reverse { out.data[j] = exp }
+            }
         }
         if reverse {
             let scale = seed[0] / live.to_f32()
-            for j in start..(start + classes) { out.data[j] *= scale / z.to_f32() }
+            let norm = scale / z.to_f32()
+            if vector {
+                for j in 0..classes { out.data[start + j] = exps[j] * norm }
+            } else {
+                for j in start..(start + classes) { out.data[j] *= norm }
+            }
             out.data[target] -= scale
         } else {
             total += (top - x.data[target]).to_f64() + std.f64.ln(z)
@@ -107,8 +145,5 @@ pub fn Tape.rms_norm(mut t: Tape, x: Tensor, eps: f32 = 0.000001f32) -> Tensor n
 }
 
 pub fn Tape.swiglu(mut t: Tape, gate: Tensor, up: Tensor) -> Tensor needs { Compute } fails { Error } {
-    if !same(t.dims(gate)?, t.dims(up)?) { fail Error.Shape }
-    let sigmoid = t.sigmoid(gate)?
-    let silu = t.mul(gate, sigmoid)?
-    t.mul(silu, up)?
+    record(mut t, .SwiGlu, gate, up, 0, [])?
 }

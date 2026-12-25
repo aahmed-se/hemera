@@ -77,3 +77,32 @@ test "native grouped-query decoder learns next tokens and rejects stale bindings
         }
     }
 }
+
+test "native greedy decoding respects EOS and the sliding context" {
+    provide { Reference } {
+        let cfg = DecoderConfig { vocab_size: 7, context_length: 4, width: 8, layers: 2,
+            heads: 2, kv_heads: 1, hidden: 11 }
+        let model = CausalLM.new(cfg, 91)?
+        let t = Tape.new()
+        let net = model.bind(mut t)?
+        let prompt = t.nd([1, 2], [2.0f32, 1.0f32])?
+        let ids = net.greedy(t, prompt, 7)?
+        let stop = net.greedy(t, prompt, 7, .Some(ids[0]))?
+        assert stop.len() == 1 && stop[0] == ids[0]
+        assert (try net.greedy(t, prompt, 1, .Some(7))) is .Err(Error.Shape)
+        let history: Vec<f32> = [2.0f32, 1.0f32]
+        for id in ids {
+            let first = if history.len() > 4 { history.len() - 4 } else { 0u64 }
+            let window = t.nd([1, history.len() - first], history[first..history.len()])?
+            let logits = net.forward(mut t, window)?
+            let scores = t.values(logits)?
+            let start = scores.len() - 7
+            let best = 0u64
+            for i in 1..7 {
+                if scores[start + i] > scores[start + best] { best = i }
+            }
+            assert id == best
+            history.push(id.to_f32())
+        }
+    }
+}
