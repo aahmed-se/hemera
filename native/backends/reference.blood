@@ -1,0 +1,34 @@
+namespace hemera
+
+pub layer Reference: Compute {
+    fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
+        let ta = options.ta
+        let tb = options.tb
+        if options.half {
+            let left = rounded(a)?
+            let right = rounded(b)?
+            return reference_product(left, right, ta, tb)?
+        }
+        return reference_product(a, b, ta, tb)?
+    }
+}
+
+priv fn reference_product(a: Matrix, b: Matrix, ta: bool, tb: bool) -> Matrix fails { Error } {
+    let p = product(a, b, ta, tb)?
+    let result = product_output(p)?
+    for batch in 0..count(p.batch)? {
+        let x = project(p.batch, p.left, batch) * p.m * p.k
+        let y = project(p.batch, p.right, batch) * p.k * p.n
+        let z = batch * p.m * p.n
+        for i in 0..p.m {
+            for t in 0..p.k {
+                let av = if ta { a.data[x + t * p.m + i] } else { a.data[x + i * p.k + t] }
+                for j in 0..p.n {
+                    let bv = if tb { b.data[y + j * p.k + t] } else { b.data[y + t * p.n + j] }
+                    result.data[z + i * p.n + j] += av * bv
+                }
+            }
+        }
+    }
+    move result
+}

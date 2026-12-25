@@ -1,0 +1,33 @@
+Package {
+    name: "hemera"
+    version: "0.8.0"
+    entry: "hemera.demo.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: ["hm_*", "cblas_sgemm", "@indirect",
+            "MTLCreateSystemDefaultDevice",
+            "MPSSupportsMTLDevice",
+            "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop",
+            "memcpy",
+            "MPSMatrixMultiplication",
+            "MPSMatrixDescriptor",
+            "MPSMatrix",
+            "alloc",
+            "release",
+            "newCommandQueue",
+            "commandBuffer",
+            "newBufferWithBytes:length:options:",
+            "newBufferWithLength:options:",
+            "contents",
+            "length",
+            "matrixDescriptorWithRows:columns:rowBytes:dataType:",
+            "initWithBuffer:offset:descriptor:",
+            "initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:",
+            "encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:",
+            "commit",
+            "waitUntilCompleted",
+            "status"]
+        macos: Link { frameworks: ["Accelerate", "Metal", "MetalPerformanceShaders", "Foundation"] }
+    }
+}

@@ -1,0 +1,181 @@
+namespace hemera
+
+// For a batched product, sum over the batch axes broadcast in the forward pass.
+priv fn sum_to(move g: Matrix, target: Matrix) -> Vec<f32> {
+    if g.data.len() == target.data.len() {
+        let Matrix { data, .. } = move g
+        return move data
+    }
+    let result = Vec.filled(target.data.len(), 0.0f32)
+    let steps = strides(target.dims)
+    for i in 0..g.data.len() {
+        result[project(g.dims, steps, i)] += g.data[i]
+    }
+    move result
+}
+
+priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f32>, Vec<f32>) needs { Compute } fails { Error } {
+    if node.op is .Projection(handle) {
+        let g = Matrix { dims: node.value.dims.clone(), data: grad.clone() }
+        // y = a @ b.T. FP32 reuses the same weight for dA. Mixed adjoints
+        // keep the upstream gradient in FP32, even when b was uploaded as FP16.
+        let left = if node.axis == 1 {
+            Compute.gemm(g, rounded(b)?, Gemm { ta: false, tb: false, half: false })?
+        } else { cached_projection(g, b, handle, false, false)? }
+        let right = if node.axis == 1 {
+            Compute.gemm(g, rounded(a)?, Gemm { ta: true, tb: false, half: false })?
+        } else { Compute.gemm(g, a, Gemm { ta: true, tb: false, half: false })? }
+        return (sum_to(move left, a), sum_to(move right, b))
+    }
+    if node.op == Op.Matmul {
+        let g = Matrix { dims: node.value.dims.clone(), data: grad.clone() }
+        // Recreate only the rounded operand needed by each FP32 adjoint.
+        let left = if node.axis == 1 {
+            Compute.gemm(g, rounded(b)?, Gemm { ta: false, tb: true, half: false })?
+        } else { Compute.gemm(g, b, Gemm { ta: false, tb: true, half: false })? }
+        let right = if node.axis == 1 {
+            Compute.gemm(rounded(a)?, g, Gemm { ta: true, tb: false, half: false })?
+        } else { Compute.gemm(a, g, Gemm { ta: true, tb: false, half: false })? }
+        return (sum_to(move left, a), sum_to(move right, b))
+    }
+    if node.op == Op.TokenLoss || node.op == Op.MaskKeys {
+        let g = if node.op == Op.TokenLoss { token_loss(a, b, grad)? } else { mask_keys(a, b, grad, true)? }
+        let Matrix { data, .. } = move g
+        return (move data, Vec.filled(b.data.len(), 0.0f32))
+    }
+    if node.op == Op.Rope {
+        let Matrix { data, .. } = rotary(a, grad, node.axis, true)?
+        return (move data, [])
+    }
+    let ga = Vec.filled(a.data.len(), 0.0f32)
+    let gb: Vec<f32> = []
+    match node.op {
+        .Add | .Sub | .Mul | .Div | .Bce => {
+            gb = Vec.filled(b.data.len(), 0.0f32)
+            let left = strides(a.dims)
+            let right = strides(b.dims)
+            for i in 0..grad.len() {
+                let ia = project(node.value.dims, left, i)
+                let ib = project(node.value.dims, right, i)
+                let g = grad[i]
+                let u = a.data[ia]
+                let v = b.data[ib]
+                match node.op {
+                    .Add => { ga[ia] += g; gb[ib] += g }
+                    .Sub => { ga[ia] += g; gb[ib] -= g }
+                    .Mul => { ga[ia] += g * v; gb[ib] += g * u }
+                    .Div => { ga[ia] += g / v; gb[ib] -= g * (u / v) / v }
+                    .Bce => { ga[ia] += g * (sigmoid(u) - v); gb[ib] -= g * u }
+                    _ => fail Error.InvalidProgram
+                }
+            }
+        }
+        .Reshape => { ga = grad.clone() }
+        .Windowed(w) => {
+            let Matrix { data, .. } = windows(a, w, grad)?
+            ga = move data
+        }
+        .Swap { x, y } => {
+            let Matrix { data, .. } = swap_axes(node.value.dims, grad, x, y)?
+            ga = move data
+        }
+        .Causal => {
+            let Matrix { data, .. } = causal(a.dims, grad, true)?
+            ga = move data
+        }
+        .Gather => {
+            let Matrix { data, .. } = gather(a, b, grad)?
+            ga = move data
+            gb = Vec.filled(b.data.len(), 0.0f32)
+        }
+        .Transpose => {
+            let rows = a.dims[a.dims.len() - 2]
+            let cols = a.dims[a.dims.len() - 1]
+            for batch in 0..(a.data.len() / (rows * cols)) {
+                let base = batch * rows * cols
+                for i in 0..rows {
+                    for j in 0..cols { ga[base + i * cols + j] = grad[base + j * rows + i] }
+                }
+            }
+        }
+        .Sum | .Mean | .SumDim | .MeanDim => {
+            let r = reduction(node.op, a, node.axis)?
+            for i in 0..a.data.len() { ga[i] = grad[reduced_index(r, i)] / r.divisor }
+        }
+        .LogSoftmax => {
+            let cols = a.dims[a.dims.len() - 1]
+            for i in 0..(a.data.len() / cols) {
+                let base = i * cols
+                let total: f32 = 0.0
+                for j in 0..cols { total += grad[base + j] }
+                for j in 0..cols {
+                    let p = base + j
+                    ga[p] = grad[p] - std.f32.exp(node.value.data[p]) * total
+                }
+            }
+        }
+        .Relu | .Tanh | .Sigmoid | .Exp | .Log | .Rsqrt => {
+            for i in 0..a.data.len() {
+                let y = node.value.data[i]
+                let g = grad[i]
+                ga[i] = match node.op {
+                    .Relu => if a.data[i] > 0.0f32 { g } else { 0.0f32 }
+                    .Tanh => g * (1.0f32 - y * y)
+                    .Sigmoid => g * y * (1.0f32 - y)
+                    .Exp => g * y
+                    .Log => g / a.data[i]
+                    .Rsqrt => -0.5f32 * g * y * y * y
+                    _ => fail Error.InvalidProgram
+                }
+            }
+        }
+        .Leaf | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope => fail Error.InvalidProgram
+    }
+    (move ga, move gb)
+}
+
+priv fn accumulate(mut dest: Vec<f32>, move delta: Vec<f32>) {
+    if dest.len() == 0 {
+        dest = move delta
+    } else {
+        for i in 0..delta.len() { dest[i] += delta[i] }
+    }
+}
+
+/// Compute a fresh gradient set for all ancestors of a scalar, in reverse
+/// construction order. Nodes unrelated to this loss are deliberately skipped.
+pub fn Tape.backward(mut t: Tape, loss: Tensor) needs { Compute } fails { Error } {
+    let _ = t.item(loss)?
+    t.backward_with(loss, [1.0f32])?
+}
+
+/// Compute the vector-Jacobian product with a flat seed matching the output.
+pub fn Tape.backward_with(mut t: Tape, loss: Tensor, seed: [f32]) needs { Compute } fails { Error } {
+    if seed.len() != t.values(loss)?.len() { fail Error.Shape }
+    let initial: Vec<f32> = Vec.with_capacity(seed.len())
+    for v in seed { initial.push(v) }
+    let grads: Vec<Vec<f32>> = Vec.with_capacity(loss.id + 1)
+    for _i in 0..loss.id { grads.push([]) }
+    grads.push(move initial)
+    let cursor = loss.id + 1
+    while cursor > 0 {
+        cursor -= 1
+        if grads[cursor].len() == 0 || t.nodes[cursor].op == Op.Leaf { continue }
+        let a = t.nodes[cursor].a
+        let b = t.nodes[cursor].b
+        if t.nodes[cursor].op is .Attention(spec) {
+            let (dq, dk, dv) = attention_backward(t, t.nodes[cursor], spec, grads[cursor])?
+            accumulate(mut grads[a], move dq)
+            accumulate(mut grads[b], move dk)
+            accumulate(mut grads[spec.value], move dv)
+            if spec.use_mask && grads[spec.padding].len() == 0 {
+                grads[spec.padding] = Vec.filled(t.nodes[spec.padding].value.data.len(), 0.0f32)
+            }
+            continue
+        }
+        let (ga, gb) = derivatives(t.nodes[cursor], t.nodes[a].value, t.nodes[b].value, grads[cursor])?
+        accumulate(mut grads[a], move ga)
+        if gb.len() > 0 { accumulate(mut grads[b], move gb) }
+    }
+    t.grads = move grads
+}

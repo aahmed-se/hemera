@@ -1,0 +1,124 @@
+namespace hemera
+
+@derive(Copy, Eq)
+priv enum Pooling { Patches, Max, Average }
+
+@derive(Copy, Eq)
+priv struct Window { kernel: u64, stride: u64, padding: u64, mode: Pooling }
+
+priv fn extent(input: u64, w: Window) -> u64 fails { Error } {
+    if w.kernel == 0 || w.kernel > MAX_ITEMS || w.stride == 0 || w.stride > MAX_ITEMS ||
+        w.padding > MAX_ITEMS || input + 2 * w.padding < w.kernel { fail Error.Shape }
+    if w.mode != Pooling.Patches && w.padding > w.kernel / 2 { fail Error.Shape }
+    (input + 2 * w.padding - w.kernel) / w.stride + 1
+}
+
+// Patches are [N, C*k*k, out_h*out_w]. Pooling visits the same windows
+// directly, without a patch allocation. Backward adds overlapping contributions.
+priv fn windows(a: Matrix, w: Window, grad: [f32]) -> Matrix fails { Error } {
+    if a.dims.len() != 4 { fail Error.Shape }
+    let n = a.dims[0]
+    let c = a.dims[1]
+    let h = a.dims[2]
+    let width = a.dims[3]
+    let oh = extent(h, w)?
+    let ow = extent(width, w)?
+    let area = size(w.kernel, w.kernel)?
+    let dims: Vec<u64> = if w.mode == Pooling.Patches { [n, c * area, oh * ow] } else { [n, c, oh, ow] }
+    let reverse = grad.len() != 0
+    let out = if reverse { zeros(a.dims.clone())? } else { zeros(move dims)? }
+    for bc in 0..(n * c) {
+        for row in 0..oh {
+            for col in 0..ow {
+                let pooled = (bc * oh + row) * ow + col
+                let best = a.data.len()
+                for kr in 0..w.kernel {
+                    let ir = row * w.stride + kr
+                    if ir < w.padding || ir >= h + w.padding { continue }
+                    for kc in 0..w.kernel {
+                        let ic = col * w.stride + kc
+                        if ic < w.padding || ic >= width + w.padding { continue }
+                        let src = (bc * h + (ir - w.padding)) * width + (ic - w.padding)
+                        match w.mode {
+                            .Patches => {
+                                let dst = ((bc * area + kr * w.kernel + kc) * oh + row) * ow + col
+                                if reverse { out.data[src] += grad[dst] } else { out.data[dst] = a.data[src] }
+                            }
+                            .Max => {
+                                if best == a.data.len() || a.data[src] > a.data[best] { best = src }
+                            }
+                            .Average => {
+                                if reverse { out.data[src] += grad[pooled] / area.to_f32() }
+                                else { out.data[pooled] += a.data[src] }
+                            }
+                        }
+                    }
+                }
+                if w.mode == Pooling.Max {
+                    if best == a.data.len() { fail Error.Shape }
+                    if reverse { out.data[best] += grad[pooled] } else { out.data[pooled] = a.data[best] }
+                } else if w.mode == Pooling.Average && !reverse {
+                    out.data[pooled] = out.data[pooled] / area.to_f32()
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn Tape.unfold(mut t: Tape, x: Tensor, kernel: u64, stride: u64 = 1, padding: u64 = 0) -> Tensor needs { Compute } fails { Error } {
+    let w = Window { kernel, stride, padding, mode: .Patches }
+    record(mut t, .Windowed(w), x, x, 0, [])?
+}
+
+pub fn Tape.max_pool2d(mut t: Tape, x: Tensor, kernel: u64, stride: u64, padding: u64 = 0) -> Tensor needs { Compute } fails { Error } {
+    let w = Window { kernel, stride, padding, mode: .Max }
+    record(mut t, .Windowed(w), x, x, 0, [])?
+}
+
+pub fn Tape.avg_pool2d(mut t: Tape, x: Tensor, kernel: u64, stride: u64, padding: u64 = 0) -> Tensor needs { Compute } fails { Error } {
+    let w = Window { kernel, stride, padding, mode: .Average }
+    record(mut t, .Windowed(w), x, x, 0, [])?
+}
+
+/// NCHW input and OIHW weight. Lowering to matmul reuses all compute layers.
+pub fn Tape.conv2d(mut t: Tape, x: Tensor, weight: Tensor, stride: u64 = 1, padding: u64 = 0) -> Tensor needs { Compute } fails { Error } {
+    let d = t.dims(x)?
+    let f = t.dims(weight)?
+    if d.len() != 4 || f.len() != 4 || d[1] != f[1] || f[2] != f[3] { fail Error.Shape }
+    let kernel = f[2]
+    let w = Window { kernel, stride, padding, mode: .Patches }
+    let n = d[0]
+    let channels = f[0]
+    let inner = f[1] * kernel * kernel
+    let oh = extent(d[2], w)?
+    let ow = extent(d[3], w)?
+    let patches = t.unfold(x, kernel, stride, padding)?
+    let filters = t.reshape(weight, [channels, inner])?
+    let product = t.matmul(filters, patches)?
+    t.reshape(product, [n, channels, oh, ow])?
+}
+
+/// A linear parameter bank stores flattened filters and their shared biases.
+pub struct Conv2d {
+    pub filters: Linear,
+    priv channels: u64,
+    priv kernel: u64,
+    priv stride: u64,
+    priv padding: u64
+}
+
+pub fn Conv2d.new(inputs: u64, outputs: u64, kernel: u64, seed: u64, stride: u64 = 1,
+        padding: u64 = 0) -> Conv2d fails { Error } {
+    let width = count([inputs, kernel, kernel])?
+    if stride == 0 || stride > MAX_ITEMS || padding > MAX_ITEMS { fail Error.Shape }
+    Conv2d { filters: Linear.new(width, outputs, seed)?, channels: inputs, kernel, stride, padding }
+}
+
+pub fn Conv2d.forward(layer: Conv2d, mut t: Tape, params: BoundLinear, x: Tensor) -> Tensor needs { Compute } fails { Error } {
+    let outputs = layer.filters.outputs
+    let w = t.reshape(params.weight, [outputs, layer.channels, layer.kernel, layer.kernel])?
+    let y = t.conv2d(x, w, layer.stride, layer.padding)?
+    let bias = t.reshape(params.bias, [1, outputs, 1, 1])?
+    t.add(y, bias)?
+}

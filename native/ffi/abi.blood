@@ -1,0 +1,196 @@
+namespace hemera
+
+// ABI 3. Code 31 is FP16-input matmul. Leaves are (0, rank, dims...), reshapes (18, src, rank, dims...).
+// Windows carry kernel, stride and padding, swaps carry two axes. Other
+// instructions are (op, src, rhs_or_axis). References index previous
+// instructions, independent of the number of primitive nodes each creates.
+priv fn dispatch(mut t: Tape, code: u64, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
+    match code {
+        1 => t.add(a, b)?
+        2 => t.sub(a, b)?
+        3 => t.mul(a, b)?
+        4 => t.div(a, b)?
+        5 | 31 => {
+            t.mixed = code == 31
+            t.matmul(a, b)?
+        }
+        6 => t.transpose(a)?
+        7 => t.relu(a)?
+        8 => t.tanh(a)?
+        9 => t.sigmoid(a)?
+        10 => t.exp(a)?
+        11 => t.log(a)?
+        12 => t.sum(a)?
+        13 => t.mean(a)?
+        16 => t.log_softmax(a)?
+        17 => t.cross_entropy(a, b)?
+        19 => t.bce_with_logits(a, b)?
+        24 => t.rsqrt(a)?
+        25 => t.causal_mask(a)?
+        26 => t.gather(a, b)?
+        28 => t.mask_keys(a, b)?
+        29 => t.token_loss(a, b)?
+        _ => fail Error.InvalidProgram
+    }
+}
+
+priv fn status(err: Error) -> i32 {
+    match err {
+        .Shape => 1
+        .TooLarge => 2
+        .InvalidTensor => 3
+        .MissingGradient => 4
+        .NonScalar => 5
+        .BackendUnavailable => 6
+        .InvalidProgram => 7
+        .InvalidOptimizer => 8
+        .InvalidCheck => 9
+        .PrecisionOverflow => 10
+    }
+}
+
+priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut result: [f32], mut grads: [f32])
+    needs { Compute } fails { Error } {
+    if program.len() == 0 { fail Error.InvalidProgram }
+    if grads.len() != 0 && grads.len() != data.len() { fail Error.Shape }
+    if seed.len() != 0 && (seed.len() != result.len() || grads.len() == 0) { fail Error.Shape }
+    let tape = Tape.new()
+    let tensors: Vec<Tensor> = []
+    let leaves: Vec<Tensor> = []
+    let projection = 0u64
+    let offset = 0u64
+    let pc = 0u64
+    while pc < program.len() {
+        if program.len() - pc < 2 { fail Error.InvalidProgram }
+        let code = program[pc]
+        let a = program[pc + 1]
+        pc += 2
+        if code == 0 {
+            if a > program.len() - pc { fail Error.InvalidProgram }
+            let dims = program[pc..pc + a]
+            pc += a
+            let n = count(dims)?
+            if n > data.len() - offset { fail Error.Shape }
+            let leaf = tape.nd(dims, data[offset..offset + n])?
+            tensors.push(leaf)
+            leaves.push(leaf)
+            offset += n
+        } else {
+            if a >= tensors.len() || pc == program.len() { fail Error.InvalidProgram }
+            let b = program[pc]
+            pc += 1
+            if code == 18 {
+                if b > program.len() - pc { fail Error.InvalidProgram }
+                tensors.push(tape.reshape(tensors[a], program[pc..pc + b])?)
+                pc += b
+            } else if code >= 20 && code <= 22 {
+                if program.len() - pc < 2 { fail Error.InvalidProgram }
+                let stride = program[pc]
+                let padding = program[pc + 1]
+                pc += 2
+                let x = tensors[a]
+                let y = match code {
+                    20 => tape.unfold(x, b, stride, padding)?
+                    21 => tape.max_pool2d(x, b, stride, padding)?
+                    _ => tape.avg_pool2d(x, b, stride, padding)?
+                }
+                tensors.push(y)
+            } else if code == 23 {
+                if pc == program.len() { fail Error.InvalidProgram }
+                tensors.push(tape.swap_axes(tensors[a], b, program[pc])?)
+                pc += 1
+            } else if code == 32 || code == 33 {
+                if b >= tensors.len() || projection >= weights.len() { fail Error.InvalidProgram }
+                let op = Op.Projection(weights[projection])
+                tensors.push(record(mut tape, op, tensors[a], tensors[b], code - 32, [])?)
+                projection += 1
+            } else if code == 30 {
+                // [30, q, k, v, padding + 1 (zero if absent), causal]
+                if program.len() - pc < 3 { fail Error.InvalidProgram }
+                let v = program[pc]
+                let mask = program[pc + 1]
+                let causal = program[pc + 2]
+                pc += 3
+                if b >= tensors.len() || v >= tensors.len() || mask > tensors.len() || causal > 1 { fail Error.InvalidProgram }
+                let padding: Option<Tensor> = if mask == 0 { .None } else { .Some(tensors[mask - 1]) }
+                tensors.push(tape.attention(tensors[a], tensors[b], tensors[v], causal == 1, padding)?)
+            } else if code == 27 {
+                tensors.push(tape.rope(tensors[a], b)?)
+            } else if code == 14 {
+                tensors.push(tape.sum_dim(tensors[a], b)?)
+            } else if code == 15 {
+                tensors.push(tape.mean_dim(tensors[a], b)?)
+            } else {
+                if b >= tensors.len() { fail Error.InvalidProgram }
+                tensors.push(dispatch(mut tape, code, tensors[a], tensors[b])?)
+            }
+        }
+    }
+    if projection != weights.len() { fail Error.InvalidProgram }
+    if offset != data.len() { fail Error.Shape }
+    let last = tensors[tensors.len() - 1]
+    let values = tape.values(last)?
+    if values.len() != result.len() { fail Error.Shape }
+    for i in 0..values.len() { result[i] = values[i] }
+    if grads.len() > 0 {
+        if seed.len() == 0 { tape.backward(last)? } else { tape.backward_with(last, seed)? }
+        let dest = 0u64
+        for leaf in leaves {
+            let g = tape.grad(leaf)?
+            for j in 0..g.len() { grads[dest + j] = g[j] }
+            dest += g.len()
+        }
+    }
+}
+
+@export("hm_abi")
+pub fn abi_version() -> i32 { 3 }
+
+@export("hm_has_accelerate")
+pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }
+
+@export("hm_run")
+pub fn run_graph(mode: i32, program: [u64], data: [f32], seed: [f32], mut result: [f32], mut grads: [f32]) -> i32 {
+    try {
+        if mode == 0 {
+            provide { Reference } { evaluate(program, [], data, seed, mut result, mut grads)? }
+        } else if mode == 1 && std.os.macos() {
+            provide { Apple, Accelerate } { evaluate(program, [], data, seed, mut result, mut grads)? }
+        } else if mode == 2 && std.os.macos() {
+            provide { MetalSys, Metal } { evaluate(program, [], data, seed, mut result, mut grads)? }
+        } else {
+            return 6
+        }
+        0
+    } catch {
+        err => status(err)
+    }
+}
+
+@export("hm_sgd")
+pub fn update_sgd(mut x: [f32], g: [f32], lr: f32) -> i32 {
+    try { sgd(mut x, g, lr)?; 0 } catch { err => status(err) }
+}
+
+@export("hm_adam")
+pub fn update_adam(mut x: [f32], g: [f32], mut m: [f32], mut v: [f32], step: u64, lr: f32,
+        b1: f32, b2: f32, eps: f32) -> i32 {
+    try { adam(mut x, g, mut m, mut v, step, lr, b1, b2, eps)?; 0 } catch { err => status(err) }
+}
+
+@export("hm_momentum")
+pub fn update_momentum(mut x: [f32], g: [f32], mut velocity: [f32], lr: f32, momentum: f32) -> i32 {
+    try { momentum_sgd(mut x, g, mut velocity, lr, momentum)?; 0 } catch { err => status(err) }
+}
+
+@export("hm_run_metal")
+pub fn run_resident_graph(program: [u64], weights: [u64], data: [f32], seed: [f32],
+        mut result: [f32], mut grads: [f32]) -> i32 {
+    if !std.os.macos() { return 6 }
+    provide { MetalSys, Metal } {
+        try {
+            evaluate(program, weights, data, seed, mut result, mut grads)?
+            0
+        } catch { err => status(err) }
+    }
+}

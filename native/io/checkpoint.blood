@@ -1,0 +1,85 @@
+namespace hemera
+
+// Portable model-only JSON. The same records are read and written by hm.save
+// and hm.load. Callers choose the storage service for the encoded text.
+@derive(std.Json)
+priv struct Entry { name: str, shape: Vec<u64>, values: Vec<f32> }
+
+@derive(std.Json)
+pub struct Checkpoint { priv version: u64, priv tensors: Vec<Entry> }
+
+pub fn Checkpoint.new() -> Checkpoint {
+    Checkpoint { version: 1, tensors: [] }
+}
+
+priv fn validate_entry(e: Entry) fails { Error } {
+    if e.name == "" || e.values.len() != count(e.shape)? { fail Error.Shape }
+    for value in e.values { if !value.is_finite() { fail Error.InvalidProgram } }
+}
+
+pub fn Checkpoint.put(mut ck: Checkpoint, name: str, dims: [u64], values: [f32]) fails { Error } {
+    for e in ck.tensors { if e.name == name { fail Error.InvalidProgram } }
+    let copy: Vec<f32> = Vec.with_capacity(values.len())
+    for v in values { copy.push(v) }
+    let entry = Entry { name: name.clone(), shape: dimensions(dims), values: move copy }
+    validate_entry(entry)?
+    ck.tensors.push(move entry)
+}
+
+pub fn Checkpoint.get(ck: Checkpoint, name: str, dims: [u64]) -> [f32] from { ck } fails { Error } {
+    for e in ck.tensors {
+        if e.name == name {
+            if !same(dims, e.shape) { fail Error.Shape }
+            return e.values.view_of()
+        }
+    }
+    fail Error.InvalidTensor
+}
+
+pub fn Checkpoint.encode(ck: Checkpoint) -> str {
+    std.json.encode(ck)
+}
+
+pub fn Checkpoint.decode(text: str) -> Checkpoint fails { Error } {
+    let ck: Checkpoint = try { std.json.decode<Checkpoint>(text)? } catch { _ => fail Error.InvalidProgram }
+    if ck.version != 1 { fail Error.InvalidProgram }
+    let names = Set.new<str>()
+    for entry in ck.tensors {
+        validate_entry(entry)?
+        if !names.insert(entry.name.clone()) { fail Error.InvalidProgram }
+    }
+    move ck
+}
+
+pub fn Sequential.state_dict(model: Sequential) -> Checkpoint fails { Error } {
+    let ck = Checkpoint.new()
+    let i = 0u64
+    for stage in model.stages {
+        let layer = stage.layer
+        ck.put("layers.${i}.weight", [layer.outputs, layer.inputs], layer.weight)?
+        ck.put("layers.${i}.bias", [layer.outputs], layer.bias)?
+        i += if stage.activation == Activation.Identity { 1u64 } else { 2u64 }
+    }
+    move ck
+}
+
+pub fn Sequential.load_state_dict(mut model: Sequential, ck: Checkpoint) fails { Error } {
+    if model.stages.len() * 2 != ck.tensors.len() { fail Error.Shape }
+    let fresh: Vec<Stage> = []
+    let i = 0u64
+    for stage in model.stages {
+        let n = stage.layer.inputs
+        let m = stage.layer.outputs
+        let weight = ck.get("layers.${i}.weight", [m, n])?
+        let bias = ck.get("layers.${i}.bias", [m])?
+        let w: Vec<f32> = Vec.with_capacity(weight.len())
+        let b: Vec<f32> = Vec.with_capacity(bias.len())
+        for v in weight { w.push(v) }
+        for v in bias { b.push(v) }
+        let layer = Linear { inputs: n, outputs: m, weight: move w, bias: move b }
+        fresh.push(Stage { layer: move layer, activation: stage.activation })
+        i += if stage.activation == Activation.Identity { 1u64 } else { 2u64 }
+    }
+    model.stages = move fresh
+    model.version += 1
+}

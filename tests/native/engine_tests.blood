@@ -1,0 +1,88 @@
+namespace hemera
+
+priv fn check_affine() needs { Compute } fails { Error } {
+    let t = Tape.new()
+    let x = t.tensor(2, 1, [1.0f32, 2.0f32])?
+    let w = t.scalar(0.0f32)?
+    let b = t.scalar(0.0f32)?
+    let target = t.tensor(2, 1, [3.0f32, 5.0f32])?
+    let y = t.matmul(x, w)?
+    let yhat = t.add(y, b)?
+    let loss = t.mse(yhat, target)?
+    assert t.item(loss)? == 17.0f32
+    t.backward(loss)?
+    assert t.grad(w)?[0] == -13.0f32
+    assert t.grad(b)?[0] == -8.0f32
+}
+
+test "MSE shared bias and matrix gradients" {
+    provide { Reference } { check_affine()? }
+}
+
+test "Accelerate forward and backward" {
+    assert has_accelerate() == (if std.os.macos() { 1i32 } else { 0i32 })
+    if std.os.macos() {
+        provide { Apple, Accelerate } { check_affine()? }
+    }
+}
+
+test "diamond graph accumulates and ignores unrelated expressions" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.tensor(1, 2, [2.0f32, 3.0f32])?
+        let _ignored = t.exp(x)?
+        let squared = t.mul(x, x)?
+        let both = t.add(squared, x)?
+        let loss = t.sum(both)?
+        assert t.item(loss)? == 18.0f32
+        t.backward(loss)?
+        let g = t.grad(x)?
+        assert g[0] == 5.0f32 && g[1] == 7.0f32
+    }
+}
+
+test "log softmax remains finite for large logits" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.tensor(2, 2, [1000.0f32, 1000.0f32, -999.0f32, -999.0f32])?
+        let labels = t.tensor(2, 2, [1.0f32, 0.0f32, 0.0f32, 1.0f32])?
+        let loss = t.cross_entropy(x, labels)?
+        assert (t.item(loss)? - 0.6931472f32).abs() < 0.00001f32
+        t.backward(loss)?
+        let g = t.grad(x)?
+        assert (g[0] + 0.25f32).abs() < 0.00001f32
+        assert (g[1] - 0.25f32).abs() < 0.00001f32
+    }
+}
+
+test "shape, scalar loss and graph ownership errors" {
+    provide { Reference } {
+        let t = Tape.new()
+        let other = Tape.new()
+        let x = t.tensor(1, 2, [1.0f32, 2.0f32])?
+        let y = other.scalar(3.0f32)?
+        assert (try t.add(x, y)) is .Err(Error.InvalidTensor)
+        assert (try t.matmul(x, x)) is .Err(Error.Shape)
+        assert (try t.backward(x)) is .Err(Error.NonScalar)
+        assert (try t.tensor(0, 2, [])) is .Err(Error.Shape)
+        assert (try t.tensor(1, 17_000_000, [])) is .Err(Error.TooLarge)
+    }
+}
+
+test "native SGD fits a straight line" {
+    provide { Reference } {
+        let model = Linear.new(1, 1, 32)?
+        for _step in 0..100 {
+            let t = Tape.new()
+            let x = t.tensor(3, 1, [-1.0f32, 0.0f32, 1.0f32])?
+            let y = t.tensor(3, 1, [-1.0f32, 1.0f32, 3.0f32])?
+            let bound = model.bind(mut t)?
+            let pred = bound.forward(mut t, x)?
+            let loss = t.mse(pred, y)?
+            t.backward(loss)?
+            model.step(t, bound, 0.1f32)?
+        }
+        assert (model.weight[0] - 2.0f32).abs() < 0.0001f32
+        assert (model.bias[0] - 1.0f32).abs() < 0.0001f32
+    }
+}

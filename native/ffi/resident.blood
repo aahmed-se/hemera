@@ -1,0 +1,68 @@
+namespace hemera
+
+// Private FFI. Handles are process-local, retained Objective-C pointers.
+// Callers must hold each handle live until a synchronous operation returns.
+priv fn transfer(move t: MetalTensor) -> u64 {
+    let MetalTensor { buffer } = move t
+    buffer.handle.raw
+}
+
+priv fn borrowed_buffer(raw: u64, dims: [u64], half: bool) -> BufferView {
+    BufferView { handle: Object { raw }, dims: dimensions(dims), half }
+}
+
+@export("hm_metal_upload")
+pub fn gpu_upload(dims: [u64], data: [f32], half: i32, mut out: [u64]) -> i32 {
+    if out.len() != 1 { return 1 }
+    provide { MetalSys } {
+        try {
+            let t = MetalTensor.upload(dims, data, half != 0)?
+            out[0] = transfer(move t)
+            0
+        } catch { err => status(err) }
+    }
+}
+
+@export("hm_metal_release")
+pub fn gpu_release(raw: u64) -> i32 {
+    if raw == 0 { return 1 }
+    provide { MetalSys } {
+        let t = MetalTensor { buffer: borrowed_buffer(raw, [], false) }
+        MetalTensor.release(move t)
+    }
+    0
+}
+
+@export("hm_metal_read")
+pub fn gpu_read(raw: u64, half: i32, mut out: [f32]) -> i32 {
+    provide { MetalSys } {
+        try {
+            let t = borrowed_buffer(raw, [out.len()], half != 0)
+            download(t, mut out)?
+            0
+        } catch { err => status(err) }
+    }
+}
+
+@export("hm_metal_product")
+pub fn gpu_product(a: u64, ad: [u64], b: u64, bd: [u64], flags: i32, alpha: f32, beta: f32,
+        dims: [u64], mut out: [u64]) -> i32 {
+    if out.len() != 1 || flags < 0 || flags > 7 { return 1 }
+    provide { MetalSys } {
+        try {
+            let ta = flags & 1 != 0
+            let tb = flags & 2 != 0
+            let half = flags & 4 != 0
+            let left = borrowed_buffer(a, ad, half)
+            let right = borrowed_buffer(b, bd, half)
+            if out[0] == 0 {
+                let t = resident_mm(left, right, ta, tb)?
+                out[0] = transfer(move t)
+            } else {
+                let dest = borrowed_buffer(out[0], dims, false)
+                resident_addmm(dest, left, right, ta, tb, alpha, beta)?
+            }
+            0
+        } catch { err => status(err) }
+    }
+}

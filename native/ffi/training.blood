@@ -1,0 +1,46 @@
+namespace hemera
+
+@export("hm_adamw")
+pub fn update_adamw(mut x: [f32], g: [f32], mut m: [f32], mut v: [f32], step: u64, lr: f32,
+        decay: f32, b1: f32, b2: f32, eps: f32) -> i32 {
+    try { adamw(mut x, g, mut m, mut v, step, lr, decay, b1, b2, eps)?; 0 } catch { err => status(err) }
+}
+
+@export("hm_clip")
+pub fn clip(mut g: [f32], limit: f32, mut result: [f64]) -> i32 {
+    try {
+        if result.len() != 1 { fail Error.Shape }
+        let norm = std.f64.sqrt(squared_norm(g)?)
+        let factor = clip_factor(norm, limit)?
+        for v in mut g { v *= factor }
+        result[0] = norm
+        0
+    } catch { err => status(err) }
+}
+
+@export("hm_dropout_mask")
+pub fn make_mask(mut mask: [f32], p: f32, seed: u64) -> i32 {
+    try { dropout_mask(mut mask, p, seed)?; 0 } catch { err => status(err) }
+}
+
+@export("hm_weighted_mean")
+pub fn weighted_mean(values: [f32], weights: [f64], mut out: [f32]) -> i32 {
+    if weights.len() == 0 || out.len() == 0 || values.len() / out.len() != weights.len() ||
+            values.len() % out.len() != 0 { return 1 }
+    let total = 0.0f64
+    for w in weights {
+        if !w.is_finite() || w < 0.0f64 { return 8 }
+        total += w
+    }
+    if !total.is_finite() || total == 0.0f64 { return 8 }
+    for i in 0..out.len() {
+        let sum = 0.0f64
+        for r in 0..weights.len() {
+            let v = values[r * out.len() + i]
+            if !v.is_finite() { return 8 }
+            sum += v.to_f64() * (weights[r] / total)
+        }
+        out[i] = sum.to_f32()
+    }
+    0
+}

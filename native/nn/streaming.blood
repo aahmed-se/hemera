@@ -1,0 +1,121 @@
+namespace hemera
+
+// The IDs for value and padding live in the opcode. Like a and b, they
+// refer to earlier tape nodes, so replay preserves shared inputs.
+@derive(Copy, Eq)
+priv struct AttentionSpec {
+    value: u64, padding: u64, use_mask: bool, causal: bool
+}
+
+priv struct AttentionPlan {
+    batch: Vec<u64>, q_step: Vec<u64>, k_step: Vec<u64>, v_step: Vec<u64>,
+    queries: u64, keys: u64, width: u64, features: u64
+}
+
+priv fn attention_plan(q: Matrix, k: Matrix, v: Matrix, mask: Matrix, spec: AttentionSpec) -> AttentionPlan fails { Error } {
+    if q.dims.len() < 2 || k.dims.len() < 2 || v.dims.len() < 2 { fail Error.Shape }
+    let a = q.dims.len() - 2
+    let b = k.dims.len() - 2
+    let c = v.dims.len() - 2
+    let width = q.dims[a + 1]
+    let keys = k.dims[b]
+    if width != k.dims[b + 1] || keys != v.dims[c] { fail Error.Shape }
+    let leading = broadcast(q.dims[0..a], k.dims[0..b])?
+    let batch = broadcast(leading, v.dims[0..c])?
+    if spec.use_mask {
+        if batch.len() == 0 || !same(mask.dims, [batch[0], keys]) { fail Error.Shape }
+        for flag in mask.data { if flag != 0.0f32 && flag != 1.0f32 { fail Error.Shape } }
+    }
+    AttentionPlan { batch: move batch, q_step: strides(q.dims[0..a]), k_step: strides(k.dims[0..b]),
+        v_step: strides(v.dims[0..c]), queries: q.dims[a], keys, width, features: v.dims[c + 1] }
+}
+
+// Reuse one row of softmax probabilities. Backward recomputes each row,
+// using dot(dOutput, output) for the softmax Jacobian's scalar correction.
+priv fn attention_pass(q: Matrix, k: Matrix, v: Matrix, mask: Matrix, spec: AttentionSpec,
+        p: AttentionPlan, saved: [f32], grad: [f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) fails { Error } {
+    let reverse = grad.len() != 0
+    let batches = count(p.batch)?
+    let n = count([batches, p.queries, p.features])?
+    let out = Vec.filled(if reverse { q.data.len() } else { n }, 0.0f32)
+    let dk = Vec.filled(if reverse { k.data.len() } else { 0u64 }, 0.0f32)
+    let dv = Vec.filled(if reverse { v.data.len() } else { 0u64 }, 0.0f32)
+    let row = Vec.filled(p.keys, 0.0f32)
+    let scale = 1.0f32 / std.f32.sqrt(p.width.to_f32())
+    for h in 0..batches {
+        let qa = project(p.batch, p.q_step, h) * p.queries * p.width
+        let ka = project(p.batch, p.k_step, h) * p.keys * p.width
+        let va = project(p.batch, p.v_step, h) * p.keys * p.features
+        let ma = if spec.use_mask { (h / (batches / p.batch[0])) * p.keys } else { 0u64 }
+        for i in 0..p.queries {
+            let x = qa + i * p.width
+            let y = (h * p.queries + i) * p.features
+            let end = if spec.causal && i + 1 < p.keys { i + 1 } else { p.keys }
+            let peak = std.f32.from_bits(0xff800000u32)
+            for j in 0..end {
+                if spec.use_mask && mask.data[ma + j] == 1.0f32 { continue }
+                let score = 0.0f32
+                let z = ka + j * p.width
+                for d in 0..p.width { score += q.data[x + d] * k.data[z + d] }
+                row[j] = score * scale
+                if row[j] > peak { peak = row[j] }
+            }
+            let total = 0.0f32
+            for j in 0..end {
+                if spec.use_mask && mask.data[ma + j] == 1.0f32 { row[j] = 0.0f32; continue }
+                row[j] = std.f32.exp(row[j] - peak)
+                total += row[j]
+            }
+            if total == 0.0f32 { continue }
+            let correction = 0.0f32
+            if reverse {
+                for d in 0..p.features { correction += grad[y + d] * saved[y + d] }
+            }
+            for j in 0..end {
+                if row[j] == 0.0f32 { continue }
+                let prob = row[j] / total
+                let w = va + j * p.features
+                if reverse {
+                    let dp = 0.0f32
+                    for d in 0..p.features {
+                        dp += grad[y + d] * v.data[w + d]
+                        dv[w + d] += prob * grad[y + d]
+                    }
+                    let ds = prob * (dp - correction) * scale
+                    let z = ka + j * p.width
+                    for d in 0..p.width {
+                        out[x + d] += ds * k.data[z + d]
+                        dk[z + d] += ds * q.data[x + d]
+                    }
+                } else {
+                    for d in 0..p.features { out[y + d] += prob * v.data[w + d] }
+                }
+            }
+        }
+    }
+    (move out, move dk, move dv)
+}
+
+priv fn stream_attention(t: Tape, a: u64, b: u64, spec: AttentionSpec) -> Matrix fails { Error } {
+    if spec.value >= t.nodes.len() || spec.padding >= t.nodes.len() { fail Error.InvalidTensor }
+    let q = t.nodes[a].value
+    let k = t.nodes[b].value
+    let v = t.nodes[spec.value].value
+    let mask = t.nodes[spec.padding].value
+    let p = attention_plan(q, k, v, mask, spec)?
+    let (data, _, _) = attention_pass(q, k, v, mask, spec, p, [], [])?
+    let dims = p.batch.clone()
+    dims.push(p.queries)
+    dims.push(p.features)
+    Matrix { dims: move dims, data: move data }
+}
+
+priv fn attention_backward(t: Tape, node: Node, spec: AttentionSpec, grad: [f32])
+        -> (Vec<f32>, Vec<f32>, Vec<f32>) fails { Error } {
+    let q = t.nodes[node.a].value
+    let k = t.nodes[node.b].value
+    let v = t.nodes[spec.value].value
+    let mask = t.nodes[spec.padding].value
+    let p = attention_plan(q, k, v, mask, spec)?
+    attention_pass(q, k, v, mask, spec, p, node.value.data, grad)?
+}

@@ -1,0 +1,114 @@
+namespace hemera
+
+priv fn check_batch() needs { Compute } fails { Error } {
+    let t = Tape.new()
+    let a = t.nd([2, 1, 1, 2], [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    let b = t.nd([1, 3, 2, 1], [1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32])?
+    let y = t.matmul(a, b)?
+    assert same(t.dims(y)?, [2, 3, 1, 1])
+    assert t.values(y)?[5] == 7.0f32
+    let avg = t.mean_dim(y, 1)?
+    assert t.values(avg)?[0] == 2.0f32
+    let loss = t.mean(avg)?
+    t.backward_with(y, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])?
+    assert t.grad(a)?[0] == 4.0f32 && t.grad(a)?[3] == 11.0f32
+    assert t.grad(b)?[1] == 18.0f32 && t.grad(b)?[4] == 21.0f32
+    assert t.gradcheck(loss, a)?
+    assert t.gradcheck(loss, b)?
+    assert t.grad(a)?[3] == 11.0f32
+    assert (try t.backward_with(y, [1.0f32])) is .Err(Error.Shape)
+}
+
+test "batched products reduce both broadcast gradients on each backend" {
+    provide { Reference } { check_batch()? }
+    if std.os.macos() {
+        provide { Apple, Accelerate } { check_batch()? }
+    }
+}
+
+test "rank, broadcast, reshape and vector matmul" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.ones([2, 1, 3])?
+        let offset = t.full([2, 1], 2.0f32)?
+        let y = t.add(x, offset)?
+        assert same(t.dims(y)?, [2, 2, 3])
+        let w = t.ones([3])?
+        let scores = t.matmul(y, w)?
+        assert same(t.dims(scores)?, [2, 2])
+        let flat = t.reshape(scores, [4])?
+        let loss = t.matmul(flat, flat)?
+        assert t.dims(loss)?.len() == 0 && t.item(loss)? == 324.0f32
+        t.backward(loss)?
+        assert t.grad(offset)?[1] == 108.0f32
+        assert (try t.sum_dim(x, 3)) is .Err(Error.Shape)
+        assert (try t.reshape(x, [1])) is .Err(Error.Shape)
+        assert (try t.nd([17_000_000], [])) is .Err(Error.TooLarge)
+        assert (try t.zeros([1, 0])) is .Err(Error.Shape)
+    }
+}
+
+test "central differences detect nonsmooth input and reject invalid epsilon" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.scalar(0.0f32)?
+        let y = t.relu(x)?
+        assert !t.gradcheck(y, x)?
+        assert (try t.gradcheck(y, x, 0.0f32)) is .Err(Error.InvalidCheck)
+        assert (try t.grad(x)) is .Err(Error.MissingGradient)
+    }
+}
+
+test "stable BCE logits and class index cross entropy" {
+    provide { Reference } {
+        let t = Tape.new()
+        let z = t.tensor(2, 2, [1000.0f32, -1000.0f32, 0.0f32, 0.0f32])?
+        let y = t.tensor(2, 2, [1.0f32, 0.0f32, 0.0f32, 1.0f32])?
+        let ce = t.cross_entropy_ids(z, [0, 1])?
+        let bce = t.bce_with_logits(z, y)?
+        assert (t.item(ce)? - 0.3465736f32).abs() < 0.00001f32
+        assert (t.item(bce)? - 0.3465736f32).abs() < 0.00001f32
+        t.backward(bce)?
+        assert t.grad(z)?[2] == 0.125f32
+        assert (try t.cross_entropy_ids(z, [0, 2])) is .Err(Error.Shape)
+    }
+}
+
+priv fn fit(mut opt: Optimizer) needs { Compute } fails { Error } {
+    let model = Sequential.new()
+    model.add(Linear.new(1, 4, 12)?, .Tanh)?
+    model.add(Linear.new(4, 1, 17)?)?
+    for epoch in 0..201 {
+        let t = Tape.new()
+        let x = t.tensor(3, 1, [-1.0f32, 0.0f32, 1.0f32])?
+        let y = t.tensor(3, 1, [-1.0f32, 1.0f32, 3.0f32])?
+        let bound = model.bind(mut t)?
+        let pred = bound.forward(mut t, x)?
+        let loss = t.mse(pred, y)?
+        if epoch == 200 { assert t.item(loss)? < 0.0001f32 }
+        assert (try opt.step(mut model, t, bound)) is .Err(Error.MissingGradient)
+        t.backward(loss)?
+        opt.step(mut model, t, bound)?
+        assert (try opt.step(mut model, t, bound)) is .Err(Error.InvalidTensor)
+    }
+}
+
+test "sequential trains with stateful Adam and momentum SGD" {
+    provide { Reference } {
+        let opt = Optimizer.adam(0.05f32)?
+        fit(mut opt)?
+        let momentum = Optimizer.sgd(0.05f32, 0.8f32)?
+        fit(mut momentum)?
+        let plain = Optimizer.sgd(0.1f32)?
+        fit(mut plain)?
+    }
+}
+
+test "layer dimensions and optimizer parameters are validated" {
+    let model = Sequential.new()
+    model.add(Linear.new(2, 3, 5)?)?
+    assert (try model.add(Linear.new(4, 1, 6)?)) is .Err(Error.Shape)
+    assert (try Optimizer.adam(-1.0f32)) is .Err(Error.InvalidOptimizer)
+    assert (try Optimizer.adam(0.01f32, 1.0f32)) is .Err(Error.InvalidOptimizer)
+    assert (try Optimizer.sgd(0.01f32, -1.0f32)) is .Err(Error.InvalidOptimizer)
+}

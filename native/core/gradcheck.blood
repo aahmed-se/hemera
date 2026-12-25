@@ -1,0 +1,48 @@
+namespace hemera
+
+// Re-evaluate the primitive nodes in order. This also handles composite
+// operations such as vector matmul without recording their expansions twice.
+priv fn replay(t: Tape, loss: Tensor, x: Tensor, index: u64, value: f32) -> Tape needs { Compute } fails { Error } {
+    let copy = Tape.new()
+    for i in 0..(loss.id + 1) {
+        let node = t.nodes[i]
+        if node.op == Op.Leaf {
+            let _ = copy.nd(node.value.dims, node.value.data)?
+            if i == x.id { copy.nodes[i].value.data[index] = value }
+        } else {
+            let a = Tensor { owner: copy.owner, id: node.a }
+            let b = Tensor { owner: copy.owner, id: node.b }
+            let _ = record(mut copy, node.op, a, b, node.axis, node.value.dims)?
+        }
+    }
+    move copy
+}
+
+priv fn estimate(t: Tape, loss: Tensor, x: Tensor, index: u64, value: f32) -> f32 needs { Compute } fails { Error } {
+    let copy = replay(t, loss, x, index, value)?
+    copy.nodes[loss.id].value.data[0]
+}
+
+/// Compare every derivative of a scalar loss w.r.t. one leaf to central
+/// differences. Neither the original tape nor its gradients are modified.
+pub fn Tape.gradcheck(t: Tape, loss: Tensor, x: Tensor, eps: f32 = 0.002f32,
+        atol: f32 = 0.002f32, rtol: f32 = 0.01f32) -> bool needs { Compute } fails { Error } {
+    let _ = t.item(loss)?
+    let data = t.values(x)?
+    if t.nodes[x.id].op != Op.Leaf || x.id > loss.id || !eps.is_finite() || eps <= 0.0f32 ||
+        !atol.is_finite() || atol < 0.0f32 || !rtol.is_finite() || rtol < 0.0f32 { fail Error.InvalidCheck }
+    let copy = replay(t, loss, x, 0, data[0])?
+    copy.backward(Tensor { owner: copy.owner, id: loss.id })?
+    let analytic = copy.grad(Tensor { owner: copy.owner, id: x.id })?
+    for i in 0..data.len() {
+        let hi = data[i] + eps
+        let lo = data[i] - eps
+        if !hi.is_finite() || !lo.is_finite() || hi == lo { fail Error.InvalidCheck }
+        let pos = estimate(t, loss, x, i, hi)?
+        let neg = estimate(t, loss, x, i, lo)?
+        let approx = (pos - neg) / (hi - lo)
+        if !approx.is_finite() || !analytic[i].is_finite() ||
+            (analytic[i] - approx).abs() > atol + rtol * approx.abs() { return false }
+    }
+    true
+}

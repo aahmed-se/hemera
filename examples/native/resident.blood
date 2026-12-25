@@ -1,0 +1,23 @@
+namespace hemera.resident
+
+/// Fit a linear map with persistent buffers and one final download.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.MetalSys, std.sys.SystemStdio } {
+        let x = hemera.MetalTensor.upload([2, 2], [1.0f32, 1.0f32, 1.0f32, -1.0f32])?
+        defer hemera.MetalTensor.release(move x)
+        let teacher = hemera.MetalTensor.upload([2, 1], [2.0f32, 3.0f32])?
+        defer hemera.MetalTensor.release(move teacher)
+        let w = hemera.MetalTensor.upload([2, 1], [0.0f32, 0.0f32])?
+        defer hemera.MetalTensor.release(move w)
+        let residual = x.matmul(w)?
+        defer hemera.MetalTensor.release(move residual)
+        for _step in 0..30 {
+            residual.addmm(x, w, 1.0f32, 0.0f32)?
+            residual.addmm(x, teacher, -1.0f32)?
+            w.addmm(x, residual, -0.125f32, 1.0f32, .Left)?
+        }
+        let values = Vec.filled(2, 0.0f32)
+        w.read(mut values.view_of_mut())?
+        std.sys.Stdio.eprintln("Learned weights ${values[0]}, ${values[1]}")
+    }
+}

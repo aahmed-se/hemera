@@ -1,0 +1,71 @@
+# Hemera
+
+A small tensor and automatic differentiation engine written in [Blood](https://github.com/anomalyco/blood). Train a decoder in Python or Blood, then follow its gradients all the way down to the kernels. The reference CPU backend is pure Blood and the Python API uses the same engine.
+
+[Mini-GPT](mini_gpt/) · [Python and Blood APIs](docs/guide.md) · [Build](docs/build.md) · [GPU execution](docs/execution.md) · [Test results](docs/CHECKS.md)
+
+## Try mini-GPT
+
+The repository includes the trainer, two text files and a **26,784-parameter** checkpoint trained on Hemera’s own documentation. You can score it and generate text offline on a CPU.
+
+Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) with its matching standard library, Python 3.15+ and GNU Make. See the [platform prerequisites](docs/build.md#local-development) for compiler setup.
+
+```sh
+git clone https://github.com/aahmed-se/hemera.git
+cd hemera
+make mini-gpt
+```
+
+This builds the local library and compares the trained decoder with its initial weights on a held-out guide. On the reference CPU, mean loss fell from **5.58 to 2.94 nats per byte**. The model learns short patterns. It still generates mostly fragments of words.
+
+To train your own copy, start a run and check its score. The trainer saves the model and optimizer under `runs/` after each epoch.
+
+```sh
+python3 -m mini_gpt.train --epochs 3
+python3 -m mini_gpt.evaluate --checkpoint runs/mini-gpt.json
+python3 -m mini_gpt.train --resume --epochs 2
+```
+
+The [starter walkthrough](mini_gpt/) shows how to reproduce the bundled run, train on another file and interpret the loss curve.
+
+## Follow a gradient
+
+```python
+import hemera as hm
+
+x = hm.tensor([2, 3], requires_grad=True)
+loss = (x * x + x).sum()
+loss.backward()
+
+print(x.grad.tolist())  # [5.0, 7.0]
+```
+
+Both uses of `x` in the square contribute to the gradient. The [Python tensor](hemera/tensor.py) records the expression, the [Blood tape](native/core/tape.blood) evaluates it and the [reverse pass](native/core/backward.blood) accumulates the contributions.
+
+For a native training loop, run `blood run hemera.language.main`. The [Blood example](examples/native/language.blood) trains a four-token decoder, restores its weights and predicts the next token. It uses Blood alone.
+
+## What you can experiment with
+
+| Area | Start here |
+|---|---|
+| Tensor shapes | [Checked dimensions](examples/typed.py), [batched matrix products](examples/batched.py) and broadcasting |
+| Neural networks | [Dense classifiers](examples/classify.py), [convolutions](examples/vision.py), [transformers](examples/transformer.py), SGD, Adam and AdamW |
+| Language models | [Causal decoding](docs/language-models.md), rotary positions, grouped-query attention, RMSNorm, SwiGLU and tied embeddings |
+| Execution | [Streaming attention](native/nn/streaming.blood), [resident buffers](examples/resident.py), FP16 matrix inputs and [local data parallelism](docs/execution.md) |
+| Packaging | [Build Python wheels](docs/build.md#cross-compilation) for macOS, Windows and Linux with glibc or musl on x86-64 and ARM64 |
+
+**Scope.** Hemera 0.8 is experimental. Each tensor is capped at 16,777,216 elements. Decoder attention, activations and optimizer state stay on the CPU. Accelerate, Metal and WebGPU can accelerate matrix products. Each local worker keeps a full model replica.
+
+The NVIDIA backend uses Vulkan through wgpu and requires no CUDA toolkit. Metal and WebGPU have been tested on Apple Silicon. The NVIDIA path still needs a hardware run. See [device checks](docs/execution.md) before choosing a backend.
+
+## Development
+
+```sh
+make doctor
+make test
+make test-wheel
+```
+
+See [Contributing](CONTRIBUTING.md) for the repository layout and test commands, and [Milestones](CHANGELOG.md) for the project history.
+
+Hemera, the starter data and the bundled checkpoint are available under the [Apache License 2.0](LICENSE).

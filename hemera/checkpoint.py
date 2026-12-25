@@ -1,0 +1,169 @@
+"""Versioned JSON checkpoints with no executable objects or code imports."""
+from array import array
+from dataclasses import asdict
+import json
+import math
+import os
+import random
+from pathlib import Path
+import tempfile
+
+from .optim import Adam, AdamW, SGD
+from .nn.decoder import CausalLM
+from .tensor import Tensor, _shape, _leaf, _rng
+
+
+def _records(state):
+    result = []
+    for name, t in state.items():
+        if not isinstance(name, str) or not name or not isinstance(t, Tensor):
+            raise ValueError("Expected named tensors")
+        result.append({"name": name, "shape": list(t.shape), "values": t._read().tolist()})
+    return result
+
+
+def _write(path, record):
+    path = Path(path)
+    tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(record, tmp, allow_nan=False, separators=(",", ":"))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def _floats(values, n):
+    if not isinstance(values, list) or len(values) != n or any(type(v) not in (int, float) for v in values):
+        raise ValueError("Invalid float buffer")
+    data = array("f", values)
+    if not all(map(math.isfinite, data)):
+        raise ValueError("Checkpoints require finite float32 values")
+    return data
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as file:
+        record = json.load(file)
+    if not isinstance(record, dict) or record.get("version") != 1 or not isinstance(record.get("tensors"), list):
+        raise ValueError("Unsupported Hemera checkpoint")
+    state = {}
+    for entry in record["tensors"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("shape"), list):
+            raise ValueError("Malformed checkpoint entry")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name or name in state:
+            raise ValueError("Invalid or duplicate parameter name")
+        if any(type(dim) is not int for dim in entry["shape"]):
+            raise ValueError("Invalid tensor dimensions")
+        shape = _shape(entry["shape"])
+        state[name] = _leaf(shape, _floats(entry.get("values"), math.prod(shape)))
+    return state, record
+
+
+def save(state, path):
+    """Save a named tensor mapping, such as model.state_dict()."""
+    _write(path, {"version": 1, "tensors": _records(state)})
+
+
+def load(path):
+    """Load independent tensors from a model or training checkpoint."""
+    return _read(path)[0]
+
+
+def _names(model, optimizer):
+    names = {p: key for key, p in model.named_parameters()}
+    if any(p not in names for p in optimizer.params):
+        raise ValueError("Optimizer contains parameters outside the model")
+    return [names[p] for p in optimizer.params]
+
+
+def _optimizer_record(model, optimizer):
+    optimizer._validate()
+    if isinstance(optimizer, Adam):
+        options = dict(lr=optimizer.lr, betas=optimizer.betas, eps=optimizer.eps)
+        if isinstance(optimizer, AdamW):
+            options["weight_decay"] = optimizer.weight_decay
+        slots = []
+        for p in optimizer.params:
+            state = optimizer.moments.get(p)
+            slots.append(None if state is None else [state[0].tolist(), state[1].tolist(), state[2]])
+    elif isinstance(optimizer, SGD):
+        options = dict(lr=optimizer.lr, momentum=optimizer.momentum)
+        slots = [optimizer.velocity[p].tolist() if p in optimizer.velocity else None for p in optimizer.params]
+    else:
+        raise TypeError("Unsupported optimizer")
+    return dict(kind=type(optimizer).__name__, options=options, slots=slots, names=_names(model, optimizer))
+
+
+def save_checkpoint(path, model, optimizer=None, *, epoch=0):
+    """Store weights, optional optimizer state and the next epoch number."""
+    if type(epoch) is not int or epoch < 0:
+        raise ValueError("Expected a nonnegative integer epoch")
+    record = {"version": 1, "tensors": _records(model.state_dict()), "epoch": epoch}
+    if isinstance(model, CausalLM):
+        record["decoder_config"] = asdict(model.config)
+    record["rng_state"] = _rng.getstate()
+    if optimizer is not None:
+        record["optimizer"] = _optimizer_record(model, optimizer)
+    _write(path, record)
+
+
+def _restore_optimizer(record, model, optimizer):
+    if (not isinstance(record, dict) or record.get("kind") != type(optimizer).__name__
+            or record.get("names") != _names(model, optimizer)):
+        raise ValueError("Optimizer type or parameter order mismatch")
+    slots = record.get("slots")
+    if not isinstance(slots, list) or len(slots) != len(optimizer.params):
+        raise ValueError("Invalid optimizer state")
+    try:
+        fresh = type(optimizer)(optimizer.params, **record["options"])
+    except (TypeError, KeyError) as exc:
+        raise ValueError("Invalid optimizer configuration") from exc
+    for p, slot in zip(fresh.params, slots):
+        if slot is None:
+            continue
+        n = p.numel()
+        if isinstance(fresh, Adam):
+            if (not isinstance(slot, list) or len(slot) != 3 or type(slot[2]) is not int
+                    or not 0 < slot[2] < 2**64 - 1):
+                raise ValueError("Invalid Adam state")
+            second = _floats(slot[1], n)
+            if any(v < 0 for v in second):
+                raise ValueError("Negative Adam second moment")
+            fresh.moments[p] = [_floats(slot[0], n), second, slot[2]]
+        elif isinstance(fresh, SGD):
+            fresh.velocity[p] = _floats(slot, n)
+    return fresh
+
+
+def load_checkpoint(path, model, optimizer=None):
+    """Validate before mutating either object. Return the saved epoch."""
+    state, record = _read(path)
+    if "decoder_config" in record and (
+            not isinstance(model, CausalLM) or asdict(model.config) != record["decoder_config"]):
+        raise ValueError("Decoder configuration does not match the training checkpoint")
+    epoch = record.get("epoch", 0)
+    if type(epoch) is not int or epoch < 0:
+        raise ValueError("Invalid checkpoint epoch")
+    fresh = None
+    if optimizer is not None:
+        fresh = _restore_optimizer(record.get("optimizer"), model, optimizer)
+    rng = None
+    if "rng_state" in record:
+        try:
+            version, data, cached = record["rng_state"]
+            if cached is not None and (type(cached) not in (float, int) or not math.isfinite(cached)):
+                raise ValueError("Invalid cached normal")
+            rng = random.Random()
+            rng.setstate((version, tuple(data), cached))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid checkpoint random state") from exc
+    model.load_state_dict(state)
+    if rng is not None:
+        _rng.setstate(rng.getstate())
+    if fresh is not None:
+        optimizer.__dict__.update(vars(fresh))
+    return epoch

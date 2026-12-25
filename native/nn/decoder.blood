@@ -1,0 +1,168 @@
+namespace hemera
+
+/// Pre-normalized causal decoder with tied embeddings and no projection biases.
+pub struct DecoderConfig {
+    pub vocab_size: u64, pub context_length: u64, pub width: u64, pub layers: u64,
+    pub heads: u64, pub kv_heads: u64, pub hidden: u64,
+    pub rope_base: u64 = 10000, pub dropout: f32 = 0.0f32
+}
+
+priv struct Weight { name: str, shape: Vec<u64>, data: Vec<f32> }
+
+pub struct CausalLM {
+    priv config: DecoderConfig, priv weights: Vec<Weight>, priv id: u64, priv version: u64
+}
+
+pub struct BoundLM {
+    priv config: DecoderConfig, priv params: Vec<Tensor>, priv id: u64, priv version: u64
+}
+
+priv fn norm_weight(move name: str, width: u64) -> Weight {
+    Weight { name: move name, shape: [width], data: Vec.filled(width, 1.0f32) }
+}
+
+priv fn matrix_weight(move name: str, rows: u64, cols: u64, seed: u64) -> Weight fails { Error } {
+    let Linear { weight, .. } = Linear.new(cols, rows, seed)?
+    Weight { name: move name, shape: [rows, cols], data: move weight }
+}
+
+pub fn CausalLM.new(config: DecoderConfig, seed: u64) -> CausalLM fails { Error } {
+    let d = config.width
+    if config.layers == 0 || config.context_length == 0 || config.rope_base == 0 ||
+        config.heads == 0 || config.kv_heads == 0 || config.heads % config.kv_heads != 0 ||
+        d % config.heads != 0 || (d / config.heads) % 2 != 0 ||
+        !config.dropout.is_finite() || config.dropout < 0.0f32 || config.dropout >= 1.0f32 { fail Error.Shape }
+    let _ = size(config.vocab_size, d)?
+    let _ = size(config.hidden, d)?
+    let _ = size(d, d)?
+    let kv = (d / config.heads) * config.kv_heads
+    let rng = std.rand.seeded(seed)
+    let weights: Vec<Weight> = []
+    weights.push(matrix_weight("embedding.weight", config.vocab_size, d, rng.next())?)
+    for i in 0..config.layers {
+        weights.push(norm_weight("blocks.${i}.attn_norm.weight", d))
+        weights.push(matrix_weight("blocks.${i}.attention.q.weight", d, d, rng.next())?)
+        weights.push(matrix_weight("blocks.${i}.attention.k.weight", kv, d, rng.next())?)
+        weights.push(matrix_weight("blocks.${i}.attention.v.weight", kv, d, rng.next())?)
+        weights.push(matrix_weight("blocks.${i}.attention.out.weight", d, d, rng.next())?)
+        weights.push(norm_weight("blocks.${i}.ffn_norm.weight", d))
+        weights.push(matrix_weight("blocks.${i}.ffn.gate.weight", config.hidden, d, rng.next())?)
+        weights.push(matrix_weight("blocks.${i}.ffn.up.weight", config.hidden, d, rng.next())?)
+        weights.push(matrix_weight("blocks.${i}.ffn.down.weight", d, config.hidden, rng.next())?)
+    }
+    weights.push(norm_weight("norm.weight", d))
+    CausalLM { config: config.clone(), weights: move weights, id: std.sync.next_unique_id(), version: 0 }
+}
+
+pub fn CausalLM.bind(model: CausalLM, mut t: Tape) -> BoundLM fails { Error } {
+    let params: Vec<Tensor> = []
+    for w in model.weights { params.push(t.nd(w.shape, w.data)?) }
+    BoundLM { config: model.config.clone(), params: move params, id: model.id, version: model.version }
+}
+
+priv fn project_tokens(mut t: Tape, x: Tensor, weight: Tensor) -> Tensor needs { Compute } fails { Error } {
+    let w = t.transpose(weight)?
+    t.matmul(x, w)?
+}
+
+priv fn groups(mut t: Tape, x: Tensor, kv: u64, group: u64, width: u64) -> Tensor needs { Compute } fails { Error } {
+    let batch = t.dims(x)?[0]
+    let length = t.dims(x)?[1]
+    let heads = t.reshape(x, [batch, length, kv * group, width])?
+    let split = t.swap_axes(heads, 1, 2)?
+    t.reshape(split, [batch, kv, group, length, width])?
+}
+
+priv fn self_attention(mut t: Tape, x: Tensor, p: [Tensor], cfg: DecoderConfig,
+        padding: Option<Tensor>) -> Tensor needs { Compute } fails { Error } {
+    let batch = t.dims(x)?[0]
+    let time = t.dims(x)?[1]
+    let d = cfg.width / cfg.heads
+    let n = cfg.kv_heads
+    let queries = project_tokens(mut t, x, p[0])?
+    let keys = project_tokens(mut t, x, p[1])?
+    let values = project_tokens(mut t, x, p[2])?
+    let q = groups(mut t, queries, n, cfg.heads / n, d)?
+    let k = groups(mut t, keys, n, 1, d)?
+    let v = groups(mut t, values, n, 1, d)?
+    let qr = t.rope(q, cfg.rope_base)?
+    let kr = t.rope(k, cfg.rope_base)?
+    let attended = t.attention(qr, kr, v, true, padding)?
+    let heads = t.reshape(attended, [batch, cfg.heads, time, d])?
+    let merged = t.swap_axes(heads, 1, 2)?
+    let tokens = t.reshape(merged, [batch, time, cfg.width])?
+    project_tokens(mut t, tokens, p[3])?
+}
+
+/// Supply a fresh seed per training step. Omitting the seed disables dropout.
+pub fn BoundLM.forward(net: BoundLM, mut t: Tape, ids: Tensor, padding: Option<Tensor> = .None,
+        training_seed: Option<u64> = .None) -> Tensor needs { Compute } fails { Error } {
+    let cfg = net.config
+    if t.dims(ids)?.len() != 2 || t.dims(ids)?[1] > cfg.context_length { fail Error.Shape }
+    let seed = match training_seed { .Some(v) => v, .None => 0u64 }
+    let rng = std.rand.seeded(seed)
+    let training = training_seed is .Some(_) && cfg.dropout > 0.0f32
+    let x = t.gather(net.params[0], ids)?
+    for i in 0..cfg.layers {
+        let start = 1 + i * 9
+        let p = net.params[start..start + 9]
+        let a = t.rms_norm(x)?
+        let h = t.mul(a, p[0])?
+        let attn = self_attention(mut t, h, p[1..5], cfg, padding)?
+        let residual = if training { t.dropout(attn, cfg.dropout, rng.next())? } else { attn }
+        x = t.add(x, residual)?
+        let b = t.rms_norm(x)?
+        let y = t.mul(b, p[5])?
+        let gate = project_tokens(mut t, y, p[6])?
+        let up = project_tokens(mut t, y, p[7])?
+        let hidden = t.swiglu(gate, up)?
+        let down = project_tokens(mut t, hidden, p[8])?
+        let ff = if training { t.dropout(down, cfg.dropout, rng.next())? } else { down }
+        x = t.add(x, ff)?
+    }
+    let norm = t.rms_norm(x)?
+    let features = t.mul(norm, net.params[net.params.len() - 1])?
+    project_tokens(mut t, features, net.params[0])?
+}
+
+pub fn BoundLM.clip_grad_norm(net: BoundLM, mut t: Tape, limit: f32) -> f64 fails { Error } {
+    t.clip_grad_norm(net.params, limit)?
+}
+
+pub fn Optimizer.step_lm(mut opt: Optimizer, mut model: CausalLM, t: Tape, net: BoundLM) fails { Error } {
+    if model.id != net.id || model.version != net.version { fail Error.InvalidTensor }
+    if !opt.lr.is_finite() || opt.lr < 0.0f32 || (opt.steps > 0 && opt.owner != model.id) {
+        fail Error.InvalidOptimizer
+    }
+    for p in net.params { let _ = t.grad(p)? }
+    if opt.steps == 0 {
+        opt.owner = model.id
+        for w in model.weights { opt.states.push(state_for(opt.rule, w.data.len())) }
+    }
+    for i in 0..model.weights.len() {
+        let g = t.grad(net.params[i])?
+        if opt.rule is .Sgd(mu) && mu == 0.0f32 {
+            sgd(mut model.weights[i].data.view_of_mut(), g, opt.lr)?
+        } else {
+            update(opt.rule, opt.lr, opt.steps + 1, mut opt.states[i], mut model.weights[i].data.view_of_mut(), g)?
+        }
+    }
+    opt.steps += 1
+    model.version += 1
+}
+
+pub fn CausalLM.state_dict(model: CausalLM) -> Checkpoint fails { Error } {
+    let ck = Checkpoint.new()
+    for w in model.weights { ck.put(w.name, w.shape, w.data)? }
+    move ck
+}
+
+pub fn CausalLM.load_state_dict(mut model: CausalLM, ck: Checkpoint) fails { Error } {
+    if ck.tensors.len() != model.weights.len() { fail Error.Shape }
+    for w in model.weights { let _ = ck.get(w.name, w.shape)? }
+    for w in mut model.weights {
+        let values = ck.get(w.name, w.shape)?
+        for i in 0..values.len() { w.data[i] = values[i] }
+    }
+    model.version += 1
+}

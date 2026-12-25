@@ -1,0 +1,123 @@
+namespace hemera
+
+test "convolution and overlapping windows have the expected pullbacks" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.nd([1, 1, 3, 3], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 9.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32])?
+        let w = t.ones([1, 1, 2, 2])?
+        let y = t.conv2d(x, w)?
+        assert t.values(y)?[0] == 16.0f32 && t.values(y)?[3] == 29.0f32
+        let loss = t.mean(y)?
+        t.backward(loss)?
+        assert t.grad(x)?[4] == 1.0f32
+        assert t.gradcheck(loss, w)?
+        let pooled = t.max_pool2d(x, 2, 1)?
+        let total = t.sum(pooled)?
+        t.backward(total)?
+        assert t.grad(x)?[4] == 4.0f32
+        let avg = t.avg_pool2d(x, 2, 1)?
+        let score = t.sum(avg)?
+        t.backward(score)?
+        assert t.grad(x)?[4] == 1.0f32
+        assert (try t.max_pool2d(x, 2, 0)) is .Err(Error.Shape)
+        assert (try t.mse(x, w)) is .Err(Error.Shape)
+    }
+}
+
+test "train a convolution filter" {
+    provide { Reference } {
+        let t = Tape.new()
+        let conv = Conv2d.new(1, 2, 3, 7, 1, 1)?
+        let params = conv.filters.bind(mut t)?
+        let x = t.ones([2, 1, 3, 3])?
+        let out = conv.forward(mut t, params, x)?
+        assert same(t.dims(out)?, [2, 2, 3, 3])
+        let loss = t.mean(out)?
+        t.backward(loss)?
+        conv.filters.step(t, params, 0.1f32)?
+        assert (conv.filters.bias[0] + 0.05f32).abs() < 0.00001f32
+    }
+}
+
+test "causal attention masks future values in both directions" {
+    provide { Reference } {
+        let t = Tape.new()
+        let q = t.zeros([1, 3, 2])?
+        let v = t.nd([1, 3, 2], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])?
+        let out = t.multi_head_attention(q, q, v, 2, true)?
+        assert t.values(out)?[0] == 1.0f32 && t.values(out)?[3] == 3.0f32
+        t.backward_with(out, [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+        assert t.grad(v)?[0] == 1.0f32 && t.grad(v)?[2] == 0.0f32
+        let loss = t.mean(out)?
+        assert t.gradcheck(loss, v)?
+    }
+}
+
+test "encoder trainable projections and normalized outputs" {
+    provide { Reference } {
+        let model = EncoderLayer.new(4, 2, 8, 4)?
+        let t = Tape.new()
+        let bound = model.bind(mut t)?
+        let x = t.nd([1, 2, 4], [0.1f32, 0.3f32, -0.2f32, 0.6f32, -0.5f32, 0.2f32, 0.7f32, -0.4f32])?
+        let y = bound.forward(mut t, x, true)?
+        let mean = t.mean_dim(y, 2)?
+        assert t.values(mean)?[0].abs() < 0.00001f32
+        let loss = t.mse(y, x)?
+        t.backward(loss)?
+        assert t.gradcheck(loss, x)?
+        model.step(t, bound, 0.01f32)?
+    }
+}
+
+test "batch loader, tail and repeated embedding IDs" {
+    provide { Reference } {
+        let t = Tape.new()
+        let loader = DataLoader.new(3, 2)?
+        let table = t.tensor(3, 1, [3.0f32, 4.0f32, 5.0f32])?
+        let .Some(first) = loader.next(mut t)? else { fail Error.Shape }
+        let x = t.gather(table, first)?
+        assert t.values(x)?[1] == 4.0f32
+        let .Some(tail) = loader.next(mut t)? else { fail Error.Shape }
+        let y = t.gather(table, tail)?
+        assert t.item(y)? == 5.0f32
+        assert loader.next(mut t)? is .None
+        let ids = t.nd([1, 2], [1.0f32, 1.0f32])?
+        let selected = t.gather(table, ids)?
+        let loss = t.sum(selected)?
+        t.backward(loss)?
+        assert t.grad(table)?[1] == 2.0f32
+        let invalid = t.scalar(1.5f32)?
+        assert (try t.gather(table, invalid)) is .Err(Error.Shape)
+    }
+}
+
+test "checkpoint JSON round trip restores weights and rejects wrong shape" {
+    let model = Sequential.new()
+    model.add(Linear.new(3, 2, 12)?, .Tanh)?
+    let encoded = model.state_dict()?.encode()
+    let restored = Sequential.new()
+    restored.add(Linear.new(3, 2, 7)?, .Tanh)?
+    let ck = Checkpoint.decode(encoded)?
+    restored.load_state_dict(ck)?
+    assert restored.state_dict()?.encode() == encoded
+    assert (try ck.get("layers.0.weight", [3, 2])) is .Err(Error.Shape)
+    assert (try Checkpoint.decode("bad")) is .Err(Error.InvalidProgram)
+}
+
+test "Metal matrix product forward and backward when a device exists" {
+    let available = has_metal()
+    assert available == 0 || available == 1
+    if available == 1 {
+        provide { MetalSys, Metal } {
+            let t = Tape.new()
+            let a = t.ones([2, 1, 2, 3])?
+            let b = t.ones([1, 3, 3, 2])?
+            let y = t.matmul(a, b)?
+            let total = t.sum(y)?
+            assert t.item(total)? == 72.0f32
+            t.backward(total)?
+            assert t.grad(a)?[0] == 6.0f32
+            assert t.grad(b)?[0] == 4.0f32
+        }
+    }
+}

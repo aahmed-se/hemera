@@ -1,0 +1,111 @@
+namespace hemera
+
+// A +1 MTLBuffer. Blood's linear ownership requires the caller to release
+// the buffer or transfer it to the foreign owner. Views borrow the handle.
+priv struct BufferView { handle: Object, dims: Vec<u64>, half: bool }
+pub linear struct MetalTensor { priv buffer: BufferView }
+
+pub fn MetalTensor.release(move tensor: MetalTensor) needs { MetalSys } {
+    let MetalTensor { buffer } = move tensor
+    if std.os.target() is .MacOs { MetalSys.release(buffer.handle) }
+}
+
+pub fn MetalTensor.upload(dims: [u64], data: [f32], half: bool = false)
+        -> MetalTensor needs { MetalSys } fails { Error } {
+    if count(dims)? != data.len() { fail Error.Shape }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        if !MetalSys.supports(device) { fail Error.BackendUnavailable }
+        let handle = upload_buffer(device, data, half)?
+        return MetalTensor { buffer: BufferView { handle, dims: dimensions(dims), half } }
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn validate_buffer(b: BufferView) needs { MetalSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let bytes = if b.half { 2u64 } else { 4u64 }
+        if b.handle.raw == 0 || MetalSys.length(b.handle) != count(b.dims)? * bytes { fail Error.Shape }
+    } else { fail Error.BackendUnavailable }
+}
+
+priv fn download(b: BufferView, mut data: [f32]) needs { MetalSys } fails { Error } {
+    if data.len() != count(b.dims)? { fail Error.Shape }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        validate_buffer(b)?
+        let src = MetalSys.contents(b.handle)
+        if src.is_null() { fail Error.BackendUnavailable }
+        let n = data.len()
+        if b.half {
+            let packed = Vec.filled(n, 0u16)
+            let _ = MetalSys.copy_half(mut packed.view_of_mut(), src, n * 2)
+            for i in 0..n { data[i] = std.f16.to_f32(std.f16.from_bits(packed[i])) }
+        } else {
+            let _ = MetalSys.copy(mut data, src, n * 4)
+        }
+    } else { fail Error.BackendUnavailable }
+}
+
+pub fn MetalTensor.read(tensor: MetalTensor, mut data: [f32]) needs { MetalSys } fails { Error } {
+    download(tensor.buffer, mut data)?
+}
+
+priv fn resident_mm(a: BufferView, b: BufferView, ta: bool, tb: bool)
+        -> MetalTensor needs { MetalSys } fails { Error } {
+    if a.half != b.half { fail Error.Shape }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        validate_buffer(a)?
+        validate_buffer(b)?
+        let p = layout(a.dims, b.dims, ta, tb)?
+        let dims = output_shape(p)
+        let n = count(dims)?
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let handle = require_object(MetalSys.output(device, n * 4, 0))?
+        errdefer MetalSys.release(handle)
+        encode_product(device, a.handle, b.handle, handle, p, ta, tb, a.half, 1.0f64, 0.0f64)?
+        return MetalTensor { buffer: BufferView { handle, dims: move dims, half: false } }
+    }
+    fail Error.BackendUnavailable
+}
+
+@derive(Copy, Eq)
+pub enum Transpose { Neither, Left, Right, Both }
+
+pub fn MetalTensor.matmul(a: MetalTensor, b: MetalTensor, transpose: Transpose = .Neither)
+        -> MetalTensor needs { MetalSys } fails { Error } {
+    resident_mm(a.buffer, b.buffer, transpose != .Neither && transpose != .Right,
+        transpose != .Neither && transpose != .Left)?
+}
+
+priv fn resident_addmm(dest: BufferView, a: BufferView, b: BufferView, ta: bool, tb: bool,
+        alpha: f32, beta: f32) needs { MetalSys } fails { Error } {
+    if dest.half || a.half != b.half || dest.handle.raw == a.handle.raw || dest.handle.raw == b.handle.raw ||
+            !alpha.is_finite() || !beta.is_finite() { fail Error.Shape }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        validate_buffer(a)?
+        validate_buffer(b)?
+        validate_buffer(dest)?
+        let p = layout(a.dims, b.dims, ta, tb)?
+        if !same(dest.dims, output_shape(p)) { fail Error.Shape }
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        encode_product(device, a.handle, b.handle, dest.handle, p, ta, tb, a.half, alpha.to_f64(), beta.to_f64())?
+    } else { fail Error.BackendUnavailable }
+}
+
+/// dest = beta * dest + alpha * op(a) @ op(b). No host staging.
+pub fn MetalTensor.addmm(mut dest: MetalTensor, a: MetalTensor, b: MetalTensor,
+        alpha: f32, beta: f32 = 1.0f32, transpose: Transpose = .Neither) needs { MetalSys } fails { Error } {
+    resident_addmm(dest.buffer, a.buffer, b.buffer, transpose != .Neither && transpose != .Right,
+        transpose != .Neither && transpose != .Left, alpha, beta)?
+}

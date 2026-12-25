@@ -1,0 +1,62 @@
+namespace hemera
+
+// Select leading-axis rows. In reverse, repeated token IDs accumulate
+// into the same row. IDs are discrete and have zero derivative.
+priv fn gather(a: Matrix, ids: Matrix, grad: [f32]) -> Matrix fails { Error } {
+    if a.dims.len() == 0 { fail Error.Shape }
+    let shape = ids.dims.clone()
+    for i in 1..a.dims.len() { shape.push(a.dims[i]) }
+    let width = a.data.len() / a.dims[0]
+    let reverse = grad.len() != 0
+    let out = if reverse { zeros(a.dims.clone())? } else { zeros(move shape)? }
+    for i in 0..ids.data.len() {
+        let row = ids.data[i]
+        if !row.is_finite() || row < 0.0f32 || row >= a.dims[0].to_f32() || std.f32.floor(row) != row {
+            fail Error.Shape
+        }
+        let start = row.to_u64() * width
+        for j in 0..width {
+            if reverse { out.data[start + j] += grad[i * width + j] }
+            else { out.data[i * width + j] = a.data[start + j] }
+        }
+    }
+    move out
+}
+
+pub fn Tape.gather(mut t: Tape, table: Tensor, ids: Tensor) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Gather, table, ids, 0, [])?
+}
+
+/// Build one epoch of row IDs. Use one index tensor for every aligned field.
+pub struct DataLoader {
+    priv order: Vec<f32>,
+    priv cursor: u64,
+    priv batch: u64,
+    priv drop_last: bool
+}
+
+pub fn DataLoader.new(rows: u64, batch: u64, shuffle_seed: Option<u64> = .None,
+        drop_last: bool = false) -> DataLoader fails { Error } {
+    if rows == 0 || rows > MAX_ITEMS || batch == 0 { fail Error.Shape }
+    let order: Vec<f32> = Vec.with_capacity(rows)
+    let seed = match shuffle_seed { .Some(v) => v, .None => 0u64 }
+    let rng = std.rand.seeded(seed)
+    for i in 0..rows {
+        order.push(i.to_f32())
+        if shuffle_seed is .Some(_) {
+            let j = rng.below(i + 1)
+            order[i] = order[j]
+            order[j] = i.to_f32()
+        }
+    }
+    DataLoader { order: move order, cursor: 0, batch, drop_last }
+}
+
+pub fn DataLoader.next(mut loader: DataLoader, mut tape: Tape) -> Option<Tensor> fails { Error } {
+    let remaining = loader.order.len() - loader.cursor
+    if remaining == 0 || (loader.drop_last && remaining < loader.batch) { return .None }
+    let n = if remaining < loader.batch { remaining } else { loader.batch }
+    let start = loader.cursor
+    loader.cursor += n
+    .Some(tape.nd([n], loader.order[start..start + n])?)
+}

@@ -1,0 +1,129 @@
+"""Parameter updates use the same f32 Blood routines as the native API."""
+from array import array
+from ctypes import c_float
+import math
+
+from . import _native
+from .tensor import Tensor, _Node
+
+
+class _Optimizer:
+    def __init__(self, params, lr=0.01):
+        self.params = tuple(dict.fromkeys(params))
+        if not self.params or any(not isinstance(p, Tensor) or not p.is_leaf or
+                                  not p.requires_grad for p in self.params):
+            raise ValueError("Expected at least one gradient-tracked leaf tensor")
+        self.lr = float(lr)
+        self._validate()
+
+    def _validate(self):
+        if not math.isfinite(self.lr) or not 0 <= self.lr <= 3.40282346e38:
+            raise ValueError("Learning rate must be a finite, nonnegative float32 value")
+
+    def zero_grad(self):
+        for p in self.params:
+            p.zero_grad()
+
+    def _update(self, p, values, grad):
+        raise NotImplementedError
+
+    def step(self):
+        self._validate()
+        for p in self.params:
+            old = p._node
+            if old.grad is None:
+                continue
+            # Old expressions still describe their original forward values.
+            values = old.values[:]
+            self._update(p, values, old.grad)
+            new = _Node(p.shape, values, True)
+            new.grad = old.grad
+            old.retired = True
+            p._node = new
+
+
+class SGD(_Optimizer):
+    """Stochastic gradient descent with optional classical momentum."""
+    def __init__(self, params, lr=0.01, momentum=0.0):
+        self.momentum = float(momentum)
+        self.velocity = {}
+        super().__init__(params, lr)
+
+    def _validate(self):
+        super()._validate()
+        if not math.isfinite(c_float(self.momentum).value) or self.momentum < 0:
+            raise ValueError("Expected a finite nonnegative momentum")
+
+    def _update(self, p, values, grad):
+        if self.momentum == 0:
+            _native.sgd(values, grad, self.lr)
+            return
+        if p not in self.velocity:
+            self.velocity[p] = _native.zeros(p.numel())
+        _native.sgd(values, grad, self.lr, self.velocity[p], self.momentum)
+
+
+class Adam(_Optimizer):
+    """Adam with bias-corrected moments and a per-parameter step counter."""
+    def __init__(self, params, lr=0.001, betas=(0.9, 0.999), eps=1e-8):
+        self.betas = tuple(map(float, betas))
+        self.eps = float(eps)
+        self.moments = {}
+        super().__init__(params, lr)
+
+    def _validate(self):
+        super()._validate()
+        if len(self.betas) != 2 or not all(0 <= b and c_float(b).value < 1 for b in self.betas):
+            raise ValueError("Expected two float32 betas in [0, 1)")
+        if not 0 < c_float(self.eps).value < math.inf:
+            raise ValueError("Expected a positive finite float32 epsilon")
+
+    def _update(self, p, values, grad):
+        if p not in self.moments:
+            self.moments[p] = [_native.zeros(p.numel()), _native.zeros(p.numel()), 0]
+        state = self.moments[p]
+        self._apply(values, grad, state[0], state[1], state[2] + 1)
+        state[2] += 1
+
+    def _apply(self, values, grad, m, v, step):
+        _native.adam(values, grad, self.lr, m, v, step, self.betas, self.eps)
+
+
+class AdamW(Adam):
+    """Decoupled weight decay applied before the bias-corrected Adam step."""
+    def __init__(self, params, lr=0.001, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01):
+        self.weight_decay = float(weight_decay)
+        super().__init__(params, lr, betas, eps)
+
+    def _validate(self):
+        super()._validate()
+        if (not 0 <= self.weight_decay <= 3.40282346e38
+                or not math.isfinite(c_float(self.lr * self.weight_decay).value)):
+            raise ValueError("Expected a nonnegative finite weight decay and finite lr * weight_decay")
+
+    def _apply(self, values, grad, m, v, step):
+        _native.adamw(values, grad, self.lr, m, v, step, self.betas, self.eps, self.weight_decay)
+
+
+def clip_grad_norm_(parameters, max_norm: float) -> float:
+    """Clip tracked gradients jointly before step(). Return their original L2 norm."""
+    if not 0 <= max_norm <= 3.40282346e38:
+        raise ValueError("Expected a nonnegative finite norm limit")
+    nodes = []
+    packed = array("f")
+    for param in dict.fromkeys(parameters):
+        if not isinstance(param, Tensor) or not param.is_leaf:
+            raise ValueError("Expected leaf tensors")
+        node = param._node
+        if node.grad is not None:
+            nodes.append((node, len(packed)))
+            packed.extend(node.grad)
+    if not packed:
+        return 0.0
+    try:
+        norm = _native.clip(packed, max_norm)
+    except ValueError as error:
+        raise ValueError("Cannot clip non-finite gradients") from error
+    for node, start in nodes:
+        node.grad = packed[start:start + len(node.values)]
+    return norm

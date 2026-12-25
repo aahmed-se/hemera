@@ -1,0 +1,7 @@
+* text=auto
+*.blood text eol=lf
+*.py text eol=lf
+*.mk text eol=lf
+Makefile text eol=lf
+mini_gpt/*.txt text eol=lf
+mini_gpt/hemera-mini.json text eol=lf -diff linguist-generated

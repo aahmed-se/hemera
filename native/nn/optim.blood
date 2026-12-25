@@ -1,0 +1,137 @@
+namespace hemera
+
+/// SGD and Adam both operate on contiguous buffers. Adam uses one-based
+/// steps and the usual beta1=0.9, beta2=0.999 and epsilon=1e-8 defaults.
+pub fn sgd(mut values: [f32], grad: [f32], lr: f32) fails { Error } {
+    if values.len() != grad.len() { fail Error.Shape }
+    if !lr.is_finite() || lr < 0.0f32 { fail Error.InvalidOptimizer }
+    for i in 0..values.len() { values[i] -= lr * grad[i] }
+}
+
+pub fn momentum_sgd(mut values: [f32], grad: [f32], mut velocity: [f32],
+        lr: f32, momentum: f32) fails { Error } {
+    if values.len() != grad.len() || values.len() != velocity.len() { fail Error.Shape }
+    if !lr.is_finite() || lr < 0.0f32 || !momentum.is_finite() || momentum < 0.0f32 {
+        fail Error.InvalidOptimizer
+    }
+    for i in 0..values.len() {
+        velocity[i] = momentum * velocity[i] + grad[i]
+        values[i] -= lr * velocity[i]
+    }
+}
+
+priv fn valid_adam(b1: f32, b2: f32, eps: f32) -> bool {
+    b1 >= 0.0f32 && b1 < 1.0f32 && b2 >= 0.0f32 && b2 < 1.0f32 && eps.is_finite() && eps > 0.0f32
+}
+
+pub fn adam(mut values: [f32], grad: [f32], mut first: [f32], mut second: [f32],
+            step: u64, lr: f32, b1: f32 = 0.9f32, b2: f32 = 0.999f32, eps: f32 = 0.00000001f32) fails { Error } {
+    adamw(mut values, grad, mut first, mut second, step, lr, 0.0f32, b1, b2, eps)?
+}
+
+/// Decoupled weight decay never enters the moment estimates.
+pub fn adamw(mut values: [f32], grad: [f32], mut first: [f32], mut second: [f32],
+        step: u64, lr: f32, decay: f32 = 0.01f32, b1: f32 = 0.9f32, b2: f32 = 0.999f32,
+        eps: f32 = 0.00000001f32) fails { Error } {
+    if values.len() != grad.len() || values.len() != first.len() || values.len() != second.len() {
+        fail Error.Shape
+    }
+    if !valid_adam(b1, b2, eps) || step == 0 || !lr.is_finite() || lr < 0.0f32 { fail Error.InvalidOptimizer }
+    if decay < 0.0f32 || !decay.is_finite() || !(lr * decay).is_finite() { fail Error.InvalidOptimizer }
+    let shrink = 1.0f32 - lr * decay
+    let corr1 = 1.0f32 - std.f32.pow(b1, step.to_f32())
+    let corr2 = 1.0f32 - std.f32.pow(b2, step.to_f32())
+    for i in 0..values.len() {
+        let g = grad[i]
+        first[i] = b1 * first[i] + (1.0f32 - b1) * g
+        second[i] = b2 * second[i] + (1.0f32 - b2) * g * g
+        let m = first[i] / corr1
+        let v = second[i] / corr2
+        values[i] = shrink * values[i] - lr * m / (std.f32.sqrt(v) + eps)
+    }
+}
+
+@derive(Copy)
+priv enum Rule { Sgd(f32), Adam { b1: f32, b2: f32, eps: f32, decay: f32 } }
+
+priv struct State { first: Vec<f32>, second: Vec<f32> }
+
+/// State is local to the optimizer and persists across the model's tapes.
+pub struct Optimizer {
+    pub lr: f32,
+    priv rule: Rule,
+    priv owner: u64,
+    priv steps: u64,
+    priv states: Vec<State>
+}
+
+pub fn Optimizer.sgd(lr: f32, momentum: f32 = 0.0f32) -> Optimizer fails { Error } {
+    if !lr.is_finite() || lr < 0.0f32 || !momentum.is_finite() || momentum < 0.0f32 {
+        fail Error.InvalidOptimizer
+    }
+    Optimizer { lr, rule: .Sgd(momentum), owner: 0, steps: 0, states: [] }
+}
+
+pub fn Optimizer.adam(lr: f32 = 0.001f32, b1: f32 = 0.9f32, b2: f32 = 0.999f32,
+        eps: f32 = 0.00000001f32) -> Optimizer fails { Error } {
+    if !lr.is_finite() || lr < 0.0f32 || !valid_adam(b1, b2, eps) { fail Error.InvalidOptimizer }
+    Optimizer { lr, rule: .Adam { b1, b2, eps, decay: 0.0f32 }, owner: 0, steps: 0, states: [] }
+}
+
+pub fn Optimizer.adamw(lr: f32 = 0.001f32, decay: f32 = 0.01f32,
+        b1: f32 = 0.9f32, b2: f32 = 0.999f32, eps: f32 = 0.00000001f32) -> Optimizer fails { Error } {
+    let opt = Optimizer.adam(lr, b1, b2, eps)?
+    if !decay.is_finite() || decay < 0.0f32 || !(lr * decay).is_finite() { fail Error.InvalidOptimizer }
+    opt.rule = .Adam { b1, b2, eps, decay }
+    move opt
+}
+
+priv fn state_for(rule: Rule, n: u64) -> State {
+    match rule {
+        .Sgd(mu) if mu == 0.0f32 => State { first: [], second: [] }
+        .Sgd(_) => State { first: Vec.filled(n, 0.0f32), second: [] }
+        .Adam { .. } => State { first: Vec.filled(n, 0.0f32), second: Vec.filled(n, 0.0f32) }
+    }
+}
+
+priv fn update(rule: Rule, lr: f32, step: u64, mut state: State,
+        mut values: [f32], grad: [f32]) fails { Error } {
+    match rule {
+        .Sgd(mu) => momentum_sgd(mut values, grad, mut state.first.view_of_mut(), lr, mu)?
+        .Adam { b1, b2, eps, decay } => adamw(mut values, grad, mut state.first.view_of_mut(),
+            mut state.second.view_of_mut(), step, lr, decay, b1, b2, eps)?
+    }
+}
+
+pub fn Optimizer.step(mut opt: Optimizer, mut model: Sequential, tape: Tape, bound: BoundSequential) fails { Error } {
+    if model.id != bound.id || model.version != bound.version { fail Error.InvalidTensor }
+    if !opt.lr.is_finite() || opt.lr < 0.0f32 { fail Error.InvalidOptimizer }
+    if opt.steps > 0 && (opt.owner != model.id || opt.states.len() != 2 * model.stages.len()) {
+        fail Error.InvalidOptimizer
+    }
+    // Check the entire binding before changing weights or optimizer state.
+    for stage in bound.stages {
+        let _ = tape.grad(stage.layer.weight)?
+        let _ = tape.grad(stage.layer.bias)?
+    }
+    if opt.steps == 0 {
+        opt.owner = model.id
+        for stage in model.stages {
+            opt.states.push(state_for(opt.rule, stage.layer.weight.len()))
+            opt.states.push(state_for(opt.rule, stage.layer.bias.len()))
+        }
+    }
+    opt.steps += 1
+    for i in 0..model.stages.len() {
+        let params = bound.stages[i].layer
+        if opt.rule is .Sgd(mu) && mu == 0.0f32 {
+            model.stages[i].layer.step(tape, params, opt.lr)?
+            continue
+        }
+        update(opt.rule, opt.lr, opt.steps, mut opt.states[i * 2],
+            mut model.stages[i].layer.weight.view_of_mut(), tape.grad(params.weight)?)?
+        update(opt.rule, opt.lr, opt.steps, mut opt.states[i * 2 + 1],
+            mut model.stages[i].layer.bias.view_of_mut(), tape.grad(params.bias)?)?
+    }
+    model.version += 1
+}

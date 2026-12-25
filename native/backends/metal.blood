@@ -1,0 +1,204 @@
+namespace hemera
+
+// The tape and persistent tensors share MPS descriptors and dispatch.
+@derive(Copy)
+@repr(transparent)
+priv struct Object { priv raw: u64 }
+
+pub extern service MetalSys {
+    @target(os = "macos")
+    priv fn device() -> Option<Object> = "MTLCreateSystemDefaultDevice";
+    @target(os = "macos")
+    priv fn supports(device: Object) -> bool = "MPSSupportsMTLDevice";
+    @target(os = "macos")
+    priv fn pool() -> Object = "objc_autoreleasePoolPush";
+    @target(os = "macos")
+    priv fn drain(pool: Object) = "objc_autoreleasePoolPop";
+    @target(os = "macos")
+    priv fn copy(@ptr mut dest: [f32], src: std.ffi.Ptr<f32>, bytes: u64) -> std.ffi.MutPtr<f32> = "memcpy";
+    @target(os = "macos")
+    priv fn copy_half(@ptr mut dest: [u16], src: std.ffi.Ptr<f32>, bytes: u64) -> std.ffi.MutPtr<u16> = "memcpy";
+    @target(os = "macos")
+    @objc("length")
+    priv fn length(buffer: Object) -> u64;
+    @target(os = "macos")
+    @objc_class("MPSMatrixMultiplication")
+    priv fn kernel_class() -> Object;
+    @target(os = "macos")
+    @objc_class("MPSMatrixDescriptor")
+    priv fn descriptor_class() -> Object;
+    @target(os = "macos")
+    @objc_class("MPSMatrix")
+    priv fn matrix_class() -> Object;
+    @target(os = "macos")
+    @objc("alloc")
+    priv fn alloc(cls: Object) -> Object;
+    @target(os = "macos")
+    @objc("release")
+    priv fn release(obj: Object);
+    @target(os = "macos")
+    @objc("newCommandQueue")
+    priv fn queue(device: Object) -> Option<Object>;
+    @target(os = "macos")
+    @objc("commandBuffer")
+    priv fn command(queue: Object) -> Option<Object>;
+    @target(os = "macos")
+    @objc("newBufferWithBytes:length:options:")
+    priv fn input(device: Object, @ptr data: [f32], bytes: u64, options: u64) -> Option<Object>;
+    @target(os = "macos")
+    @objc("newBufferWithBytes:length:options:")
+    priv fn input_half(device: Object, @ptr data: [u16], bytes: u64, options: u64) -> Option<Object>;
+    @target(os = "macos")
+    @objc("newBufferWithLength:options:")
+    priv fn output(device: Object, bytes: u64, options: u64) -> Option<Object>;
+    @target(os = "macos")
+    @objc("contents")
+    priv fn contents(buffer: Object) -> std.ffi.Ptr<f32>;
+    @target(os = "macos")
+    @objc("matrixDescriptorWithRows:columns:rowBytes:dataType:")
+    priv fn descriptor(cls: Object, rows: u64, cols: u64, stride: u64, dtype: u32) -> Option<Object>;
+    @target(os = "macos")
+    @objc("initWithBuffer:offset:descriptor:")
+    priv fn matrix(obj: Object, buffer: Object, offset: u64, descriptor: Object) -> Option<Object>;
+    @target(os = "macos")
+    @objc("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:")
+    priv fn kernel(obj: Object, device: Object, ta: bool, tb: bool, m: u64, n: u64, k: u64, alpha: f64, beta: f64) -> Option<Object>;
+    @target(os = "macos")
+    @objc("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:")
+    priv fn encode(kernel: Object, cmd: Object, a: Object, b: Object, out: Object);
+    @target(os = "macos")
+    @objc("commit")
+    priv fn commit(cmd: Object);
+    @target(os = "macos")
+    @objc("waitUntilCompleted")
+    priv fn wait(cmd: Object);
+    @target(os = "macos")
+    @objc("status")
+    priv fn status(cmd: Object) -> u64;
+}
+
+priv fn require_object(obj: Option<Object>) -> Object fails { Error } {
+    let .Some(value) = obj else { fail Error.BackendUnavailable }
+    value
+}
+
+@export("hm_has_metal")
+pub fn has_metal() -> i32 {
+    if std.os.target() is .MacOs {
+        provide { MetalSys } {
+            let pool = MetalSys.pool()
+            defer MetalSys.drain(pool)
+            let .Some(device) = MetalSys.device() else { return 0 }
+            defer MetalSys.release(device)
+            if MetalSys.supports(device) { return 1 }
+        }
+    }
+    0
+}
+
+priv fn upload_buffer(device: Object, data: [f32], half: bool) -> Object needs { MetalSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        if half {
+            let packed: Vec<u16> = Vec.with_capacity(data.len())
+            for x in data { packed.push(std.f16.to_bits(narrow(x)?)) }
+            return require_object(MetalSys.input_half(device, packed, packed.len() * 2, 0))?
+        }
+        return require_object(MetalSys.input(device, data, data.len() * 4, 0))?
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn descriptor(rows: u64, cols: u64, half: bool = false) -> Object needs { MetalSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        if half {
+            return require_object(MetalSys.descriptor(MetalSys.descriptor_class(), rows, cols, cols * 2, 0x10000010))?
+        }
+        return require_object(MetalSys.descriptor(MetalSys.descriptor_class(), rows, cols, cols * 4, 0x10000020))?
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn matrix_view(buffer: Object, offset: u64, desc: Object) -> Object needs { MetalSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let handle = MetalSys.alloc(MetalSys.matrix_class())
+        return require_object(MetalSys.matrix(handle, buffer, offset, desc))?
+    }
+    fail Error.BackendUnavailable
+}
+
+pub layer Metal: Compute needs { MetalSys } {
+    fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
+        metal_gemm(a, b, options.ta, options.tb, options.half, options.cached)?
+    }
+}
+
+priv fn release_temporary(obj: Object, cached: u64) needs { MetalSys } {
+    if std.os.target() is .MacOs && cached == 0 { MetalSys.release(obj) }
+}
+
+priv fn metal_gemm(a: Matrix, b: Matrix, ta: bool, tb: bool, half: bool, cached: u64)
+        -> Matrix needs { MetalSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let p = product(a, b, ta, tb)?
+        let out = product_output(p)?
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        if !MetalSys.supports(device) { fail Error.BackendUnavailable }
+        let left = upload_buffer(device, a.data, half)?
+        defer MetalSys.release(left)
+        let right = if cached == 0 { upload_buffer(device, b.data, half)? } else { Object { raw: cached } }
+        defer release_temporary(right, cached)
+        if cached != 0 && MetalSys.length(right) != b.data.len() * (if half { 2u64 } else { 4u64 }) {
+            fail Error.Shape
+        }
+        let result = require_object(MetalSys.output(device, out.data.len() * 4, 0))?
+        defer MetalSys.release(result)
+        encode_product(device, left, right, result, p, ta, tb, half, 1.0f64, 0.0f64)?
+        let src = MetalSys.contents(result)
+        if src.is_null() { fail Error.BackendUnavailable }
+        let bytes = out.data.len() * 4
+        let _ = MetalSys.copy(mut out.data.view_of_mut(), src, bytes)
+        return move out
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn encode_product(device: Object, left: Object, right: Object, result: Object, p: Product,
+        ta: bool, tb: bool, half: bool, alpha: f64, beta: f64) needs { MetalSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let queue = require_object(MetalSys.queue(device))?
+        defer MetalSys.release(queue)
+        let kernel = require_object(MetalSys.kernel(MetalSys.alloc(MetalSys.kernel_class()),
+            device, ta, tb, p.m, p.n, p.k, alpha, beta))?
+        defer MetalSys.release(kernel)
+        let da = descriptor(if ta { p.k } else { p.m }, if ta { p.m } else { p.k }, half)?
+        let db = descriptor(if tb { p.n } else { p.k }, if tb { p.k } else { p.n }, half)?
+        let dc = descriptor(p.m, p.n)?
+        let stride = if half { 2u64 } else { 4u64 }
+        let batches = count(p.batch)?
+        let i = 0u64
+        while i < batches {
+            let group = MetalSys.pool()
+            defer MetalSys.drain(group)
+            let cmd = require_object(MetalSys.command(queue))?
+            let end = i + 128
+            while i < batches && i < end {
+                let x = matrix_view(left, project(p.batch, p.left, i) * p.m * p.k * stride, da)?
+                defer MetalSys.release(x)
+                let y = matrix_view(right, project(p.batch, p.right, i) * p.k * p.n * stride, db)?
+                defer MetalSys.release(y)
+                let z = matrix_view(result, i * p.m * p.n * 4, dc)?
+                defer MetalSys.release(z)
+                MetalSys.encode(kernel, cmd, x, y, z)
+                i += 1
+            }
+            MetalSys.commit(cmd)
+            MetalSys.wait(cmd)
+            if MetalSys.status(cmd) != 4 { fail Error.BackendUnavailable }
+        }
+    } else {
+        fail Error.BackendUnavailable
+    }
+}

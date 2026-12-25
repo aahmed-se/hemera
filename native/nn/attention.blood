@@ -1,0 +1,132 @@
+namespace hemera
+
+priv fn swap_axes(dims: [u64], data: [f32], x: u64, y: u64) -> Matrix fails { Error } {
+    if x >= dims.len() || y >= dims.len() { fail Error.Shape }
+    let shape = dimensions(dims)
+    shape[x] = dims[y]
+    shape[y] = dims[x]
+    let steps = strides(dims)
+    let old = steps[x]
+    steps[x] = steps[y]
+    steps[y] = old
+    let out = zeros(move shape)?
+    for i in 0..data.len() { out.data[i] = data[project(out.dims, steps, i)] }
+    move out
+}
+
+// Values above the diagonal have probability zero and receive no gradient.
+priv fn causal(dims: [u64], data: [f32], reverse: bool) -> Matrix fails { Error } {
+    if dims.len() < 2 { fail Error.Shape }
+    let rows = dims[dims.len() - 2]
+    let cols = dims[dims.len() - 1]
+    let out = zeros(dimensions(dims))?
+    let masked = if reverse { 0.0f32 } else { std.f32.from_bits(0xff800000u32) }
+    for i in 0..data.len() {
+        out.data[i] = if i % cols > (i / cols) % rows { masked } else { data[i] }
+    }
+    move out
+}
+
+pub fn Tape.swap_axes(mut t: Tape, a: Tensor, x: u64, y: u64) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Swap { x, y }, a, a, 0, [])?
+}
+
+pub fn Tape.rsqrt(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Rsqrt, a, a, 0, [])?
+}
+
+pub fn Tape.causal_mask(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Causal, a, a, 0, [])?
+}
+
+/// Normalize over the last axis, using population variance.
+pub fn Tape.layer_norm(mut t: Tape, x: Tensor, eps: f32 = 0.00001f32) -> Tensor needs { Compute } fails { Error } {
+    let rank = t.dims(x)?.len()
+    if rank == 0 || !eps.is_finite() || eps <= 0.0f32 { fail Error.Shape }
+    let mean = t.mean_dim(x, rank - 1)?
+    let center = t.sub(x, mean)?
+    let squares = t.mul(center, center)?
+    let variance = t.mean_dim(squares, rank - 1)?
+    let epsilon = t.scalar(eps)?
+    let shifted = t.add(variance, epsilon)?
+    let scale = t.rsqrt(shifted)?
+    t.mul(center, scale)?
+}
+
+/// Inputs end in [sequence, head_width]. Leading batch and head axes broadcast.
+pub fn Tape.attention(mut t: Tape, q: Tensor, k: Tensor, v: Tensor, masked: bool = false,
+        padding: Option<Tensor> = .None) -> Tensor needs { Compute } fails { Error } {
+    let _ = t.dims(v)?
+    let mask = match padding { .Some(m) => m, .None => q }
+    let _ = t.dims(mask)?
+    let spec = AttentionSpec { value: v.id, padding: mask.id, use_mask: padding is .Some(_), causal: masked }
+    record(mut t, .Attention(spec), q, k, 0, [])?
+}
+
+priv fn split_heads(mut t: Tape, a: Tensor, heads: u64) -> Tensor needs { Compute } fails { Error } {
+    let d = t.dims(a)?
+    if d.len() != 3 || heads == 0 || d[2] % heads != 0 { fail Error.Shape }
+    let shape = [d[0], d[1], heads, d[2] / heads]
+    let parts = t.reshape(a, shape)?
+    t.swap_axes(parts, 1, 2)?
+}
+
+/// Batch-first projected Q, K and V. Each head attends independently.
+pub fn Tape.multi_head_attention(mut t: Tape, q: Tensor, k: Tensor, v: Tensor,
+        heads: u64, masked: bool = false) -> Tensor needs { Compute } fails { Error } {
+    let queries = split_heads(mut t, q, heads)?
+    let keys = split_heads(mut t, k, heads)?
+    let values = split_heads(mut t, v, heads)?
+    let attended = t.attention(queries, keys, values, masked)?
+    let merged = t.swap_axes(attended, 1, 2)?
+    let d = t.dims(merged)?
+    let shape = [d[0], d[1], d[2] * d[3]]
+    t.reshape(merged, shape)?
+}
+
+/// A post-norm encoder with six trainable projections. Normalization has no
+/// affine parameters. Bind once per step, as for Sequential.
+pub struct EncoderLayer { pub projections: Vec<Linear>, priv heads: u64 }
+pub struct BoundEncoder { priv projections: Vec<BoundLinear>, priv heads: u64 }
+
+pub fn EncoderLayer.new(width: u64, heads: u64, hidden: u64, seed: u64) -> EncoderLayer fails { Error } {
+    if heads == 0 || width % heads != 0 { fail Error.Shape }
+    let rng = std.rand.seeded(seed)
+    let projections: Vec<Linear> = []
+    for _i in 0..4 { projections.push(Linear.new(width, width, rng.next())?) }
+    projections.push(Linear.new(width, hidden, rng.next())?)
+    projections.push(Linear.new(hidden, width, rng.next())?)
+    EncoderLayer { projections: move projections, heads }
+}
+
+pub fn EncoderLayer.bind(model: EncoderLayer, mut t: Tape) -> BoundEncoder fails { Error } {
+    if model.projections.len() != 6 { fail Error.Shape }
+    let params: Vec<BoundLinear> = []
+    for layer in model.projections { params.push(layer.bind(mut t)?) }
+    BoundEncoder { projections: move params, heads: model.heads }
+}
+
+pub fn BoundEncoder.forward(bound: BoundEncoder, mut t: Tape, x: Tensor, masked: bool = false) -> Tensor needs { Compute } fails { Error } {
+    let q = bound.projections[0].forward(mut t, x)?
+    let k = bound.projections[1].forward(mut t, x)?
+    let v = bound.projections[2].forward(mut t, x)?
+    let heads = t.multi_head_attention(q, k, v, bound.heads, masked)?
+    let attention = bound.projections[3].forward(mut t, heads)?
+    let skip = t.add(x, attention)?
+    let norm = t.layer_norm(skip)?
+    let hidden = bound.projections[4].forward(mut t, norm)?
+    let activated = t.relu(hidden)?
+    let feedforward = bound.projections[5].forward(mut t, activated)?
+    let residual = t.add(norm, feedforward)?
+    t.layer_norm(residual)?
+}
+
+pub fn EncoderLayer.step(mut model: EncoderLayer, t: Tape, bound: BoundEncoder, lr: f32) fails { Error } {
+    if model.projections.len() != bound.projections.len() { fail Error.Shape }
+    for i in 0..model.projections.len() {
+        let p = bound.projections[i]
+        if t.grad(p.weight)?.len() != model.projections[i].weight.len() ||
+            t.grad(p.bias)?.len() != model.projections[i].bias.len() { fail Error.Shape }
+    }
+    for i in 0..model.projections.len() { model.projections[i].step(t, bound.projections[i], lr)? }
+}

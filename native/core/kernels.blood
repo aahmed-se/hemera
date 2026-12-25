@@ -1,0 +1,236 @@
+namespace hemera
+
+@derive(Copy)
+pub struct Gemm {
+    pub ta: bool = false, pub tb: bool = false, pub half: bool = false,
+    priv cached: u64 = 0
+}
+
+pub service Compute {
+    fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error };
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { Shape, TooLarge, InvalidTensor, MissingGradient, NonScalar, BackendUnavailable, InvalidProgram, InvalidOptimizer, InvalidCheck, PrecisionOverflow }
+
+@derive(Copy, Eq)
+priv enum Op {
+    Leaf, Add, Sub, Mul, Div, Matmul, Transpose, Relu, Tanh, Sigmoid, Exp, Log,
+    Sum, Mean, SumDim, MeanDim, LogSoftmax, Reshape, Bce,
+    Windowed(Window), Swap { x: u64, y: u64 }, Rsqrt, Causal, Gather, Rope, MaskKeys, TokenLoss, Attention(AttentionSpec), Projection(u64)
+}
+
+// Dense row-major storage. GEMM treats leading dimensions as batch axes.
+pub struct Matrix {
+    priv dims: Vec<u64>,
+    priv data: Vec<f32>
+}
+
+priv const MAX_ITEMS: u64 = 16_777_216
+priv const MAX_RANK: u64 = 32
+
+priv fn count(dims: [u64]) -> u64 fails { Error } {
+    if dims.len() > MAX_RANK { fail Error.Shape }
+    let n = 1u64
+    for d in dims {
+        if d == 0 { fail Error.Shape }
+        if n > MAX_ITEMS / d { fail Error.TooLarge }
+        n *= d
+    }
+    n
+}
+
+priv fn size(rows: u64, cols: u64) -> u64 fails { Error } {
+    count([rows, cols])?
+}
+
+priv fn dimensions(dims: [u64]) -> Vec<u64> {
+    let result: Vec<u64> = Vec.with_capacity(dims.len())
+    for d in dims { result.push(d) }
+    move result
+}
+
+priv fn same(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn zeros(move dims: Vec<u64>) -> Matrix fails { Error } {
+    let n = count(dims)?
+    Matrix { dims: move dims, data: Vec.filled(n, 0.0f32) }
+}
+
+priv fn broadcast(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let rank = if a.len() > b.len() { a.len() } else { b.len() }
+    let dims = Vec.filled(rank, 1u64)
+    for i in 0..rank {
+        let k = rank - i
+        let x = if k <= a.len() { a[a.len() - k] } else { 1u64 }
+        let y = if k <= b.len() { b[b.len() - k] } else { 1u64 }
+        if x != y && x != 1 && y != 1 { fail Error.Shape }
+        dims[i] = if x == 1 { y } else { x }
+    }
+    move dims
+}
+
+// Align from the right and set the stride of every expanded axis to zero.
+// The same projection drives the forward gather and the backward scatter-add.
+priv fn strides(dims: [u64]) -> Vec<u64> {
+    let result = Vec.filled(dims.len(), 0u64)
+    let step = 1u64
+    for k in 0..dims.len() {
+        let i = dims.len() - 1 - k
+        if dims[i] > 1 { result[i] = step }
+        step *= dims[i]
+    }
+    move result
+}
+
+@inline
+priv fn project(output: [u64], steps: [u64], flat: u64) -> u64 {
+    let index = 0u64
+    let rem = flat
+    for k in 0..steps.len() {
+        let dim = output[output.len() - 1 - k]
+        index += (rem % dim) * steps[steps.len() - 1 - k]
+        rem = rem / dim
+    }
+    index
+}
+
+priv fn binary(op: Op, a: Matrix, b: Matrix) -> Matrix fails { Error } {
+    let y = zeros(broadcast(a.dims, b.dims)?)?
+    let left = strides(a.dims)
+    let right = strides(b.dims)
+    for i in 0..y.data.len() {
+        let u = a.data[project(y.dims, left, i)]
+        let v = b.data[project(y.dims, right, i)]
+        y.data[i] = match op {
+            .Add => u + v
+            .Sub => u - v
+            .Mul => u * v
+            .Div => u / v
+            .Bce => {
+                let top = if u > 0.0f32 { u } else { 0.0f32 }
+                top - u * v + std.f32.log1p(std.f32.exp(-u.abs()))
+            }
+            _ => fail Error.InvalidProgram
+        }
+    }
+    move y
+}
+
+priv fn sigmoid(x: f32) -> f32 {
+    let e = std.f32.exp(-x.abs())
+    if x >= 0.0f32 { 1.0f32 / (1.0f32 + e) } else { e / (1.0f32 + e) }
+}
+
+priv fn unary(op: Op, a: Matrix) -> Matrix fails { Error } {
+    let y = zeros(a.dims.clone())?
+    for i in 0..a.data.len() {
+        let x = a.data[i]
+        y.data[i] = match op {
+            .Relu => if x < 0.0f32 { 0.0f32 } else { x }
+            .Tanh => std.f32.tanh(x)
+            .Sigmoid => sigmoid(x)
+            .Exp => std.f32.exp(x)
+            .Log => std.f32.ln(x)
+            .Rsqrt => 1.0f32 / std.f32.sqrt(x)
+            _ => fail Error.InvalidProgram
+        }
+    }
+    move y
+}
+
+priv fn log_probs(a: Matrix) -> Matrix fails { Error } {
+    if a.dims.len() == 0 { fail Error.Shape }
+    let cols = a.dims[a.dims.len() - 1]
+    let y = zeros(a.dims.clone())?
+    for row in 0..(a.data.len() / cols) {
+        let base = row * cols
+        let top = a.data[base]
+        for col in 1..cols {
+            if a.data[base + col] > top { top = a.data[base + col] }
+        }
+        // A fully masked query has no valid keys and returns zero probabilities.
+        if top == std.f32.from_bits(0xff800000u32) {
+            for col in 0..cols { y.data[base + col] = top }
+            continue
+        }
+        let total: f32 = 0.0
+        for col in 0..cols { total += std.f32.exp(a.data[base + col] - top) }
+        let normalizer = std.f32.ln(total)
+        for col in 0..cols {
+            y.data[base + col] = (a.data[base + col] - top) - normalizer
+        }
+    }
+    move y
+}
+
+@derive(Copy)
+priv struct Reduction { width: u64, inner: u64, divisor: f32 }
+
+priv fn reduction(op: Op, a: Matrix, axis: u64) -> Reduction fails { Error } {
+    let width = a.data.len()
+    let inner = 1u64
+    if op == Op.SumDim || op == Op.MeanDim {
+        if axis >= a.dims.len() { fail Error.Shape }
+        width = a.dims[axis]
+        inner = count(a.dims[axis + 1..a.dims.len()])?
+    }
+    let divisor = if op == Op.Mean || op == Op.MeanDim { width.to_f32() } else { 1.0f32 }
+    Reduction { width, inner, divisor }
+}
+
+@inline
+priv fn reduced_index(r: Reduction, i: u64) -> u64 {
+    (i / (r.width * r.inner)) * r.inner + i % r.inner
+}
+
+priv fn reduce(op: Op, a: Matrix, axis: u64) -> Matrix fails { Error } {
+    let r = reduction(op, a, axis)?
+    let dims: Vec<u64> = []
+    if op == Op.SumDim || op == Op.MeanDim {
+        dims = a.dims.clone()
+        dims[axis] = 1
+    }
+    let y = zeros(move dims)?
+    for i in 0..a.data.len() { y.data[reduced_index(r, i)] += a.data[i] }
+    if r.divisor != 1.0f32 {
+        for elem in mut y.data { elem = elem / r.divisor }
+    }
+    move y
+}
+
+priv fn transpose_of(a: Matrix) -> Matrix fails { Error } {
+    let rank = a.dims.len()
+    if rank < 2 { fail Error.Shape }
+    let rows = a.dims[rank - 2]
+    let cols = a.dims[rank - 1]
+    let dims = a.dims.clone()
+    dims[rank - 2] = cols
+    dims[rank - 1] = rows
+    let y = zeros(move dims)?
+    for b in 0..(a.data.len() / (rows * cols)) {
+        let base = b * rows * cols
+        for i in 0..rows {
+            for j in 0..cols { y.data[base + j * rows + i] = a.data[base + i * cols + j] }
+        }
+    }
+    move y
+}
+
+// FP16 operands with FP32 accumulators. Reject nonfinite narrowing before
+// submitting GPU work or committing any optimizer updates.
+priv fn narrow(x: f32) -> f16 fails { Error } {
+    let y = std.f32.to_f16(x)
+    if !std.f16.to_f32(y).is_finite() { fail Error.PrecisionOverflow }
+    y
+}
+
+priv fn rounded(a: Matrix) -> Matrix fails { Error } {
+    let data: Vec<f32> = Vec.with_capacity(a.data.len())
+    for x in a.data { data.push(std.f16.to_f32(narrow(x)?)) }
+    Matrix { dims: a.dims.clone(), data: move data }
+}

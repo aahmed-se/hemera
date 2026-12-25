@@ -1,0 +1,27 @@
+.blood/
+__pycache__/
+*.py[cod]
+*.dylib
+*.dll
+*.so
+dist/
+.venv/
+build/
+.tools/
+
+# Local experiments, environments and editor files
+runs/
+checkpoints/
+*.ckpt
+*.whl
+*.egg-info/
+*.log
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/*.json

@@ -1,0 +1,99 @@
+namespace hemera
+
+/// Weights have shape [out_features, in_features]. A binding lets callers
+/// reuse one pair of parameter nodes across multiple calls on the same tape.
+pub struct Linear {
+    priv inputs: u64,
+    priv outputs: u64,
+    pub weight: Vec<f32>,
+    pub bias: Vec<f32>
+}
+
+@derive(Copy)
+pub struct BoundLinear { pub weight: Tensor, pub bias: Tensor }
+
+pub fn Linear.new(inputs: u64, outputs: u64, seed: u64) -> Linear fails { Error } {
+    let n = size(inputs, outputs)?
+    let rng = std.rand.seeded(seed)
+    let scale = std.f32.sqrt(6.0f32 / (inputs + outputs).to_f32())
+    let weight: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0..n { weight.push((2.0f32 * rng.unit().to_f32() - 1.0f32) * scale) }
+    Linear { inputs, outputs, weight: move weight, bias: Vec.filled(outputs, 0.0f32) }
+}
+
+pub fn Linear.bind(layer: Linear, mut tape: Tape) -> BoundLinear fails { Error } {
+    let weight = tape.tensor(layer.outputs, layer.inputs, layer.weight)?
+    let bias = tape.nd([layer.outputs], layer.bias)?
+    BoundLinear { weight, bias }
+}
+
+pub fn BoundLinear.forward(layer: BoundLinear, mut tape: Tape, x: Tensor) -> Tensor needs { Compute } fails { Error } {
+    let w = tape.transpose(layer.weight)?
+    let product = tape.matmul(x, w)?
+    tape.add(product, layer.bias)?
+}
+
+pub fn Linear.step(mut layer: Linear, tape: Tape, binding: BoundLinear, lr: f32) fails { Error } {
+    let dw = tape.grad(binding.weight)?
+    let db = tape.grad(binding.bias)?
+    if dw.len() != layer.weight.len() || db.len() != layer.bias.len() { fail Error.Shape }
+    sgd(mut layer.weight.view_of_mut(), dw, lr)?
+    sgd(mut layer.bias.view_of_mut(), db, lr)?
+}
+
+@derive(Copy, Eq)
+pub enum Activation { Identity, Relu, Tanh, Sigmoid, Softmax, LogSoftmax }
+
+priv struct Stage { layer: Linear, activation: Activation }
+@derive(Copy)
+priv struct BoundStage { layer: BoundLinear, activation: Activation }
+
+/// A chain of dense layers. Bind once per tape to share parameter gradients.
+pub struct Sequential {
+    priv id: u64,
+    priv version: u64,
+    priv stages: Vec<Stage>
+}
+
+pub struct BoundSequential {
+    priv id: u64,
+    priv version: u64,
+    priv stages: Vec<BoundStage>
+}
+
+pub fn Sequential.new() -> Sequential {
+    Sequential { id: std.sync.next_unique_id(), version: 0, stages: [] }
+}
+
+pub fn Sequential.add(mut model: Sequential, move layer: Linear, activation: Activation = .Identity) fails { Error } {
+    let n = model.stages.len()
+    if n > 0 && model.stages[n - 1].layer.outputs != layer.inputs { fail Error.Shape }
+    model.stages.push(Stage { layer: move layer, activation })
+    model.version += 1
+}
+
+pub fn Sequential.bind(model: Sequential, mut tape: Tape) -> BoundSequential fails { Error } {
+    if model.stages.len() == 0 { fail Error.Shape }
+    let stages: Vec<BoundStage> = []
+    for stage in model.stages {
+        let layer = stage.layer.bind(mut tape)?
+        stages.push(BoundStage { layer, activation: stage.activation })
+    }
+    BoundSequential { id: model.id, version: model.version, stages: move stages }
+}
+
+pub fn BoundSequential.forward(bound: BoundSequential, mut tape: Tape, x: Tensor) -> Tensor needs { Compute } fails { Error } {
+    let output = x
+    for stage in bound.stages {
+        let y = stage.layer.forward(mut tape, output)?
+        output = match stage.activation {
+            .Identity => y
+            .Relu => tape.relu(y)?
+            .Tanh => tape.tanh(y)?
+            .Sigmoid => tape.sigmoid(y)?
+            .Softmax => tape.softmax(y)?
+            .LogSoftmax => tape.log_softmax(y)?
+        }
+    }
+    output
+}

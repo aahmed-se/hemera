@@ -1,0 +1,41 @@
+namespace hemera
+
+priv struct Product {
+    m: u64, n: u64, k: u64,
+    batch: Vec<u64>, left: Vec<u64>, right: Vec<u64>
+}
+
+priv fn product(a: Matrix, b: Matrix, ta: bool, tb: bool) -> Product fails { Error } {
+    layout(a.dims, b.dims, ta, tb)?
+}
+
+priv fn layout(a: [u64], b: [u64], ta: bool, tb: bool) -> Product fails { Error } {
+    if a.len() < 2 || b.len() < 2 { fail Error.Shape }
+    let i = a.len() - 2
+    let j = b.len() - 2
+    let m = if ta { a[i + 1] } else { a[i] }
+    let k = if ta { a[i] } else { a[i + 1] }
+    let n = if tb { b[j] } else { b[j + 1] }
+    let inner = if tb { b[j + 1] } else { b[j] }
+    if inner != k { fail Error.Shape }
+    let batch = broadcast(a[0..i], b[0..j])?
+    Product { m, n, k, batch: move batch, left: strides(a[0..i]), right: strides(b[0..j]) }
+}
+
+priv fn product_output(p: Product) -> Matrix fails { Error } {
+    zeros(output_shape(p))?
+}
+
+priv fn output_shape(p: Product) -> Vec<u64> {
+    let dims = p.batch.clone()
+    dims.push(p.m)
+    dims.push(p.n)
+    move dims
+}
+
+// The bridge pins the cached owner across both passes of this private tape.
+// Metal uses a retained buffer pointer. WebGPU uses a one-based table index.
+priv fn cached_projection(a: Matrix, b: Matrix, handle: u64, half: bool, tb: bool) -> Matrix needs { Compute } fails { Error } {
+    if handle == 0 || b.dims.len() != 2 { fail Error.InvalidProgram }
+    Compute.gemm(a, b, Gemm { tb, half, cached: handle })?
+}

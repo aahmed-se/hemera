@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 828 396" width="828" height="396" role="img" aria-labelledby="title desc">
+  <title id="title">Mini-GPT next-byte loss during training</title>
+  <desc id="desc">From epoch 1 to 15, training loss falls from 4.14909 to 2.91892 and validation loss from 3.45199 to 2.94367 nats per byte. The untrained baseline of 5.58295 is outside this epoch range.</desc>
+  <rect width="828" height="396" rx="16" fill="#111a30"/>
+  <g font-family="system-ui,sans-serif" fill="#f0f5ff">
+    <text x="36" y="42" font-size="23" font-weight="600">Next-byte loss</text>
+    <text x="36" y="68" fill="#b4c3df" font-size="15">Nats per byte · lower is better</text>
+    <g font-size="16"><circle cx="534" cy="41" r="6" fill="#ffbc78"/><text x="549" y="47">Training</text><circle cx="665" cy="41" r="6" fill="#69e1d5"/><text x="680" y="47">Validation</text></g>
+    <g font-size="15" fill="#bcc9e4" text-anchor="end">
+      <path d="M76 322h700" stroke="#34435c"/><text x="58" y="327">2.8</text>
+      <path d="M76 257.2h700" stroke="#34435c"/><text x="58" y="262.2">3.2</text>
+      <path d="M76 192.4h700" stroke="#34435c"/><text x="58" y="197.4">3.6</text>
+      <path d="M76 127.6h700" stroke="#34435c"/><text x="58" y="132.6">4.0</text>
+    </g>
+    <g font-size="15" fill="#bcc9e4" text-anchor="middle">
+      <text x="76" y="347">1</text>
+      <text x="176" y="347">3</text>
+      <text x="276" y="347">5</text>
+      <text x="376" y="347">7</text>
+      <text x="476" y="347">9</text>
+      <text x="576" y="347">11</text>
+      <text x="676" y="347">13</text>
+      <text x="776" y="347">15</text>
+      <text x="426" y="377">Epoch · 20 updates each</text>
+    </g>
+  </g>
+  <polyline points="76,103.45 126,212.16 176,216.38 226,220.26 276,220.65 326,237.84 376,250.06 426,249.79 476,266.31 526,275.86 576,284.29 626,296.11 676,287.27 726,296.66 776,302.73" fill="none" stroke="#ffbc78" stroke-linejoin="round" stroke-width="3.5"/>
+  <g fill="#ffbc78" stroke="#111a30" stroke-width="1.7"><circle cx="76" cy="103.45" r="4.4"/><circle cx="126" cy="212.16" r="4.4"/><circle cx="176" cy="216.38" r="4.4"/><circle cx="226" cy="220.26" r="4.4"/><circle cx="276" cy="220.65" r="4.4"/><circle cx="326" cy="237.84" r="4.4"/><circle cx="376" cy="250.06" r="4.4"/><circle cx="426" cy="249.79" r="4.4"/><circle cx="476" cy="266.31" r="4.4"/><circle cx="526" cy="275.86" r="4.4"/><circle cx="576" cy="284.29" r="4.4"/><circle cx="626" cy="296.11" r="4.4"/><circle cx="676" cy="287.27" r="4.4"/><circle cx="726" cy="296.66" r="4.4"/><circle cx="776" cy="302.73" r="4.4"/></g>
+  <polyline points="76,216.38 126,222.04 176,228.28 226,226.62 276,235.7 326,244.27 376,249.5 426,269.73 476,279.21 526,283.52 576,286.92 626,288.29 676,290.47 726,295.91 776,298.73" fill="none" stroke="#69e1d5" stroke-linejoin="round" stroke-width="3.5"/>
+  <g fill="#69e1d5" stroke="#111a30" stroke-width="1.7"><circle cx="76" cy="216.38" r="4.4"/><circle cx="126" cy="222.04" r="4.4"/><circle cx="176" cy="228.28" r="4.4"/><circle cx="226" cy="226.62" r="4.4"/><circle cx="276" cy="235.7" r="4.4"/><circle cx="326" cy="244.27" r="4.4"/><circle cx="376" cy="249.5" r="4.4"/><circle cx="426" cy="269.73" r="4.4"/><circle cx="476" cy="279.21" r="4.4"/><circle cx="526" cy="283.52" r="4.4"/><circle cx="576" cy="286.92" r="4.4"/><circle cx="626" cy="288.29" r="4.4"/><circle cx="676" cy="290.47" r="4.4"/><circle cx="726" cy="295.91" r="4.4"/><circle cx="776" cy="298.73" r="4.4"/></g>
+</svg>

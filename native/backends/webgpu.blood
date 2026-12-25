@@ -1,0 +1,78 @@
+namespace hemera
+
+// A synchronous, per-evaluation compute provider. This ABI never retains a
+// host pointer. The caller owns the callback and any cached GPU weights.
+priv extern service GpuDispatch {
+    @indirect
+    priv fn full(fp: u64, plan: [u32], a: [f32], b: [f32], mut out: [f32]) -> i32;
+    @indirect
+    priv fn mixed(fp: u64, plan: [u32], a: [u16], b: [u16], mut out: [f32]) -> i32;
+}
+
+// Storage buffers must be multiples of four bytes.
+priv fn packed_half(data: [f32]) -> Vec<u16> fails { Error } {
+    let packed: Vec<u16> = Vec.with_capacity(data.len() + 1)
+    for x in data { packed.push(std.f16.to_bits(narrow(x)?)) }
+    if packed.len() % 2 == 1 { packed.push(0u16) }
+    move packed
+}
+
+priv fn batch_step(s: [u64], reverse_axis: u64) -> u32 {
+    if reverse_axis < s.len() { s[s.len() - 1 - reverse_axis].to_u32() } else { 0u32 }
+}
+
+priv layer WebGPU(callback: u64): Compute needs { GpuDispatch } {
+    fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
+        let p = product(a, b, options.ta, options.tb)?
+        let out = product_output(p)?
+        let flags = 0u32
+        if options.ta { flags += 1 }
+        if options.tb { flags += 2 }
+        if options.half { flags += 4 }
+        let plan: Vec<u32> = []
+        plan.push(p.m.to_u32())
+        plan.push(p.n.to_u32())
+        plan.push(p.k.to_u32())
+        plan.push(flags)
+        plan.push(count(p.batch)?.to_u32())
+        plan.push(options.cached.to_u32())
+        for i in 0..p.batch.len() {
+            plan.push(p.batch[p.batch.len() - 1 - i].to_u32())
+            plan.push(batch_step(p.left, i))
+            plan.push(batch_step(p.right, i))
+        }
+        let status = if options.half {
+            let left = packed_half(a.data)?
+            let right = if options.cached == 0 { packed_half(b.data)? } else { [] }
+            GpuDispatch.mixed(callback, plan, left, right, mut out.data.view_of_mut())
+        } else {
+            GpuDispatch.full(callback, plan, a.data, b.data, mut out.data.view_of_mut())
+        }
+        if status != 0 { fail Error.BackendUnavailable }
+        move out
+    }
+}
+
+@export("hm_run_webgpu")
+pub fn run_webgpu(callback: u64, program: [u64], weights: [u64], data: [f32], seed: [f32],
+        mut result: [f32], mut grads: [f32]) -> i32 {
+    if callback == 0 { return 6 }
+    provide { std.Unsafe } {
+        provide { GpuDispatch, WebGPU(callback) } {
+            try {
+                evaluate(program, weights, data, seed, mut result, mut grads)?
+                0
+            } catch { err => status(err) }
+        }
+    }
+}
+
+@export("hm_pack_half")
+pub fn pack_gpu_input(data: [f32], mut out: [u16]) -> i32 {
+    if data.len() == 0 || data.len() > MAX_ITEMS || out.len() != data.len() + data.len() % 2 { return 1 }
+    try {
+        for i in 0..data.len() { out[i] = std.f16.to_bits(narrow(data[i])?) }
+        if out.len() != data.len() { out[data.len()] = 0 }
+        0
+    } catch { err => status(err) }
+}

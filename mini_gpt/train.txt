@@ -1,0 +1,590 @@
+# Hemera 0.8.0
+
+Train small causal language models, convolutional classifiers and dense networks with a mixed-precision engine written in Blood. The Python 3.15+ package and native Blood API use the same kernels and reverse pass. The default CPU reference implementation is pure Blood. Optional backends include Apple Accelerate, Metal and WebGPU. NVIDIA support uses Vulkan through wgpu. No CUDA libraries or toolchain are required.
+
+## Train a decoder
+
+With Python 3.15+, GNU Make and Blood 0.0.22, run these commands in the checkout. Set `BLOOD` to the compiler's absolute path if needed.
+
+```sh
+make build
+python3 -m examples.train_lm
+```
+
+The example trains a 26,784-parameter model on a repeating UTF-8 sample and prints a continuation. It runs offline. The [language model guide](docs/language-models.md) covers your own text, resuming training, and GPU selection.
+
+```sh
+python3 -m examples.train_lm --text corpus.txt --checkpoint run.json --epochs 3
+python3 -m examples.train_lm --text corpus.txt --checkpoint run.json --resume --epochs 2
+```
+
+For an NVIDIA GPU with a Vulkan driver, install the optional WebGPU runtime into the same Python environment. The device check compares decoder gradients and a complete AdamW update against Blood on the CPU. The NVIDIA selection requires an NVIDIA Vulkan adapter. See [GPU setup](docs/execution.md) for wheel installation, device indices and hardware validation status.
+
+```sh
+python3 -m pip install "wgpu>=0.33,<0.34"
+python3 -m hemera.gpu_check --backend nvidia
+python3 -m examples.train_lm --backend nvidia --precision float16
+```
+
+On a Mac with Metal, try two data-parallel workers with FP16 matrix inputs. Each worker uses the same GPU on a single-GPU Mac. The [execution guide](docs/execution.md) explains device residency, streaming attention, precision and gradient synchronization.
+
+```sh
+python3 -m examples.train_lm --backend metal --precision float16 --world-size 2
+python3 -m examples.resident
+```
+
+To train natively with Blood alone, run `blood run hemera.language.main`. The [native example](examples/native/language.blood) trains a four-token model, saves and restores the weights, and prints a next-token probability.
+
+## Releases
+
+| Version | Main additions |
+|---|---|
+| 0.8 | Row-wise attention with recomputed gradients, FP16 matrix inputs, persistent Metal and WebGPU buffers, Vulkan support for NVIDIA and synchronous data parallelism |
+| 0.7 | Causal decoder, rotary positions, grouped-query attention, RMSNorm, SwiGLU, tied embeddings, byte batches and sampling |
+| 0.6 | AdamW, global gradient clipping, dropout, train/eval modes, padding masks, ignored token targets and reproducible checkpoint resume |
+| 0.5 | Python 3.15 shape contracts, Metal, embeddings and transformer encoders |
+| 0.4 | Convolution, pooling, data loaders and portable checkpoints |
+| 0.1–0.3 | Tensors, autograd, gradient checks, dense layers and optimizers |
+
+## Project layout
+
+| Path | Purpose |
+|---|---|
+| [native/core](native/core/) | Tensor storage, primitive kernels, tape, gradients and finite differences |
+| [native/backends](native/backends/) | Shared matrix geometry, reference CPU, Accelerate and Metal |
+| [native/nn](native/nn/) | Neural networks, decoder, attention, training operations and optimizers |
+| [native/io](native/io/) and [native/ffi](native/ffi/) | Data, checkpoint format and exported functions for the Python bridge |
+| [hemera](hemera/) and [hemera/nn](hemera/nn/) | Python tensor API, shape checking, training utilities and model modules |
+| [examples](examples/) and [examples/native](examples/native/) | Python and Blood programs |
+| [tests](tests/) and [tests/native](tests/native/) | Python tests, optional PyTorch comparison and Blood tests |
+| [Makefile](Makefile), [mk](mk/) and [tools](tools/) | Local builds, cross compilation, PEP 517 packaging and wheel checks |
+| [docs](docs/) | [User guide](docs/guide.md), [language models](docs/language-models.md) and [verification](docs/CHECKS.md) |
+
+## Build and verify
+
+```sh
+make doctor
+make test
+make test-wheel
+make wheel-linux-x64
+make wheels
+make verify
+```
+
+The [build guide](docs/build.md) covers Zig, LLVM, platform SDKs and runtime selection. On a Mac, `make wheels` produces eight Python 3.15+ wheels covering macOS, Windows and Linux with glibc or musl, each for x86-64 and ARM64. Use `make wheels TARGETS="linux-x64 windows-x64"` to build a subset. The original `python3 build_backend.py --inplace` and pip commands also work.
+
+For a wheel install, work outside the checkout so its local package does not shadow the wheel. The [user guide](docs/guide.md) explains installation, typed tensors and the native workspace setup.
+
+Hemera is designed for compact experiments. Each tensor is limited to 16,777,216 elements. The decoder streams attention rows on the CPU. With Metal or WebGPU, training can reuse GPU projection weights while activations and optimizer state still live on the host. Each data-parallel worker holds a full replica. Large-scale pretraining will need further work on device execution, memory and communication.
+
+# Hemera user guide
+
+See the [language model training guide](language-models.md) for decoder configuration, training and generation.
+
+## Start with the wheel
+
+On Apple Silicon with macOS 15 or later and a native Python 3.15+ interpreter, run these commands in the directory containing the wheel, outside the source checkout.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --no-index ./hemera_blood-0.8.0-py315-none-macosx_15_0_arm64.whl
+python -c 'import hemera as hm; print(hm.__version__, hm.available_backends())'
+```
+
+Try a gradient with a repeated operand. The graph must count both uses of `x` in the square, plus the direct path through the addition.
+
+```python
+import hemera as hm
+
+x = hm.tensor([2, 3], requires_grad=True)
+loss = (x * x + x).sum()
+loss.backward()
+print(loss.item())       # 18.0
+print(x.grad.tolist())   # [5.0, 7.0]
+```
+
+## Catch shape errors at the call boundary
+
+`Tensor[*Dims]` is a variadic generic. The `py.typed` marker lets a type checker use declared dimensions. A shared type parameter means the corresponding axes must have equal lengths. Use `Literal[3]` for a fixed size, `int` for an unconstrained axis, `*Batch` for zero or more leading axes, and `Tensor[()]` for a scalar.
+
+```python
+from typing import Literal
+from hemera import Tensor, check_shapes, ones
+
+@check_shapes
+def project[*Batch, K, N](x: Tensor[*Batch, K], w: Tensor[K, N]) -> Tensor[*Batch, N]:
+    return x @ w
+
+@check_shapes
+def rgb[B, H, W](x: Tensor[B, Literal[3], H, W]) -> Tensor[B, Literal[3], H, W]:
+    return x.relu()
+
+print(project(ones(2, 3, 4), ones(4, 8)).shape)  # (2, 3, 8)
+```
+
+Calling `project(ones(2, 3, 4), ones(5, 8))` raises `ShapeError` before the function runs. The message identifies both ends of the mismatch.
+
+```text
+project argument 'w' axis 0 (K) expected 4 from project argument 'x' axis 2, got 5 in shape (5, 8)
+```
+
+Pyright can detect contradictions when dimensions are statically declared, such as incompatible `Literal` arguments. Sizes read from data, untyped factories and general tensor expressions require runtime checks. The decorator binds dimensions afresh for every call, inspects only shape metadata and checks the returned tensor or tuple. Annotations alone do not activate runtime validation.
+
+For existing code, named patterns express the same runtime checks. Each `_` matches any single axis independently. `...` matches any number of axes. A named group such as `*batch` must match wherever it recurs. Each tensor can have one variable-rank group.
+
+```python
+from hemera import check_shapes
+
+@check_shapes(x="*batch tokens features", bias="features", returns="*batch tokens features")
+def add_bias(x, bias):
+    return x + bias
+```
+
+You can also annotate a parameter as `Annotated[Tensor, Shape("batch 3 height width")]` using `typing.Annotated` and `hemera.Shape`. Declared equalities are strict even when arithmetic would broadcast. Ordinary arithmetic retains singleton broadcasting.
+
+## Work with batches and check gradients
+
+The last two axes hold matrix rows and columns. Earlier dimensions broadcast, so a single weight matrix can serve every batch. A vector on the left acts as one row, a vector on the right as one column. Two vectors produce a scalar.
+
+```python
+import hemera as hm
+
+x = hm.tensor([[[1, 2]], [[3, 4]]], requires_grad=True)
+w = hm.tensor([[2], [-1]], requires_grad=True)
+assert hm.gradcheck(lambda a, b: a @ b, (x, w))
+out = x @ w                       # shape (2, 1, 1)
+out.backward([[[1]], [[2]]])       # supply one weight per output
+print(w.grad.tolist())             # [[7.0], [10.0]]
+print(out.mean(dim=(0, 1)).tolist())  # [1.0]
+```
+
+`hm.autograd.gradcheck` compares the full Jacobian of a function returning one tensor against central differences. It checks each argument with `requires_grad=True` independently. It preserves accumulated gradients, including those of parameters captured by the function. Use a deterministic function and small inputs away from kinks. Defaults are `eps=0.002`, `atol=0.002`, `rtol=0.01`. Mismatches raise an error identifying the input and output coordinates. Set `raise_exception=False` to return a boolean on mismatch. The reverse-mode Jacobian takes memory proportional to the number of tracked input elements times output elements.
+
+## Train a model
+
+```python
+import hemera as hm
+from hemera import nn
+
+hm.manual_seed(42)
+x = hm.tensor([[0, 0], [0, 1], [1, 0], [1, 1]])
+y = hm.tensor([[0], [1], [1], [0]])
+net = nn.Sequential(nn.Linear(2, 8), nn.Tanh(), nn.Linear(8, 1))
+opt = hm.optim.Adam(net.parameters(), lr=0.03)
+
+for step in range(200):
+    opt.zero_grad()
+    loss = nn.mse_loss(net(x), y)
+    loss.backward()
+    opt.step()
+
+with hm.no_grad():
+    print(net(x).tolist())
+```
+
+## Choose a backend
+
+Check `hm.available_backends()` and put evaluation inside `with hm.backend("metal"):` or `with hm.backend("accelerate"):`. The default is `"reference"`. Backend selection is local to the execution context. Unsupported backends raise a clear error.
+
+On compatible Macs, [Metal Performance Shaders](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication) runs the forward and backward matrix products on the GPU, including decoder projections. The Python training graph reuses Metal buffers for linear weights between updates. Other inputs and outputs cross the host boundary synchronously. Streaming attention, normalization, reductions and AdamW run on the CPU. Accelerate uses CPU BLAS. See [execution](execution.md) for FP16, persistent buffers and parallel workers.
+
+## Data, checkpoints and image models
+
+`TensorDataset(x, y)` aligns tensors by their first dimension. Batches contain detached copies. The loader shuffles from a seed and epoch number, keeps a final partial batch unless `drop_last=True`, and advances the epoch on iteration. Use a fixed seed and `set_epoch` to reproduce the order.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import hemera as hm
+from hemera import nn
+
+dataset = hm.TensorDataset(hm.randn(6, 1, 8, 8), [0, 1, 0, 1, 0, 1])
+loader = hm.DataLoader(dataset, batch_size=2, shuffle=True, seed=7)
+model = nn.Sequential(nn.Conv2d(1, 4, 3, padding=1), nn.ReLU(),
+                      nn.MaxPool2d(2), nn.Flatten(), nn.Linear(64, 2))
+opt = hm.optim.Adam(model.parameters())
+for images, labels in loader:
+    opt.zero_grad()
+    nn.cross_entropy(model(images), labels).backward()
+    opt.step()
+
+with TemporaryDirectory() as directory:
+    path = Path(directory, "training.json")
+    hm.save_checkpoint(path, model, opt, epoch=loader.epoch)
+    loader.set_epoch(hm.load_checkpoint(path, model, opt))
+```
+
+Training snapshots store the next epoch, parameters, optimizer settings, moments or velocities, and Adam step counts. Restore into the same architecture with the same optimizer class and parameter order. Resume at an epoch boundary with the original loader seed. Training snapshots also record the Hemera RNG for dropout and the configuration of a `CausalLM`. They do not include a partially consumed iterator, input text, or external random number generators.
+
+Use `hm.save(model.state_dict(), path)` and `model.load_state_dict(hm.load(path))` for portable model weights. The versioned JSON holds names, shapes and finite float32 values. It is intended for small models. Native `Checkpoint.encode` and `Checkpoint.decode` read and write that same model-only format. Python training snapshots add optimizer fields. Native `Sequential` numbers each activation as its own Python layer, so equivalent architectures share parameter keys.
+
+Image tensors use [batch, channels, height, width] and filters use [out, in, kernel, kernel]. Kernels are square. Stride and zero padding are scalar. Max pooling routes ties to the first maximum and ignores padded cells. Average pooling counts the padding in its divisor. Convolution materializes patches, so the per-tensor limit also applies to that temporary.
+
+## Transformer layers
+
+`nn.Embedding` accepts integral-valued IDs. Repeated IDs accumulate gradients. `nn.MultiheadAttention` defaults to [batch, tokens, features] and returns output plus head-averaged weights, or `None` for weights when `need_weights=False`. `is_causal=True` blocks attention to future tokens. The post-norm encoder uses two residual connections and a ReLU feed-forward network. Pass a binary [batch, keys] tensor as `key_padding_mask` to block padded keys. The causal decoder supports residual dropout. The native `EncoderLayer` uses non-affine normalization, while the Python layer has trainable normalization weights and biases.
+
+```python
+import hemera as hm
+from hemera import nn
+
+x = nn.Embedding(10, 8)([[2, 3, 2], [1, 0, 4]])
+layer = nn.TransformerEncoderLayer(d_model=8, nhead=2)
+print(layer(x, is_causal=True).shape)  # (2, 3, 8)
+```
+
+When the wheel is installed, run the example files directly from the unpacked source directory with the same Python interpreter.
+
+```sh
+python examples/xor.py
+python examples/xor.py accelerate
+python examples/classify.py
+python examples/batched.py
+python examples/typed.py
+python examples/vision.py
+python examples/transformer.py metal  # on a Mac with Metal available
+```
+
+## Use Blood directly
+
+Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and its native compiler prerequisites. From this source directory, `blood run` checks a shared weight numerically and trains identical XOR classifiers with momentum SGD and Adam. See [demo.blood](../examples/native/demo.blood) for the complete training loop. Python is optional.
+
+```sh
+blood check
+blood test
+blood run
+```
+
+Create a fresh tape for each step. Keep the model and optimizer outside the loop. Bind once per step and reuse that binding to share parameters across forward passes. A successful update makes earlier bindings stale. An optimizer belongs to one model with a fixed layer layout. The example below checks a gradient on the first batch and then trains a two-class network.
+
+```blood
+namespace client
+
+pub fn main() fails { hemera.Error } {
+    provide { hemera.Reference, std.sys.SystemStdio } {
+        let model = hemera.Sequential.new()
+        model.add(hemera.Linear.new(2, 4, 12)?, .Tanh)?
+        model.add(hemera.Linear.new(4, 2, 17)?)?
+        let opt = hemera.Optimizer.adam(0.03f32)?
+        for step in 0..101 {
+            let t = hemera.Tape.new()
+            let x = t.nd([2, 2], [1.0f32, 0.0f32, 0.0f32, 1.0f32])?
+            let bound = model.bind(mut t)?
+            let logits = bound.forward(mut t, x)?
+            let loss = t.cross_entropy_ids(logits, [0, 1])?
+            if step == 0 && !t.gradcheck(loss, x)? { fail hemera.Error.InvalidCheck }
+            if step % 100 == 0 {
+                let value = t.item(loss)?
+                std.sys.Stdio.eprintln("step $step   loss $value")
+            }
+            t.backward(loss)?
+            opt.step(mut model, t, bound)?
+        }
+    }
+}
+```
+
+To run this as a second package, make sibling folders `client/` and `hemera/` in a new workspace. Copy `native/`, `examples/native/` and `package.blood` into `hemera/`, preserving their relative paths. Move the toolchain pin from the manifest to the workspace file. Put the code above in `client/main.blood`.
+
+```blood
+// workspace.blood
+Workspace { members: ["hemera", "client"], toolchain: "0.0.22" }
+```
+
+```blood
+// client/package.blood
+Package {
+    name: "client"
+    entry: "client.main"
+    deps: [Dep { name: "hemera", allow_ffi: true }]
+}
+```
+
+Run `blood run client.main` from the workspace. On macOS, substitute `hemera.Apple, hemera.Accelerate` for `hemera.Reference` to select Accelerate or use `hemera.MetalSys, hemera.Metal` on a supported GPU. Handle `hemera.Error.BackendUnavailable` on machines without Metal. The manifest declares FFI for Python entry points, Apple matrix multiply and the synchronous WebGPU callback. Review native dependencies before granting `allow_ffi`.
+
+## Build the Python package from source
+
+The local [PEP 517 backend](../tools/build_backend.py) uses the Python standard library and defaults to the host. The [build guide](build.md) covers the Make targets for Windows, Linux with glibc or musl, and macOS. The Mac builds have runtime checks. Foreign Linux and Windows wheels still need runtime testing on the target OS.
+
+```sh
+python3 build_backend.py --inplace
+python3 -m unittest discover -s tests -v
+python3 -m examples.xor reference
+python3 -m examples.classify
+python3 build_backend.py --out dist
+```
+
+Alternatively, `python3 -m pip wheel --no-deps --no-index .` builds through PEP 517. Set `BLOOD` to an absolute compiler path if it is outside PATH. When working from a checkout, the local `hemera/` directory takes precedence over an installed wheel. Use `--inplace` before importing there.
+
+The optional comparison suite runs a separate PyTorch process. Set `TORCH_PYTHON` to the absolute path of an interpreter with PyTorch installed if it differs from the Python 3.15+ interpreter running Hemera.
+
+```sh
+python3 -m tests.torch_parity
+```
+
+## Native tensor conventions
+
+Use `t.nd([batch, rows, cols], data)?` with flat row-major data, or `t.tensor(rows, cols, data)?` for matrices. `t.dims(x)?` gives the exact dimensions, including an empty slice for a scalar. The compatibility accessor `t.shape(x)?` returns a row/column pair for rank 0 to 2. Native axis reductions preserve the reduced dimension at size one. Chain them to reduce multiple axes and use `reshape` to remove singleton dimensions. `t.transpose(x)?` swaps the last two axes.
+
+`t.backward_with(out, seed)?` takes a flat slice with one float32 per output. `t.gradcheck(loss, leaf)?` checks a scalar loss against one leaf by replaying the tape. It returns a boolean, uses the Python defaults and leaves existing gradients intact. Compare several leaves by calling it once for each.
+
+## Supported operations
+
+| Area | Python | Blood |
+|---|---|---|
+| Construction | `tensor`, `ones`, `zeros`, `randn`, `manual_seed` | `Tape.new`, `nd`, `tensor`, `scalar`, `zeros`, `ones`, `full` |
+| Arithmetic | `+`, `-`, `*`, `/`, `** 2`, `@`, `.T`, `.mT`, `reshape` | `add`, `sub`, `mul`, `div`, `matmul`, `transpose`, `reshape` |
+| Nonlinear | `relu`, `sigmoid`, `tanh`, `exp`, `log`, `log_softmax`, `softmax` | Same primitives |
+| Reductions | `sum`, `mean`, optional axis or tuple and `keepdim` | `sum`, `mean`, `sum_dim`, `mean_dim`, `sum_rows`, `sum_cols` |
+| Training | `backward(gradient=None)`, `.grad`, `no_grad`, `detach`, `gradcheck` | `backward`, `backward_with`, `grad`, `gradcheck`, `values`, `dims`, `shape`, `item` |
+| Networks | `nn.Linear`, `Sequential`, `Flatten`, `ReLU`, `Tanh`, `Sigmoid`, `Softmax`, `LogSoftmax`, `Parameter` | `Linear.new`, `Sequential.new`, `add` with `Activation`, `bind`, `forward` |
+| Vision | `nn.Conv2d`, `MaxPool2d`, `AvgPool2d` | `Conv2d`, `Tape.conv2d`, `unfold`, `max_pool2d`, `avg_pool2d` |
+| Sequences | `nn.Embedding`, `LayerNorm`, `MultiheadAttention`, `TransformerEncoderLayer` | `Tape.gather`, `layer_norm`, `attention`, `multi_head_attention`, `EncoderLayer` |
+| Data | `TensorDataset`, `DataLoader`, `save`, `load`, `save_checkpoint`, `load_checkpoint` | `DataLoader.new`, `next`, `Tape.gather`, `Checkpoint`, `Sequential.state_dict`, `load_state_dict` |
+| Decoder | `nn.CausalLM`, `DecoderConfig`, `RMSNorm`, `GroupedQueryAttention`, `SwiGLU`, `Dropout` | `CausalLM.new`, `bind`, `BoundLM.forward`, `Tape.rms_norm`, `rope`, `swiglu`, `dropout` |
+| Losses | `nn.mse_loss`, `token_cross_entropy`, `cross_entropy`, `binary_cross_entropy_with_logits`, `MSELoss`, `CrossEntropyLoss`, `BCEWithLogitsLoss` | `mse`, `token_loss`, `cross_entropy` for dense targets, `cross_entropy_ids`, `bce_with_logits` |
+| Updates | `optim.SGD`, `optim.Adam`, `optim.AdamW`, `nn.clip_grad_norm_` | `Optimizer.sgd`, `Optimizer.adam`, `Optimizer.adamw`, `step`, `Linear.step`, flat `sgd`, `momentum_sgd`, `adam` |
+| Parameters | `parameters()`, `named_parameters()`, `state_dict()`, `load_state_dict()` | `Linear.weight` and `Linear.bias` |
+
+SGD defaults to zero momentum. Adam defaults to betas (0.9, 0.999) and epsilon 1e-8. Configure them via `hm.optim.Adam(params, lr=0.01, betas=(0.8, 0.95), eps=1e-6)` or `hemera.Optimizer.adam(0.01f32, 0.8f32, 0.95f32, 0.000001f32)?`. Losses return a scalar mean. Cross entropy accepts logits shaped [batch, classes] with class IDs or dense probability rows. Binary cross entropy takes raw logits and equal-shaped targets in [0, 1].
+
+## Execution and limits
+
+- Dense contiguous FP32 host tensors and optional FP16 or FP32 Metal or WebGPU buffers, up to 32 axes and 16,777,216 elements per tensor. Each axis must be nonempty. Total graph memory can be much larger. Reshapes and transposes allocate copies. Softmax operates on the last axis.
+- Native operations run eagerly. Python records expressions, packs each unique leaf once and asks Blood to run the tape on `item()`, `tolist()`, `numpy()`, `detach()` or `backward()`. Reading a loss and then backpropagating runs its forward pass twice. Use `loss.backward_and_item()` for a single evaluation. `no_grad()` materializes detached outputs as operations are called.
+- Backpropagation computes first derivatives. Outputs with more than one element require an explicit gradient. Python accumulates gradients on tracked leaves until `zero_grad()`. Native `Tape.backward` replaces the tape's gradients. Rebuild the expression after updating parameters. Old expressions preserve their forward values and reject backward through changed parameters.
+- Packed inputs and outputs cross a synchronous C ABI by copy. The Metal and WebGPU bridges also own process-local buffers. `numpy()` is an optional copy. Independent graphs can run on different threads. Do not mutate the same model from multiple threads.
+- Initializers in Python and Blood use different random streams. Higher derivatives, model sharding and PyTorch file compatibility are outside this release.
+
+# Training on CPU and GPU
+
+Hemera 0.8 adds CUDA-free GPU execution, mixed-precision matrix inputs, streaming attention and synchronous data parallelism. The host tape, FP32 master parameters, normalization, attention, loss and AdamW still run in Blood on the CPU. GPU backends handle matrix products. Each worker holds a whole model and optimizer. Plan memory for both the host and device copies.
+
+## NVIDIA via Vulkan
+
+Use a machine with an NVIDIA GPU exposed through a [Vulkan-capable driver](https://developer.nvidia.com/vulkan-driver) and a working Vulkan loader. The optional [wgpu backend](https://wgpu-py.readthedocs.io/en/stable/backends.html) compiles the [matrix shader](../hemera/matmul.wgsl). Hemera requires no CUDA SDK, cuBLAS, cuDNN or NCCL. The device path uses a synchronous Blood callback to wgpu in Python. A standalone Blood executable has the reference, Accelerate and Metal providers.
+
+With Python 3.15 or newer, install the Linux x86-64 glibc wheel outside the checkout. The optional extra downloads wgpu and its dependencies. The base wheel can run without them.
+
+```sh
+python3 -m pip install './hemera_blood-0.8.0-py315-none-linux_x86_64.whl[webgpu]'
+python3 -m hemera.gpu_check --backend nvidia
+```
+
+The check prints the device, driver API and vendor ID, then compares the loss, gradient norm, gradients and updated weights of a tiny decoder against the reference for FP32 and FP16 inputs. NVIDIA hardware has not been tested for this release. See [verification](CHECKS.md).
+
+For a source build on the training host, use Blood 0.0.22. Run the following in the checkout, which includes the examples.
+
+```sh
+python3 -m pip install 'wgpu>=0.33,<0.34'
+python3 build_backend.py --inplace
+python3 -m hemera.gpu_check --backend nvidia
+python3 -m examples.train_lm --backend nvidia --precision float16
+python3 -m examples.resident --backend nvidia
+```
+
+Use `make wheel-linux-x64` with Blood, Zig and LLVM to build the Linux x86-64 glibc wheel. See the [build guide](build.md) for the other targets. Check the platform before installing a wheel.
+
+### Select a device
+
+```python
+import hemera as hm
+
+print(hm.available_backends())
+print(hm.webgpu.adapters("nvidia"))
+with hm.backend("nvidia", device=0), hm.autocast():
+    x = hm.ones(32, 16, requires_grad=True)
+    y = x @ hm.ones(16, 8)
+    print(y.mean().backward_and_item())
+```
+
+| Backend | Selection |
+|---|---|
+| `reference` | Pure Blood on CPU, the default |
+| `accelerate` | Apple's CPU BLAS |
+| `metal` | Apple Metal Performance Shaders from Blood |
+| `webgpu` | A discrete or integrated GPU enumerated by wgpu |
+| `vulkan` | A WebGPU hardware adapter using Vulkan |
+| `nvidia` | Vulkan plus NVIDIA vendor ID `0x10de` |
+
+A missing adapter is an error. Check [adapter enumeration](https://wgpu-py.readthedocs.io/en/stable/generated/wgpu.GPU.html) in the training process. Indices refer to the filtered backend list and may differ from other device tools. A headless machine or container must expose the GPU and Vulkan driver to that process.
+
+## What stays on the GPU
+
+Python training graphs recognize `x @ weight.T` with a tracked two-dimensional leaf and matrix or batched input. This includes decoder projections and the tied vocabulary head. Hemera uploads the weight once and reuses it across microbatches. Replacing a parameter after an optimizer step or checkpoint load starts a new cache. Switching precision or device changes the cached copy. FP32 can also reuse it for the input gradient. The tape still receives FP32 host values and reads activation results back after each matrix product. Eager `no_grad()` materializes each operation separately.
+
+For manual computation, use explicit resident tensors. The [Python example](../examples/resident.py) learns a linear map using only device products and updates between the initial upload and final download. The [Blood example](../examples/native/resident.blood) uses linear ownership and explicit release on Metal.
+
+```python
+from functools import partial
+import hemera as hm
+
+upload = partial(hm.webgpu.tensor, backend="nvidia", device=0)
+with upload([[1, 2]]) as x, upload([[3], [4]]) as w, x @ w as y:
+    y.addmm_(x, w, alpha=-0.25)
+    print(y.cpu().item())  # 8.25
+```
+
+Use `hm.metal.tensor` for native Metal. Both APIs support same-dtype FP16 or FP32 operands, FP32 results, transpose flags, and `dest.addmm_(a, b, alpha=..., beta=...)` for a separate FP32 destination. The explicit WebGPU API supports rank-two products. The training graph and explicit Metal tensors support batched broadcasting. Explicit buffers use manual differentiation. Detach a tracked host tensor before upload. Keep buffers in one process and use `with` or `close()` for early release.
+
+## Precision policy
+
+`with hm.autocast():` records FP16 matrix inputs when building a graph. An inner `hm.autocast(enabled=False)` restores full precision temporarily. In Blood use `Tape.new(true)` for a mixed tape. All regular host tensors stay FP32. Inputs that cannot narrow to finite FP16 values raise an error. CPU reference and Accelerate simulate FP16 input rounding. Metal uses FP16 MPS matrices. WebGPU packs pairs of halves and unpacks them into FP32 for tiled multiply and accumulation. This path makes no Tensor Core or speedup guarantee.
+
+The reverse pass uses FP32 upstream gradients and FP32 products with the rounded forward operands. Master weights and optimizer slots stay FP32. This policy has no dynamic loss scaler. Disable autocast for finite-difference gradient checks because FP16 rounding is discontinuous.
+
+## Attention memory
+
+`nn.scaled_dot_product_attention` and native `Tape.attention` process one score row at a time. The stable softmax subtracts the row maximum and backward recomputes the probabilities. The score scratch space is linear in key length. Arithmetic remains quadratic for full self-attention. Broadcast batch and group axes, different value widths, causal masking and binary padding masks are supported. Fully hidden rows yield zero output and zero gradient.
+
+Use `implementation="dense"` in Python to compare results. Requesting weights from `MultiheadAttention` uses the dense path. Set `need_weights=False` for streaming. Both paths still impose the per-tensor limit of 16,777,216 elements.
+
+## Synchronous data parallelism
+
+```sh
+python3 -m examples.train_lm --world-size 2 --precision float16
+python3 -m examples.train_lm --backend nvidia --world-size 2 --device-index 0 --precision float16
+```
+
+The second command requires two NVIDIA Vulkan adapters. WebGPU workers take consecutive device indices beginning at `--device-index`. Native Metal workers share the default GPU. More workers can slow down small jobs. Each rank samples its own deterministic batch indices and dropout stream. The example averages gradients after local accumulation, then clips the global gradient and runs AdamW on each replica. Only rank zero writes the checkpoint and generates text. Keep worker count, execution options and data unchanged for reproducible resume.
+
+For your own script, define a module-level function `worker(group, ...)` and call `hm.distributed.run(worker, ..., world_size=2)` under the Python main guard. Use `group.broadcast_parameters(model)` before the first step. Initialize optimizer state consistently. After backward call `group.average_gradients(model, weight=valid_tokens)` for local mean losses, then clip and update. The default weight is one for equal-sized batches. `group.mean(value, weight=...)` reports a weighted scalar.
+
+Local workers communicate over private socket pairs. To connect externally launched processes, supply already connected, authenticated byte streams to `ProcessGroup(rank, world_size, streams, timeout=60)`. Rank zero takes one ordered stream for each other rank, each peer takes one stream to zero. All ranks must have the same byte order, named shapes, gradient presence and collective order. The group performs no network discovery, authentication or encryption. It owns and closes the streams. A failed collective invalidates the group. Resume from a checkpoint after a worker failure.
+
+The coordinator combines chunks of up to 65,536 FP32 values per rank using FP64 arithmetic in Blood. Transfers go through host memory. This is a centralized reduction with no optimizer sharding, direct GPU networking or fault recovery. Tests cover local processes only.
+
+# Build Hemera with Make
+
+From the repository root, run `make help` to list commands and `make doctor` to see the selected tools. The top-level [Makefile](../Makefile) builds the host programs. [mk/wheels.mk](../mk/wheels.mk) defines the platform targets. Both use the same [library builder](../tools/build_targets.py) as pip.
+
+## Local development
+
+Use GNU Make 3.81 or newer and [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) with its matching standard library. The Python package requires Python 3.15 or newer. On macOS, install the Xcode command line tools. On Windows use a developer shell with the Windows SDK and LLVM installed.
+
+```sh
+make doctor
+make build
+make test
+make test-wheel
+```
+
+| Command | Result |
+|---|---|
+| `make` or `make build` | Build the release demo in `build/` and the host shared library in `hemera/` |
+| `make native` or `make run` | Build the Blood demo or build and run it. No Python dependency |
+| `make inplace` | Rebuild only the local Python library |
+| `make check` | Run Blood type, ownership and lint checks |
+| `make test` | Run checks, Blood and packaging tests and the Python suite |
+| `make wheel` | Package the host library, Python modules, type marker and WebGPU shader in `dist/` |
+| `make test-wheel` | Build and install the host wheel offline into a temporary virtual environment and run tests outside the checkout |
+| `make clean` | Remove the demo and generated libraries. Keep wheels, toolchains and compiler caches |
+
+Use `BLOOD=/path/to/blood`, `PYTHON=/path/to/python3.15` and `ZIG=/path/to/zig` as command-line Make variables or environment variables. Each should refer to one executable. A checkout-local installation at `.tools/blood/blood` (or `blood.exe`) with the adjacent `std-store` takes precedence over PATH unless `BLOOD` is set. The ignored `.tools/` directory is optional. No target downloads a compiler.
+
+## Cross compilation
+
+Use Zig, Clang and LLVM tools including `llvm-ar`, `llvm-nm`, `llvm-readobj` and `llvm-readelf`. The release check used Zig 0.17.1 and LLVM 22.1.8. Set `BLOOD_LLVM_BIN` to the LLVM bin directory if it isn't on PATH. On Homebrew the builder checks the keg-only `llvm@22` and `llvm` directories. `BLOOD_CC` can select an alternate Clang executable. Leave it unset to use compiler discovery. Zig caches the target runtime on first use, so initial cross builds may take longer.
+
+```sh
+make wheel-linux-x64
+make wheel TARGET=linux-musl-arm64
+make lib-windows-x64
+make wheels TARGETS="linux-x64 windows-x64" DIST_DIR=dist/selected
+make verify TARGETS="linux-x64 windows-x64" DIST_DIR=dist/selected
+```
+
+| Target | Wheel platform | Library and build path |
+|---|---|---|
+| `macos-arm64` | `macosx_15_0_arm64` | Apple SDK, Blood shared library |
+| `macos-x64` | `macosx_15_0_x86_64` | Apple SDK, full link-time optimization |
+| `linux-x64` | `linux_x86_64` | Zig with x86-64 glibc 2.28 target |
+| `linux-arm64` | `linux_aarch64` | Zig with AArch64 glibc 2.28 target |
+| `linux-musl-x64` | `musllinux_1_2_x86_64` | Zig with x86-64 musl |
+| `linux-musl-arm64` | `musllinux_1_2_aarch64` | Zig with AArch64 musl |
+| `windows-x64` | `win_amd64` | MSVC-compatible Blood objects and Windows runtime |
+| `windows-arm64` | `win_arm64` | ARM64 Windows objects and runtime |
+
+- `make wheel-<target>` builds a single wheel. `make lib-<target>` writes only the shared library to `build/<target>/`. Explicit targets leave the host Python package alone.
+- `make wheels-macos`, `make wheels-glibc`, `make wheels-musl`, `make wheels-linux` and `make wheels-windows` select groups. Linux includes both runtimes.
+- `make wheels` selects all eight on macOS, Linux and Windows targets on Linux, and the native Windows target on Windows. Override the space-separated `TARGETS` list for any subset. Mac targets require a Mac with the Apple SDK.
+- `make verify` checks every selected wheel in `DIST_DIR`. `make release` builds the host programs, runs tests, creates the selected wheels and verifies them. Make serializes access to the Blood project store.
+
+Named Linux builds compile a Blood static archive and use `zig cc` to link a shared library with the chosen runtime. A native host wheel uses Blood's host linker. The generic Linux tags do not claim manylinux certification. Choose the glibc builds for glibc Python and musllinux builds for musl Python. See the [Python platform tag specification](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/). Optional WebGPU dependencies have their own platform coverage. Building a wheel requires no GPU or CUDA installation.
+
+Windows cross builds on macOS and Linux use [a compiler driver](../tools/windows_link.py) for Blood 0.0.22. It forwards compilation to Clang and passes the final object and resource list to Zig's MinGW/UCRT linker. A [small Zig object](../tools/windows_fp.zig) provides the MSVC floating-point marker. The driver maps the Windows synchronization import library to its corresponding API set. A compiler upgrade that changes the link command may require revisiting this adapter. Native Windows builds use the installed SDK.
+
+## PEP 517 and verification
+
+```sh
+python3 -m pip wheel --no-deps --no-index --wheel-dir dist .
+python3 -m pip wheel --no-deps --no-index --wheel-dir dist --config-settings=target=linux-arm64 .
+python3 build_backend.py --target windows-x64 --out dist
+```
+
+The backend validates the library architecture and format before packaging. [Wheel verification](../tools/check_wheels.py) compares the filename and wheel metadata, recomputes RECORD checksums, checks required resources, inspects Linux runtime dependencies and checks the exported ABI against the Blood sources.
+
+Static verification cannot catch every loader or runtime error. On a matching machine, install the selected wheel outside the source tree, then run the examples and tests. For hardware validation see [GPU setup](execution.md). The [verification notes](CHECKS.md) distinguish these checks from cross compilation.
+
+# Hemera 0.8.0 verification
+
+Tested on macOS arm64 with Blood 0.0.22 and Python 3.15.3. The installed wheel was verified in a fresh virtual environment outside the source tree.
+
+| Check | Result |
+|---|---|
+| Blood source | Type and ownership checks passed. Zero lint findings |
+| Native tests | 28 passed in release mode with Metal available |
+| Python tests | 73 passed from the installed wheel with Metal and wgpu 0.33.0. On CPU without the optional package or GPU, 65 passed and 8 device tests skipped |
+| Pyright | No diagnostics for the library, typed example and language model trainer |
+| PyTorch 2.1.2 | 325 comparisons per backend. Maximum absolute difference 1.43e-6 on the reference backend and 9.54e-7 on Accelerate, Metal and WebGPU over Metal |
+| Native consumer | A separate Blood workspace loaded the same Python weights. All 11 parameter tensors matched exactly after one masked, clipped AdamW step |
+| Local workers | Two unequal batches matched one larger clipped SGD update. Three workers reduced 65,537 elements across a chunk boundary |
+| Resume | Two workers on the reference backend with FP16 inputs. One epoch and a two-epoch resume produced a byte-identical checkpoint to a continuous three-epoch run |
+| Byte model | Mean token loss on the repeating sample over three epochs fell from 3.14231 to 0.20905 on reference CPU, 3.12376 to 0.11702 with two FP16 Metal workers, and 3.14221 to 0.19953 with one FP16 WebGPU worker |
+| Resident buffers | Blood Metal, Python Metal and Python WebGPU fit linear maps within 0.00054 of target weights after 30 GPU updates |
+| Device check | Installed WebGPU wheel on M1 Pro. Maximum absolute decoder step error against CPU was 2.49e-6 for FP32 inputs and 5.10e-7 for FP16 inputs |
+| NVIDIA selection | NVIDIA-only mode rejected the Apple adapter. Vendor and API filter tests passed. No physical NVIDIA or Vulkan runtime test |
+| Build automation | `make release` passed on Apple Silicon with Blood 0.0.22, Zig 0.17.1 and LLVM 22.1.8. Three build tests passed |
+| Wheel checks | Eight wheels for macOS, glibc Linux, musl Linux and Windows on x86-64 and ARM64. Verified each wheel's metadata, RECORD, binary format, CPU architecture and all 23 ABI exports |
+| Intel Mac | Loaded the library extracted from the Intel wheel under Rosetta. A Zig client checked ABI version 3, a dot product and both input gradients |
+| Linux and Windows | Cross-built and inspected. Linux runtime dependencies matched the requested libc. No execution tests on Linux or Windows |
+| Native decoder | A four-token example predicted the expected next token with probability 0.99877 after 60 updates and a model-only checkpoint round trip |
+
+The numerical comparison uses deterministic small inputs and tolerances of 2e-5 absolute and relative. The decoder comparison uses separate PyTorch projections, explicit repetition of K/V heads, and the same initial weights to compare logits, masked token loss, parameter gradients and updated weights. It includes the tied embedding. Tests demonstrate agreement on the covered cases. The examples do not establish model quality or a speedup from GPU execution.
+
+## Attention memory
+
+On the reference CPU, the following isolated processes measured 41,549,824 bytes of peak resident memory for streaming and 225,869,824 bytes for dense attention. The loss differed by about 1.5e-8. This is process memory for this input on one Mac, including the Python interpreter. The suite also checks forward and backward at 4,097 tokens, where a dense square score tensor exceeds the element limit.
+
+```sh
+for method in streaming dense; do
+/usr/bin/time -l python3 -B -c "import hemera as h; h.manual_seed(0); x=h.randn(2048,8,requires_grad=True); print('$method',h.nn.scaled_dot_product_attention(x,x,x,is_causal=True,implementation='$method').square().mean().backward_and_item(), x.grad.sum().item())" 2>&1 | head -5
+done
+```
+
+## Reproduce
+
+See the [build guide](build.md) for `make test-wheel`, `make release` and individual platform targets.
+
+From the repository root with Blood on PATH and Python 3.15+, run the following commands.
+
+```sh
+blood check
+blood lint
+blood test --release
+blood run
+blood run hemera.language.main
+python3 build_backend.py --inplace
+python3 -m unittest discover -s tests -v
+python3 -m examples.train_lm
+python3 -m pip wheel --no-deps --no-index --wheel-dir dist .
+```
+
+See [execution](execution.md) for optional dependency installation and NVIDIA device checks. The same WGSL shader was also translated to a SPIR-V binary with Naga 29.0.0 using `naga hemera/matmul.wgsl matmul.spv`. This verifies shader translation only.
+
+Run `python3 -m examples.train_lm --backend metal` on a supported Mac. The native Metal test checks availability and runs its matrix assertions when a device is present. To run optional static checks, use `pyright --pythonversion 3.15 hemera examples/typed.py examples/train_lm.py examples/resident.py`.
+
+Run `python3 -m tests.torch_parity` for the independent [PyTorch comparison](../tests/torch_parity.py). Set `TORCH_PYTHON` to a Python executable with PyTorch if it lives in a separate environment. Only the standalone oracle ran on Python 3.11 during verification. Hemera requires Python 3.15 or newer.
+
+The [language model tests](../tests/test_language.py) cover sampling, mode restoration, checkpoint resume with dropout, shifted labels, causal masking, gradient checking and global clipping. [Native tests](../tests/native/language_tests.blood) exercise the corresponding Blood operations. [Shape tests](../tests/test_shapes.py) cover runtime dimension checks. Other operating systems and large models have not been verified for this release.

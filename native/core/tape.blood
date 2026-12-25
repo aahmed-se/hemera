@@ -1,0 +1,270 @@
+namespace hemera
+
+/// Tensor IDs are valid only for the tape on which they were produced.
+@derive(Copy, Eq)
+pub struct Tensor { priv owner: u64, priv id: u64 }
+
+priv struct Node {
+    value: Matrix,
+    op: Op,
+    a: u64,
+    b: u64,
+    axis: u64
+}
+
+/// Append-only graph. A fresh tape per batch releases all intermediate
+/// activations at the end of the step, without reference cycles.
+pub struct Tape {
+    priv mixed: bool,
+    priv owner: u64,
+    priv nodes: Vec<Node>,
+    priv grads: Vec<Vec<f32>>
+}
+
+pub fn Tape.new(mixed: bool = false) -> Tape {
+    Tape { mixed, owner: std.sync.next_unique_id(), nodes: [], grads: [] }
+}
+
+priv fn Tape.check(t: Tape, x: Tensor) fails { Error } {
+    if x.owner != t.owner || x.id >= t.nodes.len() { fail Error.InvalidTensor }
+}
+
+priv fn Tape.append(mut t: Tape, move value: Matrix, op: Op, a: u64, b: u64, axis: u64) -> Tensor {
+    let id = t.nodes.len()
+    t.nodes.push(Node { value: move value, op, a, b, axis })
+    Tensor { owner: t.owner, id }
+}
+
+pub fn Tape.nd(mut t: Tape, dims: [u64], data: [f32]) -> Tensor fails { Error } {
+    if data.len() != count(dims)? { fail Error.Shape }
+    let values: Vec<f32> = Vec.with_capacity(data.len())
+    for v in data { values.push(v) }
+    t.append(Matrix { dims: dimensions(dims), data: move values }, .Leaf, 0, 0, 0)
+}
+
+pub fn Tape.full(mut t: Tape, dims: [u64], value: f32) -> Tensor fails { Error } {
+    let data = Vec.filled(count(dims)?, value)
+    t.append(Matrix { dims: dimensions(dims), data: move data }, .Leaf, 0, 0, 0)
+}
+
+pub fn Tape.zeros(mut t: Tape, dims: [u64]) -> Tensor fails { Error } {
+    t.full(dims, 0.0f32)?
+}
+
+pub fn Tape.ones(mut t: Tape, dims: [u64]) -> Tensor fails { Error } {
+    t.full(dims, 1.0f32)?
+}
+
+pub fn Tape.tensor(mut t: Tape, rows: u64, cols: u64, data: [f32]) -> Tensor fails { Error } {
+    t.nd([rows, cols], data)?
+}
+
+pub fn Tape.scalar(mut t: Tape, x: f32) -> Tensor fails { Error } {
+    t.nd([], [x])?
+}
+
+pub fn Tape.values(t: Tape, x: Tensor) -> [f32] from { t } fails { Error } {
+    t.check(x)?
+    t.nodes[x.id].value.data.view_of()
+}
+
+pub fn Tape.dims(t: Tape, x: Tensor) -> [u64] from { t } fails { Error } {
+    t.check(x)?
+    t.nodes[x.id].value.dims.view_of()
+}
+
+/// Compatibility accessor for callers treating scalars and vectors as rows.
+pub fn Tape.shape(t: Tape, x: Tensor) -> (u64, u64) fails { Error } {
+    let d = t.dims(x)?
+    if d.len() == 0 { return (1u64, 1u64) }
+    if d.len() == 1 { return (1u64, d[0]) }
+    if d.len() != 2 { fail Error.Shape }
+    (d[0], d[1])
+}
+
+pub fn Tape.item(t: Tape, x: Tensor) -> f32 fails { Error } {
+    let v = t.values(x)?
+    if v.len() != 1 { fail Error.NonScalar }
+    v[0]
+}
+
+pub fn Tape.grad(t: Tape, x: Tensor) -> [f32] from { t } fails { Error } {
+    t.check(x)?
+    if x.id >= t.grads.len() || t.grads[x.id].len() == 0 { fail Error.MissingGradient }
+    t.grads[x.id].view_of()
+}
+
+priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix needs { Compute } fails { Error } {
+    match op {
+        .Leaf | .Attention(_) => fail Error.InvalidProgram
+        .Projection(handle) => cached_projection(a, b, handle, axis == 1, true)?
+        .Matmul => Compute.gemm(a, b, Gemm { ta: false, tb: false, half: axis == 1 })?
+        .Add | .Sub | .Mul | .Div | .Bce => binary(op, a, b)?
+        .Relu | .Tanh | .Sigmoid | .Exp | .Log | .Rsqrt => unary(op, a)?
+        .Sum | .Mean | .SumDim | .MeanDim => reduce(op, a, axis)?
+        .Transpose => transpose_of(a)?
+        .Windowed(w) => windows(a, w, [])?
+        .Swap { x, y } => swap_axes(a.dims, a.data, x, y)?
+        .Causal => causal(a.dims, a.data, false)?
+        .Gather => gather(a, b, [])?
+        .Rope => rotary(a, a.data, axis, false)?
+        .MaskKeys => mask_keys(a, b, a.data, false)?
+        .TokenLoss => token_loss(a, b, [])?
+        .LogSoftmax => log_probs(a)?
+        .Reshape => {
+            if count(dims)? != a.data.len() { fail Error.Shape }
+            Matrix { dims: dimensions(dims), data: a.data.clone() }
+        }
+    }
+}
+
+priv fn record(mut t: Tape, op: Op, a: Tensor, b: Tensor, axis: u64, dims: [u64]) -> Tensor needs { Compute } fails { Error } {
+    t.check(a)?
+    t.check(b)?
+    let value = match op {
+        .Attention(spec) => stream_attention(t, a.id, b.id, spec)?
+        _ => forward(op, t.nodes[a.id].value, t.nodes[b.id].value, axis, dims)?
+    }
+    t.append(move value, op, a.id, b.id, axis)
+}
+
+priv fn Tape.apply(mut t: Tape, op: Op, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
+    let precision = if op == Op.Matmul && t.mixed { 1u64 } else { 0u64 }
+    record(mut t, op, a, b, precision, [])?
+}
+
+pub fn Tape.reshape(mut t: Tape, x: Tensor, dims: [u64]) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Reshape, x, x, 0, dims)?
+}
+
+/// Axis reductions retain a singleton dimension for broadcasting.
+pub fn Tape.sum_dim(mut t: Tape, x: Tensor, axis: u64) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .SumDim, x, x, axis, [])?
+}
+
+pub fn Tape.mean_dim(mut t: Tape, x: Tensor, axis: u64) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .MeanDim, x, x, axis, [])?
+}
+
+pub fn Tape.add(mut t: Tape, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Add, a, b)?
+}
+
+pub fn Tape.sub(mut t: Tape, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Sub, a, b)?
+}
+
+pub fn Tape.mul(mut t: Tape, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Mul, a, b)?
+}
+
+pub fn Tape.div(mut t: Tape, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Div, a, b)?
+}
+
+pub fn Tape.matmul(mut t: Tape, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
+    let na = t.dims(a)?.len()
+    let nb = t.dims(b)?.len()
+    // Preserve the original native 1x1 scalar matmul convention.
+    if na == 0 || nb == 0 {
+        let left = if na == 0 { t.reshape(a, [1, 1])? } else { a }
+        let right = if nb == 0 { t.reshape(b, [1, 1])? } else { b }
+        return t.matmul(left, right)?
+    }
+    if na >= 2 && nb >= 2 { return t.apply(.Matmul, a, b)? }
+    let k = t.dims(a)?[na - 1]
+    let left = if na == 1 { t.reshape(a, [1, k])? } else { a }
+    let right = if nb == 1 { t.reshape(b, [k, 1])? } else { b }
+    let result = t.apply(.Matmul, left, right)?
+    let shape = t.dims(result)?
+    let rank = shape.len()
+    let out = dimensions(shape[0..rank - 2])
+    if na != 1 { out.push(shape[rank - 2]) }
+    if nb != 1 { out.push(shape[rank - 1]) }
+    t.reshape(result, out)?
+}
+
+pub fn Tape.transpose(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Transpose, a, a)?
+}
+
+pub fn Tape.relu(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Relu, a, a)?
+}
+
+pub fn Tape.tanh(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Tanh, a, a)?
+}
+
+pub fn Tape.sigmoid(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Sigmoid, a, a)?
+}
+
+pub fn Tape.exp(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Exp, a, a)?
+}
+
+pub fn Tape.log(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Log, a, a)?
+}
+
+pub fn Tape.sum(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Sum, a, a)?
+}
+
+pub fn Tape.mean(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.Mean, a, a)?
+}
+
+pub fn Tape.sum_rows(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.sum_dim(a, 0)?
+}
+
+pub fn Tape.sum_cols(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.sum_dim(a, 1)?
+}
+
+pub fn Tape.log_softmax(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
+    t.apply(.LogSoftmax, a, a)?
+}
+
+pub fn Tape.softmax(mut t: Tape, x: Tensor) -> Tensor needs { Compute } fails { Error } {
+    let logp = t.log_softmax(x)?
+    t.exp(logp)?
+}
+
+pub fn Tape.mse(mut t: Tape, predicted: Tensor, expected: Tensor) -> Tensor needs { Compute } fails { Error } {
+    if !same(t.dims(predicted)?, t.dims(expected)?) { fail Error.Shape }
+    let diff = t.sub(predicted, expected)?
+    let squares = t.mul(diff, diff)?
+    t.mean(squares)?
+}
+
+/// Targets are one-hot rows or class probability distributions.
+pub fn Tape.cross_entropy(mut t: Tape, logits: Tensor, targets: Tensor) -> Tensor needs { Compute } fails { Error } {
+    if t.dims(logits)?.len() != 2 || !same(t.dims(logits)?, t.dims(targets)?) { fail Error.Shape }
+    let logp = t.log_softmax(logits)?
+    let entries = t.mul(logp, targets)?
+    let per_row = t.sum_cols(entries)?
+    let average = t.mean(per_row)?
+    let minus = t.scalar(-1.0f32)?
+    t.mul(average, minus)?
+}
+
+pub fn Tape.cross_entropy_ids(mut t: Tape, logits: Tensor, labels: [u64]) -> Tensor needs { Compute } fails { Error } {
+    let dims = t.dims(logits)?
+    if dims.len() != 2 || dims[0] != labels.len() { fail Error.Shape }
+    let targets = Vec.filled(count(dims)?, 0.0f32)
+    for i in 0..labels.len() {
+        if labels[i] >= dims[1] { fail Error.Shape }
+        targets[i * dims[1] + labels[i]] = 1.0f32
+    }
+    let y = t.tensor(dims[0], dims[1], targets)?
+    t.cross_entropy(logits, y)?
+}
+
+pub fn Tape.bce_with_logits(mut t: Tape, logits: Tensor, targets: Tensor) -> Tensor needs { Compute } fails { Error } {
+    if !same(t.dims(logits)?, t.dims(targets)?) { fail Error.Shape }
+    let entries = t.apply(.Bce, logits, targets)?
+    t.mean(entries)?
+}

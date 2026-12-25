@@ -1,0 +1,71 @@
+# Train a mini-GPT on Hemera’s documentation
+
+Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
+
+## Run the demo
+
+From the root of the [Hemera repository](https://github.com/aahmed-se/hemera), run `make mini-gpt` with Blood 0.0.22 and Python 3.15+. This builds Hemera and runs `python3 -m mini_gpt.evaluate`.
+
+If you already installed the Hemera 0.8.0 wheel, put the `mini_gpt/` folder outside the source checkout and run the Python commands from its parent directory.
+
+```sh
+python3 -m mini_gpt.evaluate
+python3 -m mini_gpt.evaluate --prompt "A tensor " --tokens 64 --temperature 0.7
+```
+
+The default run on the reference CPU printed this sample.
+
+```text
+Validation on 7,032 target bytes (nats per byte, lower is better)
+Initial    5.58295
+Epoch 15   2.94367
+Generated 'The model seth sens thel teime` | antons `'
+```
+
+The model has picked up spaces, punctuation and word fragments. A lower loss means it assigned higher probabilities to the next bytes in the held-out text. It still cannot explain what a tensor is.
+
+## Reproduce the training run
+
+```sh
+python3 -m mini_gpt.train --epochs 15 --validation mini_gpt/validation.txt
+python3 -m mini_gpt.evaluate --checkpoint runs/mini-gpt.json
+```
+
+![Training loss fell from 4.15 to 2.92 and validation loss from 3.45 to 2.94 nats per byte over epochs 1 through 15.](loss.svg)
+
+Each epoch is 20 AdamW updates. Each update accumulates two microbatches of two 24-byte sequences. A single worker samples 1,920 targets per epoch and **28,800 targets across 300 updates**. Windows can overlap. The orange line averages losses during an epoch. The green line scores the resulting weights with dropout disabled.
+
+The first run creates `runs/mini-gpt.json` and updates it after each epoch. Continue with the same corpus, backend, precision and worker count. To start over, pass a fresh `--checkpoint` path.
+
+```sh
+python3 -m mini_gpt.train --resume --epochs 2 --validation mini_gpt/validation.txt
+```
+
+Training checkpoints include optimizer moments and random state. The bundled [demo](hemera-mini.json) contains only weights, decoder settings and the epoch. Training protects it from accidental writes.
+
+## Use your own text
+
+Put two different UTF-8 files in `runs/`. Each needs at least 25 bytes. Reserve the second file for evaluation. The trainer samples the training file directly from disk. Use a small validation file because evaluation reads it into memory and scores all complete windows.
+
+```sh
+python3 -m mini_gpt.train --text runs/train.txt --validation runs/held-out.txt \
+  --checkpoint runs/custom.json --epochs 5 --prompt "Once "
+python3 -m mini_gpt.evaluate --text runs/held-out.txt --checkpoint runs/custom.json \
+  --prompt "Once " --temperature 0.8 --tokens 80
+```
+
+Use `--temperature 0` for greedy decoding or `--tokens 0` to evaluate without generating. Generation uses the last 24 bytes of context. Sampling may split a UTF-8 character, which the decoder displays as a replacement character.
+
+## Inside the experiment
+
+| File | Role |
+|---|---|
+| [model.py](model.py) | 26,784 parameters, two layers, width 32, hidden width 64, four query heads, two KV heads, tied embeddings, 256 byte IDs |
+| [train.py](train.py) | Model seed 7, sampler seed 13, dropout 0.05, gradient clipping at 1.0, AdamW learning rate 0.008 |
+| [evaluate.py](evaluate.py) | Compares initial and trained weights on 293 complete windows of 24 targets in the bundled validation set |
+| [train.txt](train.txt) | 43,044 bytes from a fixed snapshot of the Hemera README, user guide, execution guide, build guide and verification notes |
+| [validation.txt](validation.txt) | 7,043 bytes from a separate snapshot of the language model guide |
+
+Both files come from this project and share style, terminology and some examples. The scores describe this one experiment. The text files remain fixed while the live documentation changes.
+
+For decoder details, see the [language model guide](https://github.com/aahmed-se/hemera/blob/main/docs/language-models.md). For GPU selection and limits, see the [execution guide](https://github.com/aahmed-se/hemera/blob/main/docs/execution.md). Code, text and demo weights are licensed under [Apache-2.0](https://github.com/aahmed-se/hemera/blob/main/LICENSE).

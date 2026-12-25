@@ -1,0 +1,91 @@
+namespace hemera.demo
+
+// Check a shared weight against central differences before fitting the models.
+priv fn check_gradients() needs { hemera.Compute } fails { hemera.Error } {
+    let t = hemera.Tape.new()
+    let batch = t.ones([2, 3, 2])?
+    let w = t.zeros([2, 1])?
+    let y = t.ones([2, 3, 1])?
+    let pred = t.matmul(batch, w)?
+    let loss = t.mse(pred, y)?
+    if !t.gradcheck(loss, w)? { fail hemera.Error.InvalidCheck }
+}
+
+// Compare optimizers on identical XOR classifiers. Each tape owns a single
+// training step. The model and optimizer persist across steps.
+priv fn train(name: str, mut opt: hemera.Optimizer)
+        needs { hemera.Compute, std.sys.Stdio } fails { hemera.Error } {
+    let model = hemera.Sequential.new()
+    model.add(hemera.Linear.new(2, 8, 42)?, .Tanh)?
+    model.add(hemera.Linear.new(8, 2, 99)?)?
+    for epoch in 0..201 {
+        let tape = hemera.Tape.new()
+        let x = tape.tensor(4, 2, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32])?
+        let bound = model.bind(mut tape)?
+        let logits = bound.forward(mut tape, x)?
+        let loss = tape.cross_entropy_ids(logits, [0, 1, 1, 0])?
+        if epoch % 100 == 0 {
+            let ce = tape.item(loss)?
+            std.sys.Stdio.eprintln("$name   epoch $epoch   cross entropy $ce")
+        }
+        if epoch == 200 {
+            let probs = tape.softmax(logits)?
+            let p = tape.values(probs)?
+            std.sys.Stdio.eprintln("P(XOR = 1)   [${p[1]}, ${p[3]}, ${p[5]}, ${p[7]}]")
+            // Model-only JSON also loads into the equivalent Python Sequential.
+            let json = model.state_dict()?.encode()
+            let restored = hemera.Sequential.new()
+            restored.add(hemera.Linear.new(2, 8, 0)?, .Tanh)?
+            restored.add(hemera.Linear.new(8, 2, 0)?)?
+            restored.load_state_dict(hemera.Checkpoint.decode(json)?)?
+            let copy = restored.bind(mut tape)?
+            let restored_logits = copy.forward(mut tape, x)?
+            let diff = tape.mse(logits, restored_logits)?
+            if tape.item(diff)? > 0.000001f32 { fail hemera.Error.InvalidCheck }
+            break
+        }
+        tape.backward(loss)?
+        opt.step(mut model, tape, bound)?
+    }
+}
+
+// Train an image encoder for one epoch. A 2x2 pool turns each image
+// into four spatial tokens and each token has four features.
+priv fn image_encoder() needs { hemera.Compute, std.sys.Stdio } fails { hemera.Error } {
+    let conv = hemera.Conv2d.new(1, 4, 3, 13, 1, 1)?
+    let encoder = hemera.EncoderLayer.new(4, 2, 8, 17)?
+    let loader = hemera.DataLoader.new(4, 2, .Some(7))?
+    let pixels: Vec<f32> = []
+    for i in 0..64 { pixels.push((i % 7).to_f32() / 7.0f32) }
+    loop {
+        let t = hemera.Tape.new()
+        let .Some(ids) = loader.next(mut t)? else { break }
+        let images = t.nd([4, 1, 4, 4], pixels)?
+        let x = t.gather(images, ids)?
+        let filters = conv.filters.bind(mut t)?
+        let y = conv.forward(mut t, filters, x)?
+        let pooled = t.max_pool2d(y, 2, 2)?
+        let spatial = t.reshape(pooled, [2, 4, 4])?
+        let tokens = t.transpose(spatial)?
+        let bound = encoder.bind(mut t)?
+        let output = bound.forward(mut t, tokens)?
+        let target = t.reshape(x, [2, 4, 4])?
+        let loss = t.mse(output, target)?
+        t.backward(loss)?
+        conv.filters.step(t, filters, 0.01f32)?
+        encoder.step(t, bound, 0.01f32)?
+        let value = t.item(loss)?
+        std.sys.Stdio.eprintln("image encoder batch MSE $value")
+    }
+}
+
+pub fn main() fails { hemera.Error } {
+    provide { std.sys.SystemStdio, hemera.Reference } {
+        check_gradients()?
+        image_encoder()?
+        let sgd = hemera.Optimizer.sgd(0.1f32, 0.9f32)?
+        train("SGD", mut sgd)?
+        let adam = hemera.Optimizer.adam(0.03f32)?
+        train("Adam", mut adam)?
+    }
+}

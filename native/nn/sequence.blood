@@ -1,0 +1,114 @@
+namespace hemera
+
+// Rotate adjacent feature pairs by position, sharing frequencies across heads.
+// The transpose of each 2x2 rotation is its inverse.
+priv fn rotary(a: Matrix, data: [f32], base: u64, inverse: bool) -> Matrix fails { Error } {
+    let r = a.dims.len()
+    if r < 2 || base == 0 { fail Error.Shape }
+    let d = a.dims[r - 1]
+    let length = a.dims[r - 2]
+    if d % 2 != 0 { fail Error.Shape }
+    let out = zeros(a.dims.clone())?
+    let sign = if inverse { -1.0f32 } else { 1.0f32 }
+    for pair in 0..(d / 2) {
+        let freq = sign / std.f32.pow(base.to_f32(), (2 * pair).to_f32() / d.to_f32())
+        for pos in 0..length {
+            let angle = pos.to_f32() * freq
+            let c = std.f32.cos(angle)
+            let s = std.f32.sin(angle)
+            for head in 0..(data.len() / (length * d)) {
+                let i = (head * length + pos) * d + 2 * pair
+                out.data[i] = data[i] * c - data[i + 1] * s
+                out.data[i + 1] = data[i] * s + data[i + 1] * c
+            }
+        }
+    }
+    move out
+}
+
+// A mask entry of one excludes that key from every query and head.
+priv fn mask_keys(a: Matrix, mask: Matrix, data: [f32], inverse: bool) -> Matrix fails { Error } {
+    let r = a.dims.len()
+    if r < 3 || mask.dims.len() != 2 || a.dims[0] != mask.dims[0] ||
+        a.dims[r - 1] != mask.dims[1] { fail Error.Shape }
+    let out = zeros(a.dims.clone())?
+    let masked = if inverse { 0.0f32 } else { std.f32.from_bits(0xff800000u32) }
+    let keys = mask.dims[1]
+    let block = data.len() / mask.dims[0]
+    for i in 0..data.len() {
+        let flag = mask.data[(i / block) * keys + i % keys]
+        if flag != 0.0f32 && flag != 1.0f32 { fail Error.Shape }
+        out.data[i] = if flag == 1.0f32 { masked } else { data[i] }
+    }
+    move out
+}
+
+// Cross entropy over the last axis. Skip -100 labels entirely. One row of
+// logits is reduced at a time, without materializing one-hot or log-prob tables.
+priv fn token_loss(x: Matrix, ids: Matrix, seed: [f32]) -> Matrix fails { Error } {
+    let rank = x.dims.len()
+    if rank < 2 || !same(x.dims[0..rank - 1], ids.dims) { fail Error.Shape }
+    let classes = x.dims[rank - 1]
+    let live = 0u64
+    for id in ids.data {
+        if id == -100.0f32 { continue }
+        if !id.is_finite() || id < 0.0f32 || id >= classes.to_f32() || std.f32.floor(id) != id { fail Error.Shape }
+        live += 1
+    }
+    if live == 0 { fail Error.Shape }
+    let reverse = seed.len() != 0
+    let out = if reverse { zeros(x.dims.clone())? } else { zeros([])? }
+    let total = 0.0f64
+    for i in 0..ids.data.len() {
+        if ids.data[i] == -100.0f32 { continue }
+        let start = i * classes
+        let target = start + ids.data[i].to_u64()
+        let top = x.data[start]
+        for j in start..(start + classes) { if x.data[j] > top { top = x.data[j] } }
+        let z = 0.0f64
+        for j in start..(start + classes) {
+            let exp = std.f32.exp(x.data[j] - top)
+            z += exp.to_f64()
+            if reverse { out.data[j] = exp }
+        }
+        if reverse {
+            let scale = seed[0] / live.to_f32()
+            for j in start..(start + classes) { out.data[j] *= scale / z.to_f32() }
+            out.data[target] -= scale
+        } else {
+            total += (top - x.data[target]).to_f64() + std.f64.ln(z)
+        }
+    }
+    if !reverse { out.data[0] = (total / live.to_f64()).to_f32() }
+    move out
+}
+
+pub fn Tape.rope(mut t: Tape, x: Tensor, base: u64 = 10000) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Rope, x, x, base, [])?
+}
+
+pub fn Tape.mask_keys(mut t: Tape, scores: Tensor, padding: Tensor) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .MaskKeys, scores, padding, 0, [])?
+}
+
+pub fn Tape.token_loss(mut t: Tape, logits: Tensor, targets: Tensor) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .TokenLoss, logits, targets, 0, [])?
+}
+
+pub fn Tape.rms_norm(mut t: Tape, x: Tensor, eps: f32 = 0.000001f32) -> Tensor needs { Compute } fails { Error } {
+    let rank = t.dims(x)?.len()
+    if rank == 0 || !eps.is_finite() || eps <= 0.0f32 { fail Error.Shape }
+    let squares = t.mul(x, x)?
+    let avg = t.mean_dim(squares, rank - 1)?
+    let e = t.scalar(eps)?
+    let shifted = t.add(avg, e)?
+    let scale = t.rsqrt(shifted)?
+    t.mul(x, scale)?
+}
+
+pub fn Tape.swiglu(mut t: Tape, gate: Tensor, up: Tensor) -> Tensor needs { Compute } fails { Error } {
+    if !same(t.dims(gate)?, t.dims(up)?) { fail Error.Shape }
+    let sigmoid = t.sigmoid(gate)?
+    let silu = t.mul(gate, sigmoid)?
+    t.mul(silu, up)?
+}

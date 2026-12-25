@@ -1,0 +1,38 @@
+namespace hemera.language
+
+/// Train a decoder to predict the next token in a repeating sequence.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.Reference, std.sys.SystemStdio } {
+        let cfg = hemera.DecoderConfig {
+            vocab_size: 4, context_length: 4, width: 8, layers: 1,
+            heads: 2, kv_heads: 1, hidden: 16, dropout: 0.05f32
+        }
+        let model = hemera.CausalLM.new(cfg, 42)?
+        let opt = hemera.Optimizer.adamw(0.025f32)?
+        for step in 0..60 {
+            let t = hemera.Tape.new()
+            let ids = t.nd([1, 4], [0.0f32, 1.0f32, 2.0f32, 3.0f32])?
+            let labels = t.nd([1, 4], [1.0f32, 2.0f32, 3.0f32, 0.0f32])?
+            let bound = model.bind(mut t)?
+            let logits = bound.forward(mut t, ids, .None, .Some(step))?
+            let loss = t.token_loss(logits, labels)?
+            t.backward(loss)?
+            let norm = bound.clip_grad_norm(mut t, 1.0f32)?
+            if step % 20 == 0 {
+                let value = t.item(loss)?
+                std.sys.Stdio.eprintln("step $step   loss $value   gradient norm $norm")
+            }
+            opt.step_lm(mut model, t, bound)?
+        }
+        let restored = hemera.CausalLM.new(cfg, 0)?
+        let snapshot = model.state_dict()?.encode()
+        restored.load_state_dict(hemera.Checkpoint.decode(snapshot)?)?
+        let t = hemera.Tape.new()
+        let ids = t.nd([1, 3], [0.0f32, 1.0f32, 2.0f32])?
+        let bound = restored.bind(mut t)?
+        let output = bound.forward(mut t, ids)?
+        let probs = t.softmax(output)?
+        let p = t.values(probs)?
+        std.sys.Stdio.eprintln("P(next token = 3)   ${p[11]}")
+    }
+}
