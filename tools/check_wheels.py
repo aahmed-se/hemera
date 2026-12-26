@@ -80,7 +80,8 @@ def verify(directory, t):
         native = [f for f in wheel.namelist() if f.endswith((".dll", ".so", ".dylib"))]
         if native != [f"hemera/{t.library}"]:
             raise ValueError(f"{path} has invalid native contents {native}")
-        for filename in ("hemera/__init__.py", "hemera/_native.py", "hemera/matmul.wgsl", "hemera/py.typed"):
+        for filename in ("hemera/__init__.py", "hemera/_native.py", "hemera/planning.py",
+                         "hemera/matmul.wgsl", "hemera/py.typed"):
             wheel.getinfo(filename)
         data = wheel.read(native[0])
     targets.validate_binary(data, t)

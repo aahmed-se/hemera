@@ -6,10 +6,11 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-The 0.16 checkout adds [indexed data and resumable training](docs/pretraining.md). Build with Python 3.15+ and Blood 0.0.22, then train on the bundled corpus.
+The 0.17 checkout can [estimate training memory](docs/planning.md) before allocating model weights. Build with Python 3.15+ and Blood 0.0.22, then try [indexed data and resumable training](docs/pretraining.md) on the bundled corpus.
 
 ```sh
 make inplace
+python3 -m mini_gpt.pretrain --plan-only --preset 10m --checkpoint-blocks
 python3 -m mini_gpt.pretrain --out runs/demo --steps 20 --pack --accumulate 2 --backend parallel
 python3 -m mini_gpt.pretrain --out runs/demo --resume --steps 10 --backend parallel
 python3 -m mini_gpt.score_stream runs/demo

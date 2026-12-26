@@ -26,7 +26,7 @@ priv fn matrix_weight(move name: str, rows: u64, cols: u64, seed: u64) -> Weight
     Weight { name: move name, shape: [rows, cols], data: move weight }
 }
 
-pub fn CausalLM.new(config: DecoderConfig, seed: u64) -> CausalLM fails { Error } {
+priv fn validate_decoder(config: DecoderConfig) fails { Error } {
     let d = config.width
     if config.layers == 0 || config.context_length == 0 || config.rope_base == 0 ||
         config.heads == 0 || config.kv_heads == 0 || config.heads % config.kv_heads != 0 ||
@@ -35,6 +35,12 @@ pub fn CausalLM.new(config: DecoderConfig, seed: u64) -> CausalLM fails { Error 
     let _ = size(config.vocab_size, d)?
     let _ = size(config.hidden, d)?
     let _ = size(d, d)?
+    if config.layers > MAX_ITEMS { fail Error.TooLarge }
+}
+
+pub fn CausalLM.new(config: DecoderConfig, seed: u64) -> CausalLM fails { Error } {
+    validate_decoder(config)?
+    let d = config.width
     let kv = (d / config.heads) * config.kv_heads
     let rng = std.rand.seeded(seed)
     let weights: Vec<Weight> = []

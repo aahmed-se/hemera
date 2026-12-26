@@ -1,0 +1,45 @@
+namespace hemera
+
+test "decoder memory matches live FP32 tape and checkpoint boundaries" {
+    provide { Reference } {
+        let cfg = DecoderConfig { vocab_size: 17, context_length: 8, width: 8, layers: 3,
+            heads: 2, kv_heads: 1, hidden: 13, dropout: 0.1f32 }
+        let model = CausalLM.new(cfg, 3)?
+        let full = cfg.memory_plan(2, 5)?
+        let compact = cfg.memory_plan(2, 5, true)?
+        let weights = 0u64
+        for w in model.weights { weights += w.data.len() * 4 }
+        assert weights == full.weights
+        assert full.inputs == 80 && full.logits == 680
+        assert full.replay == 0 && compact.replay > 0
+        assert full.activations == compact.activations + 3 * compact.replay
+        let adam = Optimizer.adamw()?
+        let sgd = Optimizer.sgd(0.1f32)?
+        let momentum = Optimizer.sgd(0.1f32, 0.5f32)?
+        assert full.training_bytes(adam) == full.training_bytes(sgd) + 2 * weights
+        assert full.training_bytes(adam) == full.training_bytes(momentum) + weights
+        assert compact.training_bytes(adam) < full.training_bytes(adam)
+        for checkpoint in [false, true] {
+            let plan = cfg.memory_plan(2, 5, checkpoint)?
+            let t = Tape.new()
+            let net = model.bind(mut t)?
+            let ids = t.ones([2, 5])?
+            let logits = net.forward(mut t, ids, .None, .Some(23), checkpoint)?
+            let live = 0u64
+            for i in (ids.id + 1)..logits.id { live += 4 * t.nodes[i].value.data.len() }
+            assert live == plan.activations
+            assert 4 * t.values(logits)?.len() == plan.logits
+        }
+    }
+}
+
+test "decoder preflight rejects invalid dimensions and overflow before allocation" {
+    let cfg = DecoderConfig { vocab_size: 8192, context_length: 512, width: 320, layers: 7,
+        heads: 8, kv_heads: 4, hidden: 832 }
+    assert cfg.memory_plan(1, 512)?.weights == 41_470_720
+    assert (try cfg.memory_plan(0, 1)) is .Err(Error.Shape)
+    assert (try cfg.memory_plan(1, 513)) is .Err(Error.Shape)
+    assert (try cfg.memory_plan(5, 512)) is .Err(Error.TooLarge)
+    cfg.layers = 18_446_744_073_709_551_615u64
+    assert (try cfg.memory_plan(1, 1)) is .Err(Error.TooLarge)
+}

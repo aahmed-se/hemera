@@ -1,6 +1,8 @@
 # Indexed language model training
 
-Use the 0.16 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+Use the 0.17 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+
+Run with `--plan-only` for a [memory report](planning.md) before creating a run. Supply `--memory-mib 1024 --reserve-mib 256` to reject estimates above 768 MiB on a dry run, new run or resume. Adjust both numbers for your machine.
 
 ```sh
 python3 -m mini_gpt.pretrain --out runs/first --steps 20 --accumulate 2 --pack --workers 2 --backend parallel

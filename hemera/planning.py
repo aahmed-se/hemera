@@ -1,0 +1,302 @@
+"""Preflight one decoder training update without constructing a graph or allocating tensors."""
+from dataclasses import dataclass
+import json
+from pathlib import Path
+
+from . import _native
+from ._files import unique_keys
+from .dtypes import DType, float32, float16, bfloat16
+from .nn.decoder import CausalLM, DecoderConfig, _stock
+from .nn.modules import Linear
+from .optim import Adam, AdamW, SGD
+from .tensor import _LIMIT, _mixed, get_backend
+
+_CPU = ("reference", "parallel", "accelerate")
+_GPU = ("metal", "webgpu", "vulkan", "nvidia")
+
+
+def _positive(name, value):
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
+class Hardware:
+    """Declared usable byte budgets for one worker. None leaves a limit unchecked."""
+    device: str = "reference"
+    host_bytes: int | None = None
+    device_bytes: int | None = None
+    max_buffer_bytes: int | None = None
+    unified: bool | None = None
+    host_reserve_bytes: int = 0
+
+    def __post_init__(self):
+        if self.device not in _CPU + _GPU:
+            raise ValueError(f"Unknown backend {self.device!r}")
+        for name in ("host_bytes", "device_bytes", "max_buffer_bytes"):
+            if (limit := getattr(self, name)) is not None:
+                _positive(name, limit)
+        if type(self.host_reserve_bytes) is not int or self.host_reserve_bytes < 0:
+            raise ValueError("host_reserve_bytes must be a nonnegative integer")
+        if self.host_reserve_bytes and self.host_bytes is None:
+            raise ValueError("A host reserve requires a host budget")
+        if self.unified is None:
+            object.__setattr__(self, "unified", self.device == "metal")
+        if type(self.unified) is not bool:
+            raise TypeError("unified must be a bool")
+        if self.device in _CPU and (self.unified or self.device_bytes or self.max_buffer_bytes):
+            raise ValueError("CPU backends only use a host budget")
+
+    @classmethod
+    def from_json(cls, path):
+        """Load a hardware description. Extra fields and duplicate keys are errors."""
+        spec = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+        if not isinstance(spec, dict) or "device" not in spec:
+            raise ValueError("Expected a hardware object with a device")
+        return cls(**spec)
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingPlan:
+    """Estimated bytes for one full update using Trainer's synchronous execution path."""
+    hardware: Hardware
+    precision: DType
+    batch_size: int
+    sequence_length: int
+    accumulation_steps: int
+    checkpoint_blocks: bool
+    parameter_bytes: int
+    optimizer_bytes: int
+    batch_bytes: int
+    auxiliary_bytes: int
+    tape_input_bytes: int
+    activation_bytes: int
+    replay_bytes: int
+    logits_bytes: int
+    scratch_bytes: int
+    resident_bytes: int
+    device_workspace_bytes: int
+    largest_buffer_bytes: int
+    upload_bytes: int
+    readback_bytes: int
+
+    @property
+    def parameter_count(self):
+        return self.parameter_bytes // 4
+
+    @property
+    def gradient_bytes(self):
+        return self.parameter_bytes
+
+    @property
+    def host_peak_bytes(self):
+        # One microbatch runs at a time. Reserve packed inputs and gradients,
+        # native leaves and their adjoints, plus logits and their derivative.
+        return (self.parameter_bytes + self.gradient_bytes + self.optimizer_bytes + self.batch_bytes + self.auxiliary_bytes
+                + 4 * self.tape_input_bytes + self.activation_bytes + self.replay_bytes
+                + 2 * self.logits_bytes + self.scratch_bytes)
+
+    @property
+    def device_peak_bytes(self):
+        return self.resident_bytes + self.device_workspace_bytes
+
+    @property
+    def required_host_bytes(self):
+        return (self.host_peak_bytes + self.hardware.host_reserve_bytes
+                + (self.device_peak_bytes if self.hardware.unified else 0))
+
+    def _budgets(self):
+        hw = self.hardware
+        yield "Unified" if hw.unified else "Host", self.required_host_bytes, hw.host_bytes
+        if hw.device in _GPU:
+            yield "Device", self.device_peak_bytes, hw.device_bytes
+            yield "Largest GPU buffer", self.largest_buffer_bytes, hw.max_buffer_bytes
+
+    def validate(self, *, require_available: bool = True) -> None:
+        """Check budgets and local backend support. Disable discovery for remote plans."""
+        if type(require_available) is not bool:
+            raise TypeError("require_available must be a bool")
+        for label, required, limit in self._budgets():
+            if limit is not None and required > limit:
+                gap = required - limit
+                raise MemoryError(f"{label} needs {required:,} bytes, budget {limit:,} bytes, "
+                                  f"short by {gap:,} byte{'s' if gap != 1 else ''}")
+        if require_available and self.hardware.device not in ("reference", "parallel"):
+            from .tensor import available_backends
+            if self.hardware.device not in available_backends():
+                raise ValueError(f"Backend {self.hardware.device!r} unavailable on this machine")
+
+    def memory_report(self) -> str:
+        def mib(n):
+            return f"{n / 2**20:,.3f} MiB"
+
+        lines = [f"{self.parameter_count:,} parameters on {self.hardware.device} "
+                 f"({self.precision} matmul inputs, checkpointing {'on' if self.checkpoint_blocks else 'off'})",
+                 f"{self.batch_size} × {self.sequence_length} tokens × {self.accumulation_steps} microbatches",
+                 f"Weights {mib(self.parameter_bytes)}, gradients {mib(self.gradient_bytes)}, "
+                 f"optimizer {mib(self.optimizer_bytes)}",
+                 f"Batches {mib(self.batch_bytes)}, masks and constants {mib(self.auxiliary_bytes)}, "
+                 f"tape buffers {mib(4 * self.tape_input_bytes)}, "
+                 f"scratch {mib(self.scratch_bytes)}",
+                 f"Activations {mib(self.activation_bytes)}, replay {mib(self.replay_bytes)}, "
+                 f"logits and adjoint {mib(2 * self.logits_bytes)}",
+                 f"Estimated host peak {mib(self.host_peak_bytes)} for tensor storage"]
+        if self.hardware.host_reserve_bytes:
+            lines.append(f"Additional host reserve {mib(self.hardware.host_reserve_bytes)}")
+        if self.device_peak_bytes:
+            lines += [f"Estimated device peak {mib(self.device_peak_bytes)} "
+                      f"({mib(self.resident_bytes)} cached weights)",
+                      f"Per update {mib(self.upload_bytes)} uploaded, {mib(self.readback_bytes)} read back"]
+        for label, required, limit in self._budgets():
+            if limit is not None:
+                lines.append(f"{label} budget {mib(limit)}, {limit - required:+,} bytes remaining")
+            elif label == "Unified":
+                lines.append(f"Estimated unified peak {mib(required)}")
+        lines.append("Allow extra memory for the runtime, allocator, data loading and checkpoints.")
+        return "\n".join(lines)
+
+
+def _model_config(model):
+    if isinstance(model, DecoderConfig):
+        return model
+    if not isinstance(model, CausalLM):
+        raise TypeError("Expected a DecoderConfig or built-in CausalLM")
+    cfg = model.config
+    params = model._stock_parameters()
+    if not _stock(model, CausalLM) or "loss" in vars(model) or params is None:
+        raise ValueError("Planning requires the built-in decoder")
+    if not cfg.tie_embeddings:
+        head = model.head
+        if (head is None or not _stock(head, Linear) or head.bias is not None or
+                head.weight.shape != (cfg.vocab_size, cfg.width)):
+            raise ValueError("Unexpected decoder output projection")
+        params.append(head.weight)
+    elif model.head is not None:
+        raise ValueError("Expected tied embeddings")
+    if (len(set(params)) != len(params) or set(params) != set(model.parameters()) or
+            any(p.dtype != float32 or not p.requires_grad or not p.is_leaf for p in params)):
+        raise ValueError("Expected the standard trainable FP32 decoder parameters")
+    return cfg
+
+
+def _optimizer_bytes(model, optimizer, weights):
+    if isinstance(optimizer, str):
+        if optimizer not in ("sgd", "adam", "adamw"):
+            raise ValueError("Expected sgd, adam or adamw")
+        return 0 if optimizer == "sgd" else 2 * weights
+    if type(optimizer) not in (SGD, Adam, AdamW) or not isinstance(model, CausalLM):
+        raise TypeError("An optimizer instance requires its CausalLM")
+    optimizer._validate()
+    if not set(optimizer.params).issubset(model.parameters()):
+        raise ValueError("Optimizer contains parameters outside the model")
+    slots = int(optimizer.momentum != 0) if isinstance(optimizer, SGD) else 2
+    return slots * sum(p.nbytes for p in optimizer.params)
+
+
+def _projections(cfg):
+    # (number of matrices, input width, output width)
+    d, layers = cfg.width, cfg.layers
+    yield 2 * layers, d, d
+    yield 2 * layers, d, d // cfg.heads * cfg.kv_heads
+    yield 2 * layers, d, cfg.hidden
+    yield layers, cfg.hidden, d
+    yield 1, d, cfg.vocab_size
+
+
+def _gpu_buffers(cfg, batch, tokens, precision, accumulation, device):
+    # GPU projection forward, dX and dW each return their result to Blood.
+    # FP16 dX re-uploads a rounded weight as FP32. BF16 uses explicit
+    # round nodes and ordinary FP32 matmuls, bypassing the projection cache.
+    cached = workspace = largest = upload = readback = 0
+    for count, src, dst in _projections(cfg):
+        x, y, w = tokens * src, tokens * dst, src * dst
+        a, b = (2 * x, 2 * w) if precision == float16 else (4 * x, 4 * w)
+        if device != "metal":  # WebGPU pads odd half buffers to four bytes.
+            a += (-a) % 4
+            b += (-b) % 4
+        dw = 4 * batch * w
+        if precision != bfloat16:
+            cached += count * b
+        forward = a + (b if precision == bfloat16 else 0)
+        dx = 4 * y + (4 * w if precision != float32 else 0)
+        dw_inputs = 4 * (x + y)
+        workspace = max(workspace, forward + 4 * y, dx + 4 * x, dw_inputs + dw)
+        largest = max(largest, 4 * x, 4 * y, dw)
+        upload += count * (forward + dx + dw_inputs)
+        readback += count * (4 * (x + y) + dw)
+    return cached, workspace, largest, cached + accumulation * upload, accumulation * readback
+
+
+def _expanded_tape(cfg, tokens, steps, precision, gpu):
+    # Unfused RMSNorm, split/merge views, RoPE, MLP and residual branches.
+    x = tokens * cfg.width
+    kv = x // cfg.heads * cfg.kv_heads
+    norm = 3 * (x + tokens)
+    attention = 10 * x + 9 * kv
+    if steps > 1:
+        attention += 2 * x * (cfg.heads > 1) + 2 * kv * (cfg.kv_heads > 1)
+    block = 2 * norm + attention + 3 * x + 5 * tokens * cfg.hidden
+    masks = 2 * x * cfg.layers if cfg.dropout else 0
+    leaves = masks + 2 * cfg.layers + 1  # dropout masks and RMSNorm epsilons
+    values = x + norm + cfg.layers * block + masks
+    for count, src, dst in _projections(cfg):
+        if precision == bfloat16:
+            values += count * (tokens * src + 2 * src * dst)
+        elif precision == float16 and not gpu:
+            values += count * src * dst
+    return 4 * leaves, 4 * values
+
+
+def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | str = "adamw",
+         device: Hardware | str | None = None, batch_size: int = 1, sequence_length: int | None = None,
+         accumulation_steps: int = 1, checkpoint_blocks: bool | None = None,
+         precision: DType | str | None = None) -> TrainingPlan:
+    """Plan a stock decoder training update. Uses the active backend and autocast by default."""
+    cfg = _model_config(model)
+    hw = device if isinstance(device, Hardware) else Hardware(get_backend() if device is None else device)
+    gpu = hw.device in _GPU
+    dtype = DType(precision if precision is not None else _mixed.get() or float32)
+    if not dtype.is_floating_point:
+        raise ValueError("Expected floating-point precision")
+    steps = cfg.context_length if sequence_length is None else sequence_length
+    _positive("batch_size", batch_size)
+    _positive("sequence_length", steps)
+    _positive("accumulation_steps", accumulation_steps)
+    if steps > cfg.context_length:
+        raise ValueError(f"Sequence length {steps} exceeds context {cfg.context_length}")
+    if checkpoint_blocks is None:
+        checkpoint_blocks = getattr(model, "checkpoint_blocks", False)
+    if type(checkpoint_blocks) is not bool or type(cfg.tie_embeddings) is not bool:
+        raise TypeError("Expected boolean checkpoint_blocks and tie_embeddings")
+    fused = not gpu and dtype == float32 and cfg.tie_embeddings
+    if checkpoint_blocks and not fused:
+        raise ValueError("Checkpointing requires the built-in tied FP32 CPU decoder")
+    if max(cfg.context_length, cfg.layers, cfg.width, cfg.hidden, cfg.vocab_size, batch_size) >= 2**64:
+        raise ValueError("Decoder dimensions must fit uint64")
+    tokens = batch_size * steps
+    if tokens * cfg.vocab_size > _LIMIT:
+        raise ValueError(f"Logits [{batch_size}, {steps}, {cfg.vocab_size}] exceed {_LIMIT:,} elements")
+    weights, inputs, activations, replay, logits, scratch = _native.decoder_memory(
+        cfg, batch_size, steps, checkpoint_blocks)
+    if not cfg.tie_embeddings:
+        weights += 4 * cfg.width * cfg.vocab_size
+    slots = _optimizer_bytes(model, optimizer, weights)
+    batched = gpu or dtype != float32
+    largest_weight = max(src * dst for _, src, dst in _projections(cfg))
+    if batched and batch_size * largest_weight > _LIMIT:
+        raise ValueError(f"Batched weight gradient exceeds {_LIMIT:,} elements, reduce batch_size")
+    extra = 0
+    if not fused:
+        extra, activations = _expanded_tape(cfg, tokens, steps, dtype, gpu)
+    # Keep temporary projection gradients and a live activation adjoint.
+    scratch += 4 * (tokens * max(cfg.width, cfg.hidden) + largest_weight * (batch_size if batched else 1))
+    cached, workspace, largest, sent, received = (
+        _gpu_buffers(cfg, batch_size, tokens, dtype, accumulation_steps, hw.device) if gpu else (0,) * 5)
+    return TrainingPlan(
+        hardware=hw, precision=dtype, batch_size=batch_size, sequence_length=steps,
+        accumulation_steps=accumulation_steps, checkpoint_blocks=checkpoint_blocks,
+        parameter_bytes=weights, optimizer_bytes=slots, batch_bytes=inputs * accumulation_steps,
+        auxiliary_bytes=extra, tape_input_bytes=weights + inputs + extra,
+        activation_bytes=activations + 4, replay_bytes=replay, logits_bytes=logits,
+        scratch_bytes=scratch, resident_bytes=cached, device_workspace_bytes=workspace,
+        largest_buffer_bytes=largest, upload_bytes=sent, readback_bytes=received)

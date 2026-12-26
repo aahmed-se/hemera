@@ -1,5 +1,22 @@
 namespace hemera
 
+@export("hm_decoder_memory")
+pub fn decoder_memory(dims: [u64], mut out: [u64]) -> i32 {
+    if dims.len() != 10 || out.len() != 6 || dims[9] > 1 { return 1 }
+    try {
+        let cfg = DecoderConfig { vocab_size: dims[0], context_length: dims[1],
+            width: dims[2], layers: dims[3], heads: dims[4], kv_heads: dims[5], hidden: dims[6] }
+        let m = cfg.memory_plan(dims[7], dims[8], dims[9] == 1)?
+        out[0] = m.weights
+        out[1] = m.inputs
+        out[2] = m.activations
+        out[3] = m.replay
+        out[4] = m.logits
+        out[5] = m.scratch
+        0
+    } catch { err => status(err) }
+}
+
 @export("hm_adamw")
 pub fn update_adamw(mut x: [f32], g: [f32], mut m: [f32], mut v: [f32], step: u64, lr: f32,
         decay: f32, b1: f32, b2: f32, eps: f32) -> i32 {

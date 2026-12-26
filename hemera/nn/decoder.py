@@ -132,9 +132,14 @@ class CausalLM(Module):
 
     def _decoder_parameters(self):
         """Lower the built-in tied decoder only. Custom modules keep their own forward."""
+        if self.head is not None or _mixed.get() or get_backend() not in ("reference", "parallel", "accelerate"):
+            return None
+        return self._stock_parameters()
+
+    def _stock_parameters(self):
+        """Check decoder structure independently of the active execution context."""
         cfg = self.config
-        if (self.head is not None or _mixed.get() or get_backend() not in ("reference", "parallel", "accelerate")
-                or len(self.blocks) != cfg.layers or not _stock(self.embedding, Embedding)
+        if (len(self.blocks) != cfg.layers or not _stock(self.embedding, Embedding)
                 or not _stock(self.norm, RMSNorm) or self.norm.eps != 1e-6
                 or self.embedding.weight.shape != (cfg.vocab_size, cfg.width)
                 or self.norm.weight.shape != (cfg.width,)):

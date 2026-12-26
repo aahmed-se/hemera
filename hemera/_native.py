@@ -19,6 +19,7 @@ for _key, _signature in {
     "hm_arrow_column": _bytes + [_u, _i] + _bytes + _us,
     "hm_arrow_text": _bytes * 2 + _us + _bytes + _us,
     "hm_bpe": _bytes + _us * 3,
+    "hm_decoder_memory": _us * 2,
     "hm_abi": [], "hm_has_metal": [], "hm_has_accelerate": [], "hm_run": [_i] + _us + _fs * 4,
     "hm_run_webgpu": [_u] + _us * 2 + _fs * 4,
     "hm_pack16": [_i] + _fs + _halves,
@@ -106,6 +107,14 @@ def arrow_text(name, data, offsets):
         if info[0] <= len(out):
             return memoryview(out)[:info[0]], info[1]
         out = bytearray(info[0])
+
+
+def decoder_memory(cfg, batch, steps, checkpoint):
+    dims = array("Q", [cfg.vocab_size, cfg.context_length, cfg.width, cfg.layers, cfg.heads,
+                       cfg.kv_heads, cfg.hidden, batch, steps, checkpoint])
+    out = array("Q", [0]) * 6
+    _checked(_lib.hm_decoder_memory, *_slice(dims), *_slice(out))
+    return out
 
 
 def bpe(data, merges):

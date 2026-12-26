@@ -38,9 +38,19 @@ def documents(text, arrow, column):
             yield from lines
 
 
+def preflight(args, cfg, batch_size, accumulation, checkpoint_blocks):
+    budget = None if args.memory_mib is None else args.memory_mib * 2**20
+    hardware = hm.Hardware(args.backend, host_bytes=budget, host_reserve_bytes=args.reserve_mib * 2**20)
+    estimate = hm.plan(cfg, optimizer="adamw", device=hardware, batch_size=batch_size,
+                       accumulation_steps=accumulation, checkpoint_blocks=checkpoint_blocks)
+    if args.plan_only or budget is not None:
+        print(estimate.memory_report(), flush=True)
+    estimate.validate()
+
+
 def prepare(args):
     path = args.out
-    if path.exists() and any(path.iterdir()):
+    if not args.plan_only and path.exists() and any(path.iterdir()):
         raise ValueError("Choose an empty output directory or use --resume")
     if args.accumulate < 1 or args.batch_size < 1 or not 0 <= args.workers <= 64:
         raise ValueError("Invalid batch size, accumulation or worker count")
@@ -50,6 +60,9 @@ def prepare(args):
     tokenizer = hm.BPETokenizer.train(documents(args.text, args.arrow, args.column),
                                       vocab_size=args.vocab_size, max_bytes=65536)
     cfg = decoder(tokenizer.vocab_size, args.preset)
+    preflight(args, cfg, args.batch_size, args.accumulate, args.checkpoint_blocks)
+    if args.plan_only:
+        return None
     path.mkdir(parents=True, exist_ok=True)
     hm.prepare_tokens(path / "train.hmt", documents(args.text, args.arrow, args.column),
                       tokenizer=tokenizer, workers=args.workers)
@@ -67,8 +80,14 @@ def train(args):
         plan = RunPlan(**json.loads((root / "plan.json").read_text(encoding="utf-8")))
         if hashlib.sha256((root / "tokenizer.json").read_bytes()).hexdigest() != plan.tokenizer_sha256:
             raise ValueError("Tokenizer differs from the saved run plan")
+        preflight(args, hm.nn.DecoderConfig(**plan.config), plan.batch_size, plan.accumulation,
+                  plan.checkpoint_blocks)
+        if args.plan_only:
+            return
     else:
         plan = prepare(args)
+        if plan is None:
+            return
     cfg = hm.nn.DecoderConfig(**plan.config)
     dataset = hm.TokenDataset(root / "train.hmt", context_length=cfg.context_length,
                               batch_size=plan.batch_size, workers=args.workers,
@@ -100,6 +119,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=Path("runs/pretrain"))
     p.add_argument("--resume", action="store_true", help="Restore plan, token cache and training state")
+    p.add_argument("--plan-only", action="store_true", help="Estimate training memory without writing any run files")
+    p.add_argument("--memory-mib", type=int, help="Reject a training estimate above this CPU budget in MiB")
+    p.add_argument("--reserve-mib", type=int, default=0, help="Set aside part of --memory-mib for other allocations")
     p.add_argument("--steps", type=int, default=20, help="Additional optimizer updates")
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--workers", type=int, default=0)
@@ -133,7 +155,7 @@ def main(argv=None):
     try:
         with hm.backend(args.backend):
             train(args)
-    except (ValueError, OSError, TypeError, KeyError) as exc:
+    except (ValueError, OSError, TypeError, KeyError, MemoryError) as exc:
         p.error(str(exc))
 
 

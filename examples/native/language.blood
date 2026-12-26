@@ -7,8 +7,10 @@ pub fn main() fails { hemera.Error } {
             vocab_size: 4, context_length: 4, width: 8, layers: 1,
             heads: 2, kv_heads: 1, hidden: 16, dropout: 0.05f32
         }
-        let model = hemera.CausalLM.new(cfg, 42)?
         let opt = hemera.Optimizer.adamw(0.025f32)?
+        let memory = cfg.memory_plan(1, 4)?
+        std.sys.Stdio.eprintln("Estimated training memory   ${memory.training_bytes(opt)} bytes")
+        let model = hemera.CausalLM.new(cfg, 42)?
         // Inputs and next-token labels share a single typed owner.
         let tokens = hemera.Storage.Int32([0i32, 1i32, 2i32, 3i32, 0i32])
         let flat = hemera.Layout.dense([tokens.len()])?

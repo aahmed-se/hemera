@@ -10,6 +10,7 @@ from .checkpoint import _optimizer_record, _restore_optimizer, _names
 from .dtypes import float32
 from .nn import CausalLM
 from .optim import clip_grad_norm_
+from .planning import Hardware, TrainingPlan, plan
 from .safetensors import save_safetensors, _index
 from .streaming import StreamingDataset
 from .tensor import Tensor, _rng, _leaf, _shape, from_buffer
@@ -66,6 +67,12 @@ class Trainer:
         self.schedule, self.accumulation_steps = schedule, accumulation_steps
         self.max_grad_norm = max_grad_norm
         self.step = self.epoch = self.batch = self.tokens = 0
+
+    def memory_plan(self, *, device: Hardware | str | None = None) -> TrainingPlan:
+        """Estimate a full update without consuming batches or touching optimizer state."""
+        batch, steps = self.data.shape
+        return plan(self.model, optimizer=self.optimizer, device=device, batch_size=batch,
+                    sequence_length=steps, accumulation_steps=self.accumulation_steps)
 
     def _options(self):
         return dict(config=asdict(self.model.config), schedule=asdict(self.schedule) if self.schedule else None,

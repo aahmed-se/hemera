@@ -1,5 +1,7 @@
 # Training on CPU and GPU
 
+Use [`hm.plan`](planning.md) to check tensor sizes and host, device or unified memory budgets before training. A plan can target a remote machine without initializing a GPU.
+
 Hemera supports CUDA-free GPU execution, mixed-precision matrix inputs, streaming attention and synchronous data parallelism. The host tape, FP32 master parameters, normalization, attention, loss and AdamW still run in Blood on the CPU. GPU backends handle matrix products. Each worker holds a whole model and optimizer. Plan memory for both the host and device copies.
 
 ## CPU execution

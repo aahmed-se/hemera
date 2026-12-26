@@ -1,0 +1,54 @@
+namespace hemera
+
+/// FP32 tied decoder, one unpadded microbatch. All fields are bytes.
+/// The Python bridge adds its own packing buffers and consumes adjoints.
+@derive(Copy)
+pub struct DecoderMemory {
+    pub weights: u64, pub inputs: u64, pub activations: u64,
+    pub replay: u64, pub logits: u64, pub scratch: u64
+}
+
+/// Estimate the native training working set without constructing weights.
+pub fn DecoderConfig.memory_plan(cfg: DecoderConfig, batch: u64, steps: u64,
+        checkpoint_blocks: bool = false) -> DecoderMemory fails { Error } {
+    validate_decoder(cfg)?
+    if steps > cfg.context_length { fail Error.Shape }
+    let n = size(batch, steps)?
+    let d = cfg.width
+    let head = d / cfg.heads
+    let kv = head * cfg.kv_heads
+    let x = size(n, d)?
+    let h = size(n, cfg.hidden)?
+    let logits = size(n, cfg.vocab_size)?
+    let params = d * (cfg.vocab_size + 1) +
+        cfg.layers * d * (2 + 2 * d + 2 * kv + 3 * cfg.hidden)
+
+    // decoder_forward retains one RoPE table, the embedding and final norm.
+    // Each block saves two norms, five full-width attention intermediates,
+    // two residual outputs, four KV panels, three hidden tensors and FFN output.
+    let block = 10 * x + 4 * n * kv + 3 * h
+    let saved = if checkpoint_blocks { x } else { block }
+    let activations = steps * head + 2 * x + cfg.layers * saved
+    // Budget the larger of a tiled attention backward and a projection
+    // backward. The latter clones dY and flattens a copy of the input.
+    let attention = if steps >= 16 && head >= 8 && steps <= MAX_ITEMS / 32 {
+        steps * (1 + 3 * head + 64) + 96 * head
+    } else { steps }
+    let largest = if logits > h { logits } else { h }
+    let projection = x + (if largest > x { largest } else { x })
+    let scratch = if attention > projection { attention } else { projection }
+    if cfg.vocab_size >= 32 && 2 * cfg.vocab_size > scratch { scratch = 2 * cfg.vocab_size }
+    DecoderMemory { weights: 4 * params, inputs: 8 * n, activations: 4 * activations,
+        replay: 4 * (block - saved), logits: 4 * logits, scratch: 4 * scratch }
+}
+
+/// Native Tape.backward retains public values and adjoints. Budget a model
+/// copy, bound parameters, gradients and the optimizer's eventual slots.
+pub fn DecoderMemory.training_bytes(m: DecoderMemory, opt: Optimizer) -> u64 {
+    let slots = match opt.rule {
+        .Sgd(mu) if mu == 0.0f32 => 0u64
+        .Sgd(_) => 1u64
+        .Adam { .. } => 2u64
+    }
+    (3 + slots) * m.weights + 2 * (m.inputs + m.activations + m.replay + m.logits + 4) + m.scratch
+}
