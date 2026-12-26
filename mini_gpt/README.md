@@ -2,6 +2,10 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## Train from indexed text
+
+Run `python3.15 -m mini_gpt.train_indexed --out runs/indexed --steps 10 --accumulation 3 --export` and check the exported validation logits with `python3.15 -m mini_gpt.verify_indexed runs/indexed`. See [indexed resident training](../docs/indexed-resident.md) for the 10M recipe, a tuning command and recovery across stage layouts.
+
 ## Overlap microbatches
 
 Run `python3.15 -m mini_gpt.train_resident --devices cpu cpu --layers 4 --accumulation 4 --pipeline --steps 2 --profile runs/pipeline`. Compare schedules on your machine with `python3.15 -m mini_gpt.benchmark_pipeline --devices cpu cpu`. See [pipeline training](../docs/pipeline.md) for the memory tradeoff and restart example.
@@ -70,7 +74,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.52 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.55 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

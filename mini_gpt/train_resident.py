@@ -46,7 +46,14 @@ class _Streams:
 
     def __init__(self, stack, args):
         self.ranks = tuple(
-            stack.enter_context(hm.Stream(device, webgpu_batch_size=args.webgpu_batch_size))
+            stack.enter_context(
+                hm.Stream(
+                    device,
+                    webgpu_batch_size=args.webgpu_batch_size,
+                    live_budget_bytes=args.live_budget_bytes,
+                    timing=bool(args.profile),
+                )
+            )
             for device in (args.devices or [args.device])
         )
         self.device = " / ".join(str(s.device) for s in self.ranks)
@@ -73,7 +80,7 @@ class _Streams:
 
 
 def _placement(args, source):
-    return hm.plan_shards(
+    plan = hm.plan_shards(
         source,
         len(args.devices),
         layer_counts=args.layer_counts,
@@ -81,7 +88,12 @@ def _placement(args, source):
         batch_size=args.batch_size,
         sequence_length=args.length,
         pipeline_microbatches=args.accumulation if args.pipeline else None,
+        window_size=args.window_size,
     )
+
+    if args.live_budget_bytes is not None and plan["max_rank_bytes"] > args.live_budget_bytes:
+        raise MemoryError("Persistent training buffers exceed the per-stream budget")
+    return plan
 
 
 def _build(args, cfg, streams):
@@ -104,6 +116,10 @@ def train(args):
         raise ValueError("Expected a positive finite learning rate")
     if args.resume and not (args.checkpoint or args.checkpoint_dir):
         raise ValueError("--resume requires --checkpoint or --checkpoint-dir")
+    if args.window_size is not None and (not args.pipeline or args.window_size < 2):
+        raise ValueError("Use --window-size of at least two with --pipeline")
+    if args.live_budget_bytes is not None and args.live_budget_bytes < 1:
+        raise ValueError("Expected a positive --live-budget-bytes")
     if args.pipeline and (not args.devices or args.accumulation < 2):
         raise ValueError("Use --pipeline with --devices and --accumulation of at least 2")
     if (args.layer_counts or args.plan_only) and not args.devices:
@@ -219,6 +235,7 @@ def train(args):
             start = perf_counter()
             for step in range(first, first + args.steps):
                 prev = stream.stats
+                stage_start = [s.stats for s in stream.ranks] if trace is not None else []
                 with hm.profiler.record_function(
                     "resident update",
                     category="training",
@@ -257,7 +274,7 @@ def train(args):
                             del loss
                     if args.pipeline:
                         assert isinstance(net, hm.ShardedLM)
-                        stats = net.pipeline_backward(batches).summary()
+                        stats = net.pipeline_backward(batches, window_size=args.window_size).summary()
                         batches.clear()
                         if fields is not None:
                             fields["pipeline"] = stats
@@ -269,14 +286,22 @@ def train(args):
                             pipeline["peak_concurrency"] = max(
                                 pipeline["peak_concurrency"], stats["peak_concurrency"]
                             )
-                            pipeline["busy_ns"] = tuple(
-                                a + b for a, b in zip(pipeline["busy_ns"], stats["busy_ns"], strict=True)
+                            for key in ("busy_ns", "stage_wait_ns", "payload_wait_ns", "drain_ns"):
+                                pipeline[key] = tuple(
+                                    a + b for a, b in zip(pipeline[key], stats[key], strict=True)
+                                )
+                            pipeline["slowest_stage"] = max(
+                                range(len(stream.ranks)), key=pipeline["busy_ns"].__getitem__
                             )
                     with hm.profiler.record_function("step", category="optimizer"):
                         optimizer.step()
                     if fields is not None:
                         stream.synchronize()
                         current = stream.stats
+                        fields["stage_times"] = [
+                            s.stats.timing_since(start_stats)
+                            for s, start_stats in zip(stream.ranks, stage_start, strict=True)
+                        ]
                         if not args.pipeline:
                             fields["retained_forward_bytes"] = retained
                         fields.update(
@@ -388,6 +413,8 @@ def main(argv=None):
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--accumulation", type=int, default=1, help="Microbatches per optimizer update")
     p.add_argument("--pipeline", action="store_true", help="Overlap microbatches across --devices with 1F1B")
+    p.add_argument("--window-size", type=int, help="Maximum saved forward graphs per stage")
+    p.add_argument("--live-budget-bytes", type=int, help="Logical live buffer limit for each stream")
     p.add_argument(
         "--checkpoint-blocks", action="store_true", help="Recompute decoder blocks during backward"
     )
@@ -412,7 +439,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     try:
         print(json.dumps(train(args), indent=2, allow_nan=False))
-    except (TypeError, ValueError, RuntimeError, OSError, BufferError) as e:
+    except (TypeError, ValueError, RuntimeError, OSError, BufferError, MemoryError) as e:
         p.error(str(e))
 
 

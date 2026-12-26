@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from . import profiler
 from ._kernels import Op, dispatch
-from .devices import METAL, DeviceError, require_same_device
+from .devices import CPU, METAL, DeviceError, require_same_device
 from .dtypes import float32, int32
 from .tensor import _mixed, _record, _shape, no_grad
 
@@ -312,6 +312,38 @@ def _muon(t, opt):
     return linear(t, x, 1-opt.lr*opt.weight_decay, -opt._rate(t.shape)), velocity
 
 
+def _cpu_adam(t, opt):
+    # Blood updates all three arrays in place. Snapshot into fresh private
+    # buffers so failed or partial updates never overwrite live optimizer state.
+    from concurrent.futures import Future
+    from time import perf_counter_ns
+    from . import _native
+    from .tensor import _leaf
+
+    def snapshot(src):
+        out = t._stream._new(t.shape, float32)
+        values = _native.zeros(t.numel()) if src is None else src.wait()._slot.data._read()[:]
+        out._slot.data = _leaf(t.shape, values)
+        return out, values
+
+    first, second, k = opt.moments.get(t, (None, None, 0))
+    value, w = snapshot(t)
+    m, a = snapshot(first)
+    v, b = snapshot(second)
+    grad = t.grad.wait()._slot.data._read()
+    started = perf_counter_ns() if t._stream._timing else 0
+    opt._apply(w, grad, a, b, k + 1)
+    if t._stream._timing:
+        elapsed = perf_counter_ns() - started
+        with t._stream._cv:
+            t._stream._compute_ns += elapsed
+    ready = Future()
+    ready.set_result(None)
+    for result in (value, m, v):
+        result._slot.writer = ready
+    return t, value, [m, v, k + 1]
+
+
 def _updates(optimizer):
     from .optim import Muon, SGD
     active = []
@@ -334,6 +366,9 @@ def _updates(optimizer):
                     velocity = (scale(t.grad, 1.) if old is None else
                                 linear(old, t.grad, optimizer.momentum, 1.))
                 updates.append((t, linear(t, velocity, 1., -optimizer.lr), velocity))
+                continue
+            if t.device == CPU:
+                updates.append(_cpu_adam(t, optimizer))
                 continue
             b1, b2 = (c_float(b).value for b in optimizer.betas)
             old = optimizer.moments.get(t)

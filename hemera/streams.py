@@ -57,6 +57,16 @@ class StreamStats:
     webgpu_submissions: int = 0
     live_bytes: int = 0
     peak_live_bytes: int = 0
+    submission_ns: int = 0
+    capacity_wait_ns: int = 0
+    transfer_ns: int = 0
+    fence_ns: int = 0
+    compute_ns: int = 0
+
+    def timing_since(self, earlier):
+        """Host timing deltas for a stream created with timing=True."""
+        return {key: getattr(self,key)-getattr(earlier,key) for key in
+                ("submission_ns", "capacity_wait_ns", "transfer_ns", "fence_ns", "compute_ns")}
 
 
 @dataclass(eq=False, slots=True)
@@ -356,7 +366,13 @@ class PackedProjection:
 class Stream:
     """Host submission with independent upload, compute and download workers."""
     def __init__(self, device: str, *, max_pending: int = 32, pool_bytes: int = 64 << 20,
-                 webgpu_batch_size: int = 1):
+                 webgpu_batch_size: int = 1, live_budget_bytes: int | None = None,
+                 timing: bool = False):
+        if live_budget_bytes is not None and (type(live_budget_bytes) is not int or live_budget_bytes < 1):
+            raise ValueError("Expected a positive per-stream byte budget")
+        self.live_budget_bytes = live_budget_bytes
+        self._timing = timing
+        self._submission_ns = self._capacity_wait_ns = self._transfer_ns = self._fence_ns = self._compute_ns = 0
         if type(webgpu_batch_size) is not int or webgpu_batch_size < 1:
             raise ValueError("Expected a positive WebGPU command batch size")
         self._batch_size = webgpu_batch_size
@@ -396,7 +412,8 @@ class Stream:
             return StreamStats(self._submitted, self._completed, self._peak, self._reuses,
                                self._pooled, self._downloads, self._uploads,
                                self._upload_bytes, self._download_bytes, self._webgpu_submissions,
-                               self._live_bytes, self._peak_live_bytes)
+                               self._live_bytes, self._peak_live_bytes, self._submission_ns,
+                               self._capacity_wait_ns, self._transfer_ns, self._fence_ns, self._compute_ns)
 
     def reset_peak_memory_stats(self) -> None:
         """Start a new measurement at the live stream payload, including queued uses."""
@@ -474,6 +491,8 @@ class Stream:
             size = math.prod(shape) * dtype.itemsize
             if self.device.backend == "webgpu":
                 size += (-size) % 4
+            if self.live_budget_bytes is not None and self._live_bytes + size > self.live_budget_bytes:
+                raise MemoryError(f"Stream {self.device} would exceed its {self.live_budget_bytes}-byte live budget")
             slot = _Slot(shape, dtype, size)
             self._slots.add(slot)
             self._live_bytes += size
@@ -503,9 +522,11 @@ class Stream:
     def _submit(self, lane, work, args, *, reads=(), write=None):
         self._check_pid()
         with self._cv:
+            start = perf_counter_ns() if self._timing else 0
             self._cv.wait_for(lambda: self.closed or self._failure is not None or
                               self._submitted - self._completed < self._capacity)
             self._check()
+            submit = perf_counter_ns() if self._timing else 0
             used = set(reads)
             if write is not None:
                 used.add(write)
@@ -556,6 +577,9 @@ class Stream:
                 self._uploads += 1
                 self._upload_bytes += write.nbytes
             self._peak = max(self._peak, self._submitted - self._completed)
+            if self._timing:
+                self._capacity_wait_ns += submit - start
+                self._submission_ns += perf_counter_ns() - submit
             return Event(ticket)
 
     def _checkout(self, write):
@@ -596,6 +620,7 @@ class Stream:
                     dependency.result()
                 self._checkout(write)
             engine = _get_engine(self.device.backend, self.device.adapter_index)
+            encoding = perf_counter_ns() if self._timing else 0
             with _backend.set("reference"), _mixed.set(False), no_grad(), engine.compute_batch():
                 for _, _, _, _, work, args, record in jobs:
                     queued = perf_counter_ns() if record else 0
@@ -604,6 +629,12 @@ class Stream:
                         trace, label, fields, submitted = record
                         fields.update(lane="encode", queue_us=(queued-submitted)/1000)
                         trace._complete(label, "stream", queued, perf_counter_ns(), fields)
+                fence = perf_counter_ns() if self._timing else 0
+            if self._timing:
+                end = perf_counter_ns()
+                with self._cv:
+                    self._compute_ns += fence - encoding
+                    self._fence_ns += end - fence
         except BaseException as exc:
             error = exc
         # Mark all outputs complete only after the shared device fence.
@@ -626,9 +657,19 @@ class Stream:
                 ready = perf_counter_ns()
             self._checkout(write)
             with _backend.set("reference"), _mixed.set(False), no_grad():
+                begin = perf_counter_ns() if self._timing else 0
                 result = work(*args)
+                fence = perf_counter_ns() if self._timing else 0
                 if write is not None and isinstance(write.data, DeviceTensor):
                     write.data._synchronize()
+                if self._timing:
+                    end = perf_counter_ns()
+                    with self._cv:
+                        if work is _copy or work is _download:
+                            self._transfer_ns += fence - begin
+                        else:
+                            self._compute_ns += fence - begin
+                        self._fence_ns += end - fence
         except BaseException as exc:
             error = exc
         if record:

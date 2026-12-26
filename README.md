@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Hemera 0.52 adds [pipeline training](docs/pipeline.md) to the sharded decoder. Overlap microbatches on local streams, measure host overlap by stage and switch schedules when resuming. Sequential training remains the default. See the [training roadmap](docs/roadmap.md) for the proposed next phases.
+Hemera 0.55 adds a [10M-parameter training recipe](docs/indexed-resident.md), global gradient clipping and recovery after a nonfinite gradient. Version 0.54 connects indexed BPE datasets to the resident trainer. Version 0.53 compares schedules on disposable models under a per-stream memory budget. See the [roadmap](docs/roadmap.md) for remaining work.
+
+Hemera 0.52 introduced [pipeline training](docs/pipeline.md) to the sharded decoder. Overlap microbatches on local streams, measure host overlap by stage and switch schedules when resuming. Sequential training remains the default. See the [training roadmap](docs/roadmap.md) for the proposed next phases.
 
 Hemera 0.51 introduced [layer-wise sharded training](docs/sharded-training.md) across local CPU, WebGPU and Metal streams. Each stage owns its layers, gradients and optimizer state. Plan the split offline and resume from a different device layout. Hidden states and their gradients travel through host memory.
 
@@ -22,6 +24,8 @@ Hemera runs GGUF and SafeTensors text decoders on CPU, WebGPU and native Metal. 
 
 ```sh
 make inplace
+python3.15 -m mini_gpt.train_indexed --out runs/indexed --steps 10 --accumulation 3 --export
+python3.15 -m mini_gpt.verify_indexed runs/indexed
 python3.15 -m mini_gpt.train_resident --devices cpu cpu --layers 4 --steps 4 --checkpoint-dir runs/shards
 python3.15 -m mini_gpt.train_resident --devices cpu cpu --layers 4 --steps 2 --pipeline --accumulation 4 --profile runs/pipeline
 python3.15 -m mini_gpt.train_resident --device cpu --steps 4 --checkpoint-blocks --loss-chunk-size 16

@@ -1,4 +1,4 @@
-# Running Hugging Face checkpoints with Hemera 0.52
+# Running Hugging Face checkpoints with Hemera 0.55
 
 For imported decoders, see [planning inference memory](inference-memory.md) for CPU layer placement, compressed KV, streaming and sliding windows. The default uses full attention and FP32 KV.
 

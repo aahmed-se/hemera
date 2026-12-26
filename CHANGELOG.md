@@ -2,6 +2,9 @@
 
 | Version | Main additions |
 |---|---|
+| 0.55 (development) | [10M decoder baseline](docs/indexed-resident.md), global clipping across resident stages, nonfinite update retry, fused CPU AdamW in Blood and clean-process export verification. |
+| 0.54 (development) | [Indexed resident training](docs/indexed-resident.md) with packed BPE samples, a warmup and cosine schedule, resumable cursors and token-order fingerprints. |
+| 0.53 (development) | [Schedule tuning](docs/indexed-resident.md) with paired trials, held-out inputs, per-stream budgets, bounded pipeline windows and stage timings. |
 | 0.52 (development) | [Pipeline training](docs/pipeline.md) with one forward and one backward in steady state, asynchronous host transfers, token-weighted gradients, per-stage timelines and a paired benchmark. |
 | 0.51 (development) | [Sharded resident training](docs/sharded-training.md) with layer placement, local optimizer state, stage transfer profiling and portable SafeTensors shards. |
 | 0.50 (development) | [Activation checkpointing and chunked loss](docs/activation-checkpointing.md) for resident dense and adapter training, with live buffer counters and a paired benchmark. Requires Blood ABI 18. |

@@ -190,6 +190,22 @@ def render(path, ranks, events, skew):
             text.append("<p>Overlap counts time with at least two stage workers active, including copies and "
                         "submission waits. GPU utilization requires device timestamps. In the timeline, green "
                         "marks forward work, purple marks backward work and gold marks the tied head.</p>")
+        if "stage_times" in resident[-1]:
+            step = resident[-1]
+            times = step["stage_times"]
+            window = step.get("pipeline") or {}
+            text.append("<h3>Stage timing for the last update</h3>")
+            rows = []
+            for rank,timing in enumerate(times):
+                values = [timing[k] for k in ("submission_ns","capacity_wait_ns","compute_ns",
+                                              "transfer_ns","fence_ns")]
+                waits = [window[k][rank] if k in window else None
+                         for k in ("stage_wait_ns","payload_wait_ns","drain_ns")]
+                rows.append([rank, *("—" if v is None else f"{v/1e6:,.2f}" for v in values+waits)])
+            text.append(_table(["Stage","Submit ms","Queue full ms","Compute ms","Copy ms","Fence ms",
+                                "Stage wait ms","Payload wait ms","Drain ms"],rows))
+            text.append("<p>These host intervals overlap. Copy includes host-staged inputs and gradients. "
+                        "Fence includes batched submission and explicit device synchronization.</p>")
         stages = [s["shards"] for s in resident if s.get("shards")]
         if stages:
             text.append("<h3>Layer placement after the last update</h3>")

@@ -36,6 +36,7 @@ def plan_shards(
     batch_size=1,
     sequence_length=None,
     pipeline_microbatches: int | None = None,
+    window_size: int | None = None,
 ) -> _ShardPlan:
     """Plan persistent FP32 training payloads and boundary traffic without opening devices."""
     if type(model) not in (nn.DecoderConfig, nn.CausalLM, nn.AdapterLM):
@@ -133,6 +134,10 @@ def plan_shards(
         boundary_bytes_per_microbatch=2 * hops * batch_size * time * width * 4,
     )
 
+    if window_size is not None and (
+        type(window_size) is not int or window_size < 2 or pipeline_microbatches is None
+    ):
+        raise ValueError("Window size requires a pipeline and must be at least two")
     if pipeline_microbatches is not None:
         if type(pipeline_microbatches) is not int or pipeline_microbatches < 1:
             raise ValueError("Expected a positive pipeline microbatch count")
@@ -140,7 +145,12 @@ def plan_shards(
             schedule="1f1b",
             microbatches=pipeline_microbatches,
             peak_saved=[
-                min(pipeline_microbatches, ranks - r + int(cfg.tie_embeddings)) for r in range(ranks)
+                min(
+                    pipeline_microbatches,
+                    window_size or pipeline_microbatches,
+                    ranks - r + int(cfg.tie_embeddings),
+                )
+                for r in range(ranks)
             ],
             boundary_bytes_per_update=plan["boundary_bytes_per_microbatch"] * pipeline_microbatches,
         )
@@ -278,7 +288,10 @@ class ShardedLM(ResidentLM):
         return self._run_blocks(x, plan, range(first, self._stops[rank]))
 
     def pipeline_backward[B, T](
-        self, microbatches: Sequence[tuple[StreamTensor[B, T], StreamTensor[B, T]]]
+        self,
+        microbatches: Sequence[tuple[StreamTensor[B, T], StreamTensor[B, T]]],
+        *,
+        window_size: int | None = None,
     ) -> PipelineResult:
         """Accumulate gradients of the valid-token mean using a bounded 1F1B schedule.
 
@@ -287,7 +300,7 @@ class ShardedLM(ResidentLM):
         """
         from ._pipeline import pipeline_backward
 
-        return pipeline_backward(self, microbatches)
+        return pipeline_backward(self, microbatches, window_size)
 
     def synchronize(self):
         for stream in self.streams:

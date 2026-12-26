@@ -1,4 +1,4 @@
-# Hemera 0.52 · Graph compilation and kernel fusion
+# Hemera 0.55 · Graph compilation and kernel fusion
 
 Use `hm.compile` to specialize a tensor function or `--compile` to enable the same optimizer during mini-GPT training. Python runs on each invocation, including its branches and random draws. The compiler caches the Blood instructions for each compatible tensor graph. Compilation is optional. The ordinary path remains the default.
 

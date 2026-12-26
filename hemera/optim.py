@@ -238,12 +238,56 @@ class MuonWithAdamW:
         self.adamw.step()
 
 
+def _clip_stream(params, limit):
+    from .devices import CPU
+    from .streams import StreamTensor
+    from .tensor import no_grad
+
+    if any(not isinstance(p, StreamTensor) or not p.is_leaf for p in params):
+        raise ValueError("Expected stream leaves from the same model")
+    _validate_placement(params)
+    active = []
+    for p in params:
+        p._check_live()
+        if p.grad is not None:
+            p.grad._check_live()
+            active.append(p)
+    with no_grad():
+        # Only scalar reductions cross the device boundary. Sum in model order
+        # so a different CPU partition leaves clipping bit-for-bit identical.
+        partials = []
+        for p in active:
+            if p.device == CPU:
+                try:
+                    partials.append(_native.norm2(p.grad.wait()._slot.data._read()))
+                except ValueError as exc:
+                    raise FloatingPointError("Nonfinite resident gradient") from exc
+            else:
+                partials.append(p.grad.square().sum().cpu_async())
+        total = math.fsum(x if isinstance(x, float) else x.wait().item() for x in partials)
+        if not math.isfinite(total):
+            raise FloatingPointError("Nonfinite resident gradient")
+        norm = math.sqrt(total)
+        factor = limit / (norm + 1e-6)
+        if factor < 1:
+            replacements = [(p, p.grad * factor) for p in active]
+            for stream in {p._stream for p in active}:
+                stream.synchronize()
+            for p, grad in replacements:
+                p._grad = grad
+    return norm
+
+
 def clip_grad_norm_(parameters, max_norm: float) -> float:
     """Clip tracked gradients jointly before step(). Return their original L2 norm."""
     if not 0 <= max_norm <= 3.40282346e38:
         raise ValueError("Expected a nonnegative finite norm limit")
+    from .streams import StreamTensor
+    params = tuple(dict.fromkeys(parameters))
+    if any(isinstance(p, StreamTensor) for p in params):
+        return _clip_stream(params, max_norm)
     grads = []
-    for param in dict.fromkeys(parameters):
+    for param in params:
         if not isinstance(param, Tensor) or not param.is_leaf:
             raise ValueError("Expected leaf tensors")
         if param._node.grad is not None:

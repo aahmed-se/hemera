@@ -22,6 +22,9 @@ class PipelineResult:
     elapsed_ns: int
     overlap_ns: int
     peak_concurrency: int
+    stage_wait_ns: tuple[int, ...]
+    payload_wait_ns: tuple[int, ...]
+    drain_ns: tuple[int, ...]
 
     def summary(self) -> dict:
         return dict(
@@ -32,13 +35,19 @@ class PipelineResult:
             elapsed_ns=self.elapsed_ns,
             overlap_ns=self.overlap_ns,
             peak_concurrency=self.peak_concurrency,
+            stage_wait_ns=self.stage_wait_ns,
+            payload_wait_ns=self.payload_wait_ns,
+            drain_ns=self.drain_ns,
+            slowest_stage=max(range(len(self.busy_ns)), key=self.busy_ns.__getitem__),
         )
 
 
-def _schedule(rank, stages, count, tied):
+def _schedule(rank, stages, count, tied, window_size=None):
     # A tied head adds one logical stage on rank zero. Run it before
     # the next forward so the last rank can start its backward pass.
     warmup = min(count, stages - 1 - rank + int(tied))
+    if window_size is not None:
+        warmup = min(warmup, window_size - 1)
     for i in range(warmup):
         yield "forward", i
     for i in range(count):
@@ -81,6 +90,7 @@ class _Stage:
         self.saved = {}
         self.peak_saved = 0
         self.spans = []
+        self.stage_wait_ns = self.payload_wait_ns = self.drain_ns = 0
         self.forward_bytes = self.backward_bytes = 0
         self.loss = None
         # Keep all new contributions private until every stage has succeeded.
@@ -151,8 +161,8 @@ class _Stage:
                 self.grads[p] = self.grads[p] + grad if p in self.grads else grad
             self.partial.clear()
 
-    def run(self):
-        for action, i in _schedule(self.rank, self.size, len(self.batches), self.tied):
+    def run(self, window_size):
+        for action, i in _schedule(self.rank, self.size, len(self.batches), self.tied, window_size):
             incoming = None
             if action == "head" or (action == "forward" and self.rank):
                 incoming = self.activations[self.rank]
@@ -160,10 +170,14 @@ class _Stage:
                 incoming = self.gradients[self.rank]
             payload = None
             if incoming is not None:
+                waiting = perf_counter_ns()
                 index, ready = incoming.get()
+                received = perf_counter_ns()
+                self.stage_wait_ns += received - waiting
                 if index != i:
                     raise RuntimeError("Out-of-order pipeline transfer")
                 payload = ready.wait()
+                self.payload_wait_ns += perf_counter_ns() - received
                 del ready
             start = perf_counter_ns()
             with profiler.record_function(
@@ -180,10 +194,14 @@ class _Stage:
                 else:
                     self._backward(i, payload)
             self.spans.append((start, perf_counter_ns()))
+        start = perf_counter_ns()
         self.stream.synchronize()
+        self.drain_ns = perf_counter_ns() - start
 
 
-def pipeline_backward(model, microbatches):
+def pipeline_backward(model, microbatches, window_size=None):
+    if window_size is not None and (type(window_size) is not int or window_size < 2):
+        raise ValueError("Pipeline window must be at least two")
     if not _record.get():
         raise RuntimeError("Pipeline training requires gradient recording")
     batches = tuple(microbatches)
@@ -209,7 +227,7 @@ def pipeline_backward(model, microbatches):
     start = perf_counter_ns()
     with ThreadPoolExecutor(size, thread_name_prefix="hemera-stage") as pool:
         try:
-            workers = [pool.submit(copy_context().run, stage.run) for stage in stages]
+            workers = [pool.submit(copy_context().run, stage.run, window_size) for stage in stages]
             for worker in as_completed(workers):
                 worker.result()
         except BaseException:
@@ -236,4 +254,7 @@ def pipeline_backward(model, microbatches):
         elapsed,
         overlap,
         peak,
+        tuple(stage.stage_wait_ns for stage in stages),
+        tuple(stage.payload_wait_ns for stage in stages),
+        tuple(stage.drain_ns for stage in stages),
     )
