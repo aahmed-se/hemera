@@ -2,7 +2,7 @@
 
 For indexed datasets, gradient accumulation, schedules, checkpointing and the parallel CPU backend, see [resumable training](pretraining.md).
 
-For FP32 training on Metal and WebGPU, see the [resident decoder and stream optimizers](resident-training.md).
+For [mixed precision and online attention](precision.md), start with the CPU trainer. For device-resident training on Metal and WebGPU, see the [resident decoder and stream optimizers](resident-training.md).
 
 See the [language model training guide](language-models.md) for decoder configuration, training and generation.
 

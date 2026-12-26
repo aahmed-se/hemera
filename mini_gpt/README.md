@@ -4,7 +4,7 @@ Start with a tiny byte-level decoder, watch it learn the patterns in a text file
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.24 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.26 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2
@@ -12,6 +12,8 @@ python3 -m mini_gpt.pretrain --out runs/indexed --workers 2 --pack --accumulate 
 python3 -m mini_gpt.pretrain --out runs/indexed --resume --steps 10
 python3 -m mini_gpt.score_stream runs/indexed
 ```
+
+For [mixed precision and online attention](../docs/precision.md), use `--precision bfloat16 --attention online` on a new run. Compare precision modes with `python3 -m mini_gpt.compare_precision`.
 
 Use `--preset 10m --backend parallel --checkpoint-blocks` for a larger model on the Blood CPU backend. Add `--plan-only` to [check its memory budget](../docs/planning.md) without creating a run. With `--pack`, each sequence can span multiple lines. Omit that flag for document isolation.
 

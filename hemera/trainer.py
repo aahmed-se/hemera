@@ -5,15 +5,17 @@ import json
 import math
 import random
 
+from . import _native
 from ._files import mapped_file, unique_keys
 from .checkpoint import _optimizer_record, _restore_optimizer, _names
-from .dtypes import float32
+from .amp import GradScaler
+from .dtypes import DType, float16, float32
 from .nn import CausalLM
 from .optim import clip_grad_norm_
 from .planning import Hardware, TrainingPlan, plan
 from .safetensors import save_safetensors, _index
 from .streaming import StreamingDataset
-from .tensor import Tensor, _rng, _leaf, _shape, from_buffer
+from .tensor import Tensor, _mixed, _rng, _leaf, _shape, from_buffer
 from .tokens import TokenDataset
 
 
@@ -51,7 +53,8 @@ class Trainer:
 
     def __init__(self, model: CausalLM, optimizer, data: TokenDataset | StreamingDataset, *,
                  accumulation_steps: int = 1, schedule: LRSchedule | None = None,
-                 max_grad_norm: float | None = 1.0):
+                 max_grad_norm: float | None = 1.0, precision: DType | str | None = None,
+                 scaler: GradScaler | None = None):
         if type(accumulation_steps) is not int or accumulation_steps < 1:
             raise ValueError("Expected a positive microbatch count")
         if max_grad_norm is not None and not 0 <= max_grad_norm <= 3.40282346e38:
@@ -63,6 +66,12 @@ class Trainer:
             raise ValueError("Dataset vocabulary exceeds the embedding table")
         _shape((*data.shape, max(model.config.vocab_size, model.config.hidden, model.config.width)))
         _names(model, optimizer)
+        self.precision = DType(precision if precision is not None else _mixed.get() or float32)
+        if not self.precision.is_floating_point or any(p.dtype != float32 for p in model.parameters()):
+            raise ValueError("Training requires FP32 master weights and a floating-point precision")
+        if scaler is not None and (not isinstance(scaler, GradScaler) or self.precision != float16):
+            raise ValueError("A custom GradScaler requires float16 training")
+        self.scaler = (scaler or GradScaler()) if self.precision == float16 else None
         self.model, self.optimizer, self.data = model, optimizer, data
         self.schedule, self.accumulation_steps = schedule, accumulation_steps
         self.max_grad_norm = max_grad_norm
@@ -72,12 +81,55 @@ class Trainer:
         """Estimate a full update without consuming batches or touching optimizer state."""
         batch, steps = self.data.shape
         return plan(self.model, optimizer=self.optimizer, device=device, batch_size=batch,
-                    sequence_length=steps, accumulation_steps=self.accumulation_steps)
+                    sequence_length=steps, accumulation_steps=self.accumulation_steps, precision=self.precision)
 
     def _options(self):
-        return dict(config=self.model.config.to_dict(), schedule=asdict(self.schedule) if self.schedule else None,
+        options: dict[str, object] = dict(config=self.model.config.to_dict(), schedule=asdict(self.schedule) if self.schedule else None,
                     accumulation_steps=self.accumulation_steps, max_grad_norm=self.max_grad_norm,
                     dataset=self.data.signature())
+        if self.precision != float32:
+            options["precision"] = str(self.precision)
+        return options
+
+    def _update(self, group, counts, total):
+        # On overflow replay the exact microbatches, including dropout seeds.
+        # The dataset cursor and learning-rate schedule advance only on success.
+        scaler = self.scaler
+        saved_rng = _rng.getstate() if scaler is not None else None
+        while True:
+            self.model.zero_grad()
+            value = 0.0
+            with _mixed.set(self.precision if self.precision != float32 else False):
+                for (inputs, targets), count in zip(group, counts, strict=True):
+                    if count:
+                        loss = self.model.loss(inputs, targets)
+                        fraction = count / total
+                        measured = (scaler.backward(loss, weight=fraction) if scaler is not None else
+                                    loss.backward_and_item(scale=fraction))
+                        value += measured * count
+            if not math.isfinite(value):
+                self.model.zero_grad()
+                if saved_rng is not None:
+                    _rng.setstate(saved_rng)
+                raise FloatingPointError("Nonfinite forward loss")
+            if scaler is None:
+                if self.max_grad_norm is not None:
+                    clip_grad_norm_(self.optimizer.params, self.max_grad_norm)
+                elif self.precision != float32:
+                    # Validate every gradient without clipping when the user disabled it.
+                    for param in self.optimizer.params:
+                        if param._node.grad is not None:
+                            _native.norm2(param._node.grad)
+                self.optimizer.step()
+                return value / total
+            attempted = scaler.scale
+            if scaler.step(self.optimizer, max_grad_norm=self.max_grad_norm):
+                return value / total
+            self.model.zero_grad()
+            if saved_rng is not None:
+                _rng.setstate(saved_rng)
+            if attempted == 1.:
+                raise FloatingPointError("Nonfinite FP16 gradients at unit scale")
 
     def train(self, steps: int) -> list[float]:
         if type(steps) is not int or steps < 0:
@@ -100,21 +152,13 @@ class Trainer:
             total = sum(counts)
             if not total:
                 raise ValueError("No valid targets")
-            self.model.zero_grad()
             if self.schedule is not None:
                 self.optimizer.lr = self.schedule(self.step)
-            value = 0.0
-            for (inputs, targets), count in zip(group, counts, strict=True):
-                if count:
-                    loss = self.model.loss(inputs, targets)
-                    value += loss.backward_and_item(scale=count / total) * count
-            if self.max_grad_norm is not None:
-                clip_grad_norm_(self.optimizer.params, self.max_grad_norm)
-            self.optimizer.step()
+            value = self._update(group, counts, total)
             self.step += 1
             self.tokens += total
             self.batch += len(group)
-            losses.append(value / total)
+            losses.append(value)
         return losses
 
     def save(self, path):
@@ -126,9 +170,11 @@ class Trainer:
             tensors[name] = _leaf((len(values),), values)
             return name
 
-        state = dict(version=1, options=self._options(), step=self.step, epoch=self.epoch,
+        state: dict[str, object] = dict(version=1, options=self._options(), step=self.step, epoch=self.epoch,
                      batch=self.batch, tokens=self.tokens, rng=_rng.getstate(),
                      optimizer=_optimizer_record(self.model, self.optimizer, store=store))
+        if self.scaler is not None:
+            state["scaler"] = self.scaler.state_dict()
         save_safetensors(tensors, path, metadata={"hemera.trainer": json.dumps(state, allow_nan=False)})
 
     def load(self, path):
@@ -138,6 +184,9 @@ class Trainer:
         state = json.loads(metadata.get("hemera.trainer", "{}"), object_pairs_hook=unique_keys)
         if (not isinstance(state, dict) or state.get("version") != 1 or state.get("options") != self._options()):
             raise ValueError("Incompatible trainer, schedule or dataset")
+        if ("scaler" in state) != (self.scaler is not None):
+            raise ValueError("Incompatible loss scaler state")
+        restored_scale = GradScaler.from_state_dict(state["scaler"]) if self.scaler is not None else None
         cursor = [state.get(k, -1) for k in ("step", "epoch", "batch", "tokens")]
         if any(type(v) is not int or v < 0 for v in cursor):
             raise ValueError("Invalid training cursor")
@@ -173,5 +222,7 @@ class Trainer:
             raise ValueError("Unexpected checkpoint tensors")
         self.model.load_state_dict(weights)
         self.optimizer.__dict__.update(vars(fresh))
+        if self.scaler is not None and restored_scale is not None:
+            self.scaler.load_state_dict(restored_scale.state_dict())
         _rng.setstate(rng.getstate())
         self.step, self.epoch, self.batch, self.tokens = cursor

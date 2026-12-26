@@ -1,4 +1,4 @@
-# Resident training in Hemera 0.24
+# Resident training in Hemera 0.26
 
 A stream can hold FP32 weights, activations, gradients and optimizer buffers on one device for an entire training loop. Python records the graph and schedules its reverse pass. The tensor values stay on the selected device until you explicitly request a host copy.
 
@@ -83,12 +83,13 @@ The model keeps integer inputs and labels instead of expanding both to one-hot m
 | Addition and subtraction | Matching shapes or a final-axis bias vector. |
 | Multiplication | Matching shapes or a finite scalar. |
 | Decoder | Indexed lookup, weighted RMSNorm, RoPE, SwiGLU, sigmoid, SiLU, exponential and last-axis softmax or log-softmax. |
+| Attention | Rank-two FP32 Q, K and V with optional causal masking. The score tile spans up to 32 query rows and all keys. |
 | Reduction | Sum or mean over the entire tensor. |
 | Loss | Masked token cross entropy, equal-shaped MSE and two-dimensional cross entropy with dense FP32 targets. |
 
-Manual FP16 matrix products still work. Differentiable storage uses FP32. The tape supports first derivatives and uses the [stream scheduler](streams.md) to order reads and writes. Metal uses Blood bindings to MPS and MPSGraph. Python generates WebGPU compute programs for stream operations. Queue metadata, scalar coefficients and graph scheduling remain on the host.
+Set `--precision bfloat16` or `--precision float16` for [rounded projection inputs](precision.md). Manual FP16 matrix products still work. Differentiable storage uses FP32. The tape supports first derivatives and uses the [stream scheduler](streams.md) to order reads and writes. Metal uses Blood bindings to MPS and MPSGraph. Python generates WebGPU compute programs for stream operations. Queue metadata, scalar coefficients and graph scheduling remain on the host.
 
-The regular `mini_gpt.pretrain` command continues to use the host tape, with checkpointing, gradient clipping, token IDs and resumable training. The resident example materializes attention scores and has no checkpoint support. It is intended for small experiments.
+The regular `mini_gpt.pretrain` command continues to use the host tape, with checkpointing, gradient clipping, token IDs and resumable training. The resident example replays query tiles of up to 32 rows and has no checkpoint support. It is intended for small experiments.
 
 ## Native Blood on Metal
 

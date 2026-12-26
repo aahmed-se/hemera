@@ -69,12 +69,15 @@ pub fn Tape.layer_norm(mut t: Tape, x: Tensor, eps: f32 = 0.00001f32) -> Tensor 
 }
 
 /// Inputs end in [sequence, head_width]. Leading batch and head axes broadcast.
+@derive(Copy, Eq)
+pub enum AttentionMode { Auto, Online, Streaming }
+
 pub fn Tape.attention(mut t: Tape, q: Tensor, k: Tensor, v: Tensor, masked: bool = false,
-        padding: Option<Tensor> = .None) -> Tensor needs { Compute } fails { Error } {
+        padding: Option<Tensor> = .None, mode: AttentionMode = AttentionMode.Auto) -> Tensor needs { Compute } fails { Error } {
     let _ = t.dims(v)?
     let mask = match padding { .Some(m) => m, .None => q }
     let _ = t.dims(mask)?
-    let spec = AttentionSpec { value: v.id, padding: mask.id, use_mask: padding is .Some(_), causal: masked }
+    let spec = AttentionSpec { value: v.id, padding: mask.id, use_mask: padding is .Some(_), causal: masked, mode }
     record(mut t, .Attention(spec), q, k, 0, [])?
 }
 

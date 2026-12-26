@@ -289,6 +289,15 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
         if _record.get() and (self.requires_grad or other.requires_grad):
             if min(self.ndim, other.ndim) > 2 and self.shape[:-2] != other.shape[:-2]:
                 raise ValueError("Tracked matmul needs identical batch axes or a shared 2D matrix")
+        if fresh and _mixed.get() and self.dtype == float32:
+            # Record the rounded versions, so the backward products reuse
+            # exactly the operands of the forward while keeping FP32 adjoints.
+            bf = _mixed.get() == "bfloat16"
+            with _mixed.set(False):
+                a = _reverse.apply(self._stream, _reverse.Op.ROUND16, self.shape, (self,), (bf,))
+                b = a if self is other else _reverse.apply(self._stream, _reverse.Op.ROUND16,
+                                                           other.shape, (other,), (bf,))
+                return a._dispatch(b, shape, flags, None, alpha, beta)
         if fresh:
             dest = self._stream._new(shape, float32)
         self._stream._submit("compute", _multiply, (self._slot, other._slot, dest._slot, flags, alpha, beta),

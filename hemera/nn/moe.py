@@ -5,7 +5,7 @@ from collections.abc import Sequence
 
 from ..dtypes import float32
 from ..shapes import ShapeError
-from ..tensor import (Tensor, _record, _GROUPED, _HISTOGRAM, _ROUTED, _TOPK, _op, _shape,
+from ..tensor import (Tensor, _record, _GROUPED, _HISTOGRAM, _ROUTED, _TOPK, _op, _shape, _mixed,
                       autocast, ones, tensor)
 from .modules import Linear, Module
 
@@ -43,6 +43,10 @@ class Routing:
         return tuple(n / total if total else 0. for n in counts)
 
 
+def _precision():
+    return {False: 0, "float16": 1, "bfloat16": 2}[_mixed.get()]
+
+
 def grouped_matmul(x: Tensor, weights: Sequence[Tensor], counts: Sequence[int], *,
                    transpose_right: bool = False) -> Tensor:
     """Multiply successive row groups of x by their own matrices. Counts may include zeros."""
@@ -60,7 +64,7 @@ def grouped_matmul(x: Tensor, weights: Sequence[Tensor], counts: Sequence[int], 
     if inner != x.shape[1]:
         raise ShapeError("Grouped projection input width mismatch")
     right = weights if transpose_right else tuple(w.T for w in weights)
-    return _op(_GROUPED, _shape((x.shape[0], out)), x, *right, axis=counts)
+    return _op(_GROUPED, _shape((x.shape[0], out)), x, *right, axis=(_precision(), *counts))
 
 
 class MoE(Module):
@@ -122,11 +126,11 @@ class MoE(Module):
             log_z = scores[:, :1] - selected_logs[:, :1]
             z = (log_z.square() * active).sum() / total
             aux = balance * cfg.balance_loss + z * cfg.router_z_loss
-            params = [p.weight for e in self.experts for p in (e.gate, e.up, e.down)]
-            routed = _op(_ROUTED, (rows, k, self.width), flat, ids, *params)
-            output = (routed * gates.reshape(rows, k, 1)).sum(1)
-            for shared in self.shared:
-                output = output + shared(flat)
+        params = [p.weight for e in self.experts for p in (e.gate, e.up, e.down)]
+        routed = _op(_ROUTED, (rows, k, self.width), flat, ids, *params, axis=_precision())
+        output = (routed * gates.reshape(rows, k, 1)).sum(1)
+        for shared in self.shared:
+            output = output + shared(flat)
         return output.reshape(x.shape), Routing(ids, gates, counts, balance, z, aux)
 
     def forward[*Batch, D](self, x: Tensor[*Batch, D]) -> Tensor[*Batch, D]:

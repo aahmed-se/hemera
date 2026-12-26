@@ -92,22 +92,26 @@ priv fn group_product(t: Tape, x: Matrix, groups: [RowGroup], grad: [f32], mut d
 }
 
 /// Apply [out, in] matrices to consecutive row groups. Empty groups never run.
-pub fn Tape.grouped_linear(mut t: Tape, x: Tensor, weights: [Tensor], sizes: [u64])
+pub fn Tape.grouped_linear(mut t: Tape, x: Tensor, weights: [Tensor], sizes: [u64], full_precision: bool = false)
         -> Tensor needs { Compute } fails { Error } {
     let (m, k) = t.shape(x)?
     if t.dims(x)?.len() != 2 || weights.len() == 0 || weights.len() != sizes.len() { fail Error.Shape }
     let (n, _inner) = t.shape(weights[0])?
+    let narrow_inputs = !full_precision && matrix_precision(t) != 0
+    let bf = t.bfloat
     let groups: Vec<RowGroup> = []
     let first = 0u64
     for i in 0..sizes.len() {
         if !same(t.dims(weights[i])?, [n, k]) || sizes[i] > m - first { fail Error.Shape }
-        groups.push(RowGroup { weight: weights[i].id, first, rows: sizes[i] })
+        let w = if narrow_inputs && sizes[i] > 0 { t.round16(weights[i], bf)? } else { weights[i] }
+        groups.push(RowGroup { weight: w.id, first, rows: sizes[i] })
         first += sizes[i]
     }
     if first != m { fail Error.Shape }
+    let input = if narrow_inputs { t.round16(x, bf)? } else { x }
     let unused: Vec<Vec<f32>> = []
-    let value = group_product(t, t.nodes[x.id].value, groups, [], mut unused)?
+    let value = group_product(t, t.nodes[input.id].value, groups, [], mut unused)?
     let id = t.groups.len()
     t.groups.push(move groups)
-    append_grouped(mut t, move value, id, x.id)
+    append_grouped(mut t, move value, id, input.id)
 }

@@ -1,0 +1,16 @@
+namespace hemera.precision_demo
+
+/// BF16 projections with a full-precision softmax and adjoints.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.Reference, std.sys.SystemStdio } {
+        let t = hemera.Tape.tiled()
+        t.set_precision(hemera.Precision.BFloat16)
+        let x = t.full([97, 8], 0.1234f32)?
+        let w = t.full([8, 8], 0.2345f32)?
+        let q = t.matmul(x, w)?
+        let out = t.attention(q, q, q, true, .None, hemera.AttentionMode.Online)?
+        let loss = t.mean(out)?
+        t.backward(loss)?
+        std.sys.Stdio.eprintln("Loss  ${t.item(loss)?}   first weight gradient  ${t.grad(w)?[0]}")
+    }
+}

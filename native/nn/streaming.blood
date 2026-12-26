@@ -4,7 +4,7 @@ namespace hemera
 // refer to earlier tape nodes, so replay preserves shared inputs.
 @derive(Copy, Eq)
 priv struct AttentionSpec {
-    value: u64, padding: u64, use_mask: bool, causal: bool
+    value: u64, padding: u64, use_mask: bool, causal: bool, mode: AttentionMode = AttentionMode.Auto
 }
 
 priv struct AttentionPlan {
@@ -102,6 +102,14 @@ priv fn attention_pass(q: Matrix, k: Matrix, v: Matrix, mask: Matrix, spec: Atte
     // Each tile must fit the element cap. Causal prefill only reads K/V
     // rows up to the last live query, even if a cache reserves more space.
     let tile_keys = if spec.causal && p.queries < p.keys { p.queries } else { p.keys }
+    let online = spec.mode == AttentionMode.Online ||
+        (spec.mode == AttentionMode.Auto && blocked && tile_keys >= 256 && p.queries >= 16)
+    if online && p.width <= MAX_ITEMS / 64 && p.features <= MAX_ITEMS / 64 &&
+            finite_block(q.data) && finite_block(k.data) && finite_block(v.data) && finite_block(grad) {
+        online_attention(q, k, v, mask, spec, p, batches, visible, saved, grad,
+            mut out.view_of_mut(), mut dk.view_of_mut(), mut dv.view_of_mut())?
+        return (move out, move dk, move dv)
+    }
     if blocked && tile_keys <= visible && tile_keys <= MAX_ITEMS / 32 && !spec.use_mask &&
             p.queries >= 16 && tile_keys >= 16 && p.width >= 8 && p.features >= 8 &&
             finite_block(q.data) && finite_block(k.data) && finite_block(v.data) && finite_block(grad) {

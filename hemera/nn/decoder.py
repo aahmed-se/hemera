@@ -32,15 +32,20 @@ class DecoderConfig:
     dropout: float = 0.0
     tie_embeddings: bool = True
     moe: MoEConfig | None = None
+    attention: str = "auto"
 
     def to_dict(self):
         """Keep the original dense checkpoint schema."""
         data = asdict(self)
         if self.moe is None:
             del data["moe"]
+        if self.attention == "auto":
+            del data["attention"]
         return data
 
     def __post_init__(self):
+        if self.attention not in ("auto", "streaming", "online"):
+            raise ValueError("Expected auto, streaming or online decoder attention")
         if isinstance(self.moe, dict):
             object.__setattr__(self, "moe", MoEConfig(**self.moe))
         if self.moe is not None and not isinstance(self.moe, MoEConfig):
@@ -164,7 +169,8 @@ class GroupedQueryAttention(Module):
         q = rotary_embedding(split(self.q, cfg.heads // heads), cfg.rope_base)
         k = rotary_embedding(split(self.k, 1), cfg.rope_base)
         v = split(self.v, 1)
-        attended = scaled_dot_product_attention(q, k, v, is_causal=True, key_padding_mask=key_padding_mask)
+        attended = scaled_dot_product_attention(q, k, v, is_causal=True, key_padding_mask=key_padding_mask,
+                                                implementation=cfg.attention)
         merged = attended.reshape(batch, cfg.heads, steps, d).transpose(1, 2)
         return self.out(merged.reshape(batch, steps, width))
 
@@ -210,7 +216,7 @@ class CausalLM(Module):
 
     def _decoder_parameters(self):
         """Lower the built-in tied decoder only. Custom modules keep their own forward."""
-        if self.config.moe is not None or self.head is not None or _mixed.get() or get_backend() not in ("reference", "parallel", "accelerate"):
+        if self.config.moe is not None or self.head is not None or get_backend() not in ("reference", "parallel", "accelerate"):
             return None
         return self._stock_parameters()
 
@@ -271,6 +277,9 @@ class CausalLM(Module):
         p = cfg.dropout if self.training else 0.0
         bits = int.from_bytes(struct.pack("<f", p), "little")
         seeds = tuple(_rng.getrandbits(64) for _ in range(2 * cfg.layers)) if p else (0,) * (2 * cfg.layers)
+        precision = {False: 0, "float16": 1, "bfloat16": 2}[_mixed.get()]
+        bits |= precision << 32
+        bits |= {"auto": 0, "online": 1, "streaming": 2}[cfg.attention] << 34
         code = _CHECKPOINT_DECODER if self.training and self.checkpoint_blocks else _DECODER
         return _op(code, _shape((*ids.shape, cfg.vocab_size)), ids, *params,
                    axis=(cfg.heads, cfg.kv_heads, cfg.rope_base, bits, *seeds))
@@ -285,7 +294,7 @@ class CausalLM(Module):
             if logits is not None:
                 return logits
         if self.training and self.checkpoint_blocks:
-            raise ValueError("Checkpointing requires the built-in tied FP32 CPU decoder without a padding mask")
+            raise ValueError("Checkpointing requires the built-in tied CPU decoder without a padding mask")
         return self._blocks(ids, key_padding_mask)
 
     def _blocks(self, ids, key_padding_mask, routing=None, valid=None):
@@ -367,7 +376,7 @@ class CausalLM(Module):
         try:
             self.eval()
             with no_grad():
-                if (temperature == 0 and 0 < steps <= _LIMIT and _stock(self, CausalLM)
+                if (not _mixed.get() and self.config.attention == "auto" and temperature == 0 and 0 < steps <= _LIMIT and _stock(self, CausalLM)
                         and (eos_id is None or type(eos_id) is int)):
                     params = self._decoder_parameters()
                     if params is not None:

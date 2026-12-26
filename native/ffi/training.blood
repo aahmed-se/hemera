@@ -2,11 +2,12 @@ namespace hemera
 
 @export("hm_decoder_memory")
 pub fn decoder_memory(dims: [u64], mut out: [u64]) -> i32 {
-    if dims.len() != 10 || out.len() != 6 || dims[9] > 1 { return 1 }
+    if dims.len() != 11 || out.len() != 6 || dims[9] > 1 || dims[10] > 2 { return 1 }
     try {
         let cfg = DecoderConfig { vocab_size: dims[0], context_length: dims[1],
             width: dims[2], layers: dims[3], heads: dims[4], kv_heads: dims[5], hidden: dims[6] }
-        let m = cfg.memory_plan(dims[7], dims[8], dims[9] == 1)?
+        let mode = match dims[10] { 1 => AttentionMode.Online, 2 => AttentionMode.Streaming, _ => AttentionMode.Auto }
+        let m = cfg.memory_plan(dims[7], dims[8], dims[9] == 1, mode)?
         out[0] = m.weights
         out[1] = m.inputs
         out[2] = m.activations

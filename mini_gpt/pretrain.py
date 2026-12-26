@@ -21,6 +21,7 @@ class RunPlan:
     tokenizer_sha256: str
     optimizer: str = "adamw"
     muon_lr: float = 0.02
+    precision: str = "float32"
 
 
 def decoder(vocab_size: int, preset: str):
@@ -40,10 +41,10 @@ def documents(text, arrow, column):
             yield from lines
 
 
-def preflight(args, cfg, batch_size, accumulation, checkpoint_blocks, optimizer):
+def preflight(args, cfg, batch_size, accumulation, checkpoint_blocks, optimizer, precision):
     budget = None if args.memory_mib is None else args.memory_mib * 2**20
     hardware = hm.Hardware(args.backend, host_bytes=budget, host_reserve_bytes=args.reserve_mib * 2**20)
-    estimate = hm.plan(cfg, optimizer=optimizer, device=hardware, batch_size=batch_size,
+    estimate = hm.plan(cfg, optimizer=optimizer, precision=precision, device=hardware, batch_size=batch_size,
                        accumulation_steps=accumulation, checkpoint_blocks=checkpoint_blocks)
     if args.plan_only or budget is not None:
         print(estimate.memory_report(), flush=True)
@@ -63,12 +64,12 @@ def prepare(args):
         raise ValueError("Choose a vocabulary size from 256 to 8192")
     tokenizer = hm.BPETokenizer.train(documents(args.text, args.arrow, args.column),
                                       vocab_size=args.vocab_size, max_bytes=65536)
-    cfg = decoder(tokenizer.vocab_size, args.preset)
+    cfg = replace(decoder(tokenizer.vocab_size, args.preset), attention=args.attention)
     if args.preset == "moe":
         moe = hm.nn.MoEConfig(experts=args.experts, top_k=args.top_k, shared_experts=args.shared_experts,
                               balance_loss=args.balance_loss, router_z_loss=args.router_z_loss)
         cfg = replace(cfg, hidden=args.expert_hidden, moe=moe)
-    preflight(args, cfg, args.batch_size, args.accumulate, args.checkpoint_blocks, args.optimizer)
+    preflight(args, cfg, args.batch_size, args.accumulate, args.checkpoint_blocks, args.optimizer, args.precision)
     if args.plan_only:
         return None
     path.mkdir(parents=True, exist_ok=True)
@@ -77,7 +78,7 @@ def prepare(args):
     tokenizer.save(path / "tokenizer.json")
     digest = hashlib.sha256((path / "tokenizer.json").read_bytes()).hexdigest()
     plan = RunPlan(cfg.to_dict(), args.batch_size, args.accumulate, asdict(schedule),
-                   args.pack, args.checkpoint_blocks, digest, args.optimizer, args.muon_lr)
+                   args.pack, args.checkpoint_blocks, digest, args.optimizer, args.muon_lr, args.precision)
     (path / "plan.json").write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
     return plan
 
@@ -89,7 +90,7 @@ def train(args):
         if hashlib.sha256((root / "tokenizer.json").read_bytes()).hexdigest() != plan.tokenizer_sha256:
             raise ValueError("Tokenizer differs from the saved run plan")
         preflight(args, hm.nn.DecoderConfig(**plan.config), plan.batch_size, plan.accumulation,
-                  plan.checkpoint_blocks, plan.optimizer)
+                  plan.checkpoint_blocks, plan.optimizer, plan.precision)
         if args.plan_only:
             return
     else:
@@ -110,12 +111,12 @@ def train(args):
     else:
         raise ValueError("Invalid optimizer in training plan")
     trainer = hm.Trainer(model, optimizer, dataset, schedule=schedule,
-                         accumulation_steps=plan.accumulation)
+                         accumulation_steps=plan.accumulation, precision=plan.precision)
     checkpoint = root / "trainer.safetensors"
     if args.resume:
         trainer.load(checkpoint)
     print(f"{sum(p.numel() for p in model.parameters()):,} parameters, {dataset.token_count:,} cached IDs, "
-          f"{hm.get_backend()} CPU, {type(optimizer).__name__}", flush=True)
+          f"{hm.get_backend()} CPU, {type(optimizer).__name__}, {plan.precision}, {cfg.attention} attention", flush=True)
     if cfg.moe is not None:
         print(f"Top-{cfg.moe.top_k} of {cfg.moe.experts} routed experts, {cfg.moe.shared_experts} shared, "
               f"{trainer.memory_plan().active_parameter_count:,} active parameters per token")
@@ -127,6 +128,8 @@ def train(args):
         rates = f"LR {optimizer.lr:.6g}"
         if isinstance(optimizer, hm.optim.MuonWithAdamW):
             rates = f"AdamW {rates}   Muon LR {optimizer.muon.lr:.6g}"
+        if trainer.scaler is not None:
+            rates += f"   Loss scale {trainer.scaler.scale:g}   Retries {trainer.scaler.overflows}"
         print(f"Update {trainer.step}   Targets {trainer.tokens:,}   {rates}   "
               f"Mean update loss {sum(losses) / chunk:.5f}", flush=True)
         remaining -= chunk
@@ -169,6 +172,8 @@ def main(argv=None):
     init.add_argument("--batch-size", type=int)
     init.add_argument("--accumulate", type=int)
     init.add_argument("--lr", type=float)
+    init.add_argument("--precision", choices=("float32", "float16", "bfloat16"))
+    init.add_argument("--attention", choices=("auto", "streaming", "online"))
     init.add_argument("--optimizer", choices=("adamw", "muon"), help="Use AdamW or hybrid Muon with AdamW")
     init.add_argument("--muon-lr", type=float, help="Peak rate for hidden matrices with --optimizer muon")
     init.add_argument("--total-steps", type=int, help="Length of warmup and cosine decay together")
@@ -184,7 +189,7 @@ def main(argv=None):
                            balance_loss=0.01, router_z_loss=0.001)
     if args.preset != "moe" and any(getattr(args, key) is not None for key in expert_defaults):
         p.error("Expert settings require a new run with --preset moe")
-    defaults = dict(**expert_defaults, text=TRAIN, arrow=None, column="text", preset="mini", vocab_size=320,
+    defaults = dict(**expert_defaults, precision="float32", attention="auto", text=TRAIN, arrow=None, column="text", preset="mini", vocab_size=320,
                     batch_size=1 if args.preset == "10m" else 2, accumulate=1,
                     lr=0.0003 if args.preset == "10m" else 0.003, optimizer="adamw", muon_lr=0.02,
                     total_steps=500, warmup=5, pack=False, checkpoint_blocks=False)

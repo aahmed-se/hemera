@@ -10,7 +10,7 @@ pub struct DecoderMemory {
 
 /// Estimate the native training working set without constructing weights.
 pub fn DecoderConfig.memory_plan(cfg: DecoderConfig, batch: u64, steps: u64,
-        checkpoint_blocks: bool = false) -> DecoderMemory fails { Error } {
+        checkpoint_blocks: bool = false, mode: AttentionMode = AttentionMode.Auto) -> DecoderMemory fails { Error } {
     validate_decoder(cfg)?
     if steps > cfg.context_length { fail Error.Shape }
     let n = size(batch, steps)?
@@ -31,7 +31,13 @@ pub fn DecoderConfig.memory_plan(cfg: DecoderConfig, batch: u64, steps: u64,
     let activations = steps * head + 2 * x + cfg.layers * saved
     // Budget the larger of a tiled attention backward and a projection
     // backward. The latter clones dY and flattens a copy of the input.
-    let attention = if steps >= 16 && head >= 8 && steps <= MAX_ITEMS / 32 {
+    let online = mode == AttentionMode.Online || (mode == AttentionMode.Auto && steps >= 256)
+    let attention = if online && head <= MAX_ITEMS / 64 {
+        let m = if steps < 32 { steps } else { 32u64 }
+        let n = if steps < 64 { steps } else { 64u64 }
+        // Scores and adjoints, query and KV panels, gradient blocks and row statistics.
+        2 * m * n + (3 * m + 4 * n) * head + 4 * m + n
+    } else if steps >= 16 && head >= 8 && steps <= MAX_ITEMS / 32 {
         steps * (1 + 3 * head + 64) + 96 * head
     } else { steps }
     let largest = if logits > h { logits } else { h }

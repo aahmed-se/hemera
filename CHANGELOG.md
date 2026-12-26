@@ -2,6 +2,8 @@
 
 | Version | Main additions |
 |---|---|
+| 0.26 (development) | [Online attention](docs/precision.md) with bounded CPU score tiles, replayed gradients, resident query tiling and memory estimates |
+| 0.25 (development) | [Mixed-precision training](docs/precision.md) for FP16 and BF16 projections, FP32 optimizer state, loss scaling, overflow retries and resumable training |
 | 0.24 (development) | [Grouped matrix products](docs/moe.md) with variable row counts, CPU spans, Metal and WebGPU batches, reverse-mode gradients and paired benchmarks |
 | 0.23 (development) | [Mixture of Experts](docs/moe.md) with top-k routing, shared experts, auxiliary losses, expert counts and resumable mini-MoE training |
 | 0.22 (development) | [Muon and hybrid Muon with AdamW](docs/muon.md), resident matrix updates, optimizer memory estimates, exact training resume and a paired mini-GPT benchmark |

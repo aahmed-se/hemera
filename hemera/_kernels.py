@@ -32,11 +32,21 @@ class Op(IntEnum):
     NLL = 18
     NLL_BACK = 19
     MUON = 20   # Metal computes the whole direction as one graph.
+    CAUSAL = 22
+    ROUND16 = 23
     UNIT = 21   # CPU and WebGPU use existing stream products after normalization.
 
 
 def _reference(op, rows, cols, x, p):
     match op:
+        case Op.CAUSAL:
+            data = x[0]._read()[:]
+            for i in range(rows):
+                for j in range(int(p[0]) + i + 1, cols):
+                    data[i * cols + j] = float("-inf")
+            return _leaf(x[0].shape, data)
+        case Op.ROUND16:
+            return x[0].to("bfloat16" if p[0] else "float16").to("float32")
         case Op.UNIT:
             data = x[0]._read()
             denom = max(sqrt(_native.norm2(data)), p[0])
@@ -145,6 +155,19 @@ def _body(op):
     }
     if op in expressions:
         return f"dst[i] = {expressions[op]};"
+    if op == Op.CAUSAL:
+        return "dst[i] = select(-3.40282346e38, x[i], i % p.cols <= u32(p.a) + i / p.cols);"
+    if op == Op.ROUND16:
+        return """
+        if (p.a == 0.0) {
+            dst[i] = unpack2x16float(pack2x16float(vec2<f32>(x[i], 0.0))).x;
+        } else {
+            let bits = bitcast<u32>(x[i]);
+            let rounded = bits + 32767u + ((bits >> 16u) & 1u);
+            dst[i] = select(bitcast<f32>(rounded & 0xffff0000u), x[i],
+                            (bits & 0x7f800000u) == 0x7f800000u);
+        }
+        """
     if op == Op.GATHER:
         return "dst[i] = x[u32(y[i / p.cols]) * p.cols + i % p.cols];"
     if op == Op.SCATTER:

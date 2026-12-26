@@ -129,7 +129,7 @@ pub fn Tape.moe(mut t: Tape, x: Tensor, router: Tensor, weights: [Tensor],
     let total = 0.0f32
     for flag in t.values(active)? { total += flag }
     if total == 0.0f32 { total = 1.0f32 }
-    let logits = t.grouped_linear(x, [router], [rows])?
+    let logits = t.grouped_linear(x, [router], [rows], true)?
     let ids = t.topk_ids(logits, k)?
     let counts = t.route_counts(ids, active, n)?
     let offsets = Vec.filled(rows, 0.0f32)

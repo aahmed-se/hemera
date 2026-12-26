@@ -267,14 +267,16 @@ def _run(root, backward=False, seed=None, only=None):
                 plan.extend(indices[p] for p in parents[1:])
                 plan.extend(node.axis[4:])
             elif node.op == _GROUPED:
-                plan.extend((_GROUPED, src, len(parents) - 1, *(indices[p] for p in parents[1:]), *node.axis))
+                plan.extend((_GROUPED, src, len(parents) - 1, node.axis[0],
+                             *(indices[p] for p in parents[1:]), *node.axis[1:]))
             elif node.op == _ROUTED:
-                plan.extend((_ROUTED, src, len(parents) - 2, *(indices[p] for p in parents[1:])))
+                plan.extend((_ROUTED, src, len(parents) - 2, node.axis, *(indices[p] for p in parents[1:])))
             elif node.op == _HISTOGRAM:
                 plan.extend((_HISTOGRAM, src, indices[parents[1]], node.axis))
             elif node.op == _ATTENTION:
                 refs = [indices[p] for p in node.parents]
-                plan.extend((_ATTENTION, *refs[:3], refs[3] + 1 if len(refs) == 4 else 0, node.axis))
+                code, causal = node.axis
+                plan.extend((code, *refs[:3], refs[3] + 1 if len(refs) == 4 else 0, causal))
             elif node.op == _RESHAPE:
                 plan.extend((_RESHAPE, src, len(node.shape), *node.shape))
             elif node.op in (_UNFOLD, _MAXPOOL, _AVGPOOL, _SWAP, _SLICE):

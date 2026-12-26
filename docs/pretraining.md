@@ -1,6 +1,8 @@
 # Indexed language model training
 
-Use the 0.24 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+Use the 0.26 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+
+Choose [mixed precision and online attention](precision.md) with `--precision bfloat16 --attention online`. FP16 training uses automatic loss scaling. Resume restores these settings from the run.
 
 Try `--preset moe` for a [sparse decoder with two of four experts per token](moe.md). The MoE preset supports training snapshots and resume. Activation replay with `--checkpoint-blocks` requires a dense decoder.
 
@@ -59,6 +61,6 @@ Trainer snapshots use Safetensors with binary optimizer slots and JSON metadata 
 
 Use `hm.backend("parallel")` to distribute large matrix products across Blood's OS thread pool. The parallel path targets a two-dimensional right operand, at least 16 rows, columns divisible by eight and at least 1,048,576 multiply-accumulate operations per matrix. Smaller or irregular products keep the reference path. In Blood, use `provide { std.tasks.PoolTasks, hemera.Parallel }`.
 
-`checkpoint_blocks=True` discards internal activations after each decoder block, then replays that block with its original dropout seeds during backward. This requires the built-in FP32 tied CPU decoder without a padding mask. Right-padded ignored targets work normally. Native callers can pass `checkpoint_blocks` to `BoundLM.forward`. Recomputing activations costs time and may have little effect on peak process memory when other allocations dominate.
+`checkpoint_blocks=True` discards internal activations after each decoder block, then replays that block with its original dropout seeds during backward. This requires the built-in tied dense CPU decoder without a key padding mask. FP32, FP16 and BF16 projection inputs are supported. Right-padded ignored targets work normally. Native callers can pass `checkpoint_blocks` to `BoundLM.forward`. Recomputing activations costs time and may have little effect on peak process memory when other allocations dominate.
 
 A per-thread pool retains at most one idle packed gradient array of up to 64 MiB. Inspect `workspace_allocated_bytes` and `workspace_reused_bytes` in `hm.profile_storage()`. Release the current thread's idle buffer with `hm.clear_workspace()`. Leaf gradients and returned tensors are independent of this scratch space.

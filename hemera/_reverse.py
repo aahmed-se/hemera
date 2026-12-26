@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from ._kernels import Op, dispatch
 from .devices import METAL, DeviceError, require_same_device
 from .dtypes import float32, int32
-from .tensor import _record, _shape, no_grad
+from .tensor import _mixed, _record, _shape, no_grad
 
 if TYPE_CHECKING:
     from .streams import StreamTensor
@@ -118,6 +118,11 @@ def _edges(y, g):
     a, *rest = node.parents
     s = y._stream
     match node.op:
+        case Op.ROUND16:
+            yield a, g
+        case "attention":
+            from ._stream_attention import gradients
+            yield from gradients(y, g)
         case "matmul":
             b, = rest
             ta, tb = node.params
@@ -200,7 +205,7 @@ def backward(root, gradient):
     if not root.requires_grad:
         raise RuntimeError("Expected a gradient-tracked stream output")
     order = _order(root)
-    with no_grad():
+    with no_grad(), _mixed.set(False):
         if gradient is None:
             if root.numel() != 1:
                 raise ValueError("Supply a matching stream gradient for a non-scalar output")
@@ -246,7 +251,7 @@ def _updates(optimizer):
             t.grad._check_live()
             active.append(t)
     updates = []
-    with no_grad():
+    with no_grad(), _mixed.set(False):
         for t in active:
             if isinstance(optimizer, Muon):
                 value, state = _muon(t, optimizer)

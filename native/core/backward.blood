@@ -27,29 +27,31 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
         let g = Matrix { dims: node.value.dims.clone(), data: grad.clone() }
         // y = a @ b.T. FP32 reuses the same weight for dA. Mixed adjoints
         // keep the upstream gradient in FP32, even when b was uploaded as FP16.
-        let left = if node.axis == 1 {
-            Compute.gemm(g, rounded(b)?, Gemm { ta: false, tb: false, half: false })?
+        let left = if node.axis != 0 {
+            Compute.gemm(g, round_matrix(b, node.axis == 2)?, Gemm { ta: false, tb: false, half: false })?
         } else { cached_projection(g, b, handle, false, false)? }
         // One shared projection has a single weight gradient. Flatten
         // the token axes before the reduction to avoid batch copies of dW.
-        let right = if handle == 0 && a.dims.len() > 2 && node.axis == 0 {
+        let right = if handle == 0 && a.dims.len() > 2 {
             let rows = a.data.len() / b.dims[1]
             g.dims = [rows, b.dims[0]]
-            let flat = Matrix { dims: [rows, b.dims[1]], data: a.data.clone() }
+            let flat = if node.axis == 0 { Matrix { dims: [rows, b.dims[1]], data: a.data.clone() } }
+                else { round_matrix(a, node.axis == 2)? }
+            flat.dims = [rows, b.dims[1]]
             Compute.gemm(g, flat, Gemm { ta: true })?
-        } else if node.axis == 1 {
-            Compute.gemm(g, rounded(a)?, Gemm { ta: true, tb: false, half: false })?
+        } else if node.axis != 0 {
+            Compute.gemm(g, round_matrix(a, node.axis == 2)?, Gemm { ta: true, tb: false, half: false })?
         } else { Compute.gemm(g, a, Gemm { ta: true, tb: false, half: false })? }
         return (sum_to(move left, a), sum_to(move right, b))
     }
     if node.op == Op.Matmul {
         let g = Matrix { dims: node.value.dims.clone(), data: grad.clone() }
         // Recreate only the rounded operand needed by each FP32 adjoint.
-        let left = if node.axis == 1 {
-            Compute.gemm(g, rounded(b)?, Gemm { ta: false, tb: true, half: false })?
+        let left = if node.axis != 0 {
+            Compute.gemm(g, round_matrix(b, node.axis == 2)?, Gemm { ta: false, tb: true, half: false })?
         } else { Compute.gemm(g, b, Gemm { ta: false, tb: true, half: false })? }
-        let right = if node.axis == 1 {
-            Compute.gemm(rounded(a)?, g, Gemm { ta: true, tb: false, half: false })?
+        let right = if node.axis != 0 {
+            Compute.gemm(round_matrix(a, node.axis == 2)?, g, Gemm { ta: true, tb: false, half: false })?
         } else { Compute.gemm(a, g, Gemm { ta: true, tb: false, half: false })? }
         return (sum_to(move left, a), sum_to(move right, b))
     }

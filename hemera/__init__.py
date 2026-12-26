@@ -20,16 +20,17 @@ from .streaming import StreamingDataset
 from .tokens import TokenDataset, prepare_tokens
 from .safetensors import load_safetensors, save_safetensors, safetensors_metadata
 from .checkpoint import save, load, save_checkpoint, load_checkpoint
+from .amp import GradScaler
 from .trainer import Trainer, LRSchedule
 from .planning import Hardware, TrainingPlan, plan
 from .streams import Stream, StreamTensor, StreamStats, Event
 
-__version__ = "0.24.0.dev0"
+__version__ = "0.26.0.dev0"
 __all__ = ["load_safetensors", "save_safetensors", "safetensors_metadata",
            "DType", "float32", "float16", "bfloat16", "int32", "int64", "uint8", "bool",
            "from_buffer", "from_numpy", "from_dlpack", "profile_storage", "clear_workspace", "Tensor", "Shape", "ShapeError", "check_shapes", "tensor", "ones", "zeros", "randn", "backend", "get_backend",
            "available_backends", "manual_seed", "no_grad", "autocast", "autograd", "gradcheck", "nn", "optim", "metal", "distributed", "webgpu",
            "BPETokenizer", "arrow", "StreamingDataset", "TokenDataset", "prepare_tokens", "ByteTokenizer", "ByteCorpus", "TensorDataset", "DataLoader", "save", "load", "save_checkpoint", "load_checkpoint",
-           "Trainer", "LRSchedule", "Hardware", "TrainingPlan", "plan",
+           "GradScaler", "Trainer", "LRSchedule", "Hardware", "TrainingPlan", "plan",
            "Device", "DeviceError", "DeviceTensor", "require_same_device", "upload",
            "Stream", "StreamTensor", "StreamStats", "Event"]

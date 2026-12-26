@@ -53,16 +53,22 @@ def _attention_weights(q, k, is_causal, key_padding_mask=None):
 
 
 def scaled_dot_product_attention(query, key, value, *, is_causal=False, key_padding_mask=None,
-                                 implementation="streaming"):
-    """Stream bounded blocks of score rows, or use 'dense' for comparison."""
+                                 implementation="auto"):
+    """Auto-select a bounded implementation or request online, streaming or dense."""
+    from ..streams import StreamTensor
+    if any(isinstance(x, StreamTensor) for x in (query, key, value)):
+        from .._stream_attention import attention
+        if implementation not in ("auto", "streaming") or key_padding_mask is not None:
+            raise ValueError("Streams support auto or streaming attention without a padding mask")
+        return attention(query, key, value, is_causal)
     if min(query.ndim, key.ndim, value.ndim) < 2:
         raise ValueError("Expected query, key and value sequences")
     if query.shape[-1] != key.shape[-1] or key.shape[-2] != value.shape[-2]:
         raise ValueError("Attention requires matching Q/K widths and K/V sequence lengths")
     if implementation == "dense":
         return _attention_weights(query, key, is_causal, key_padding_mask) @ value
-    if implementation != "streaming":
-        raise ValueError("Expected streaming or dense attention")
+    if implementation not in ("auto", "streaming", "online"):
+        raise ValueError("Expected auto, streaming, online or dense attention")
     batch = _broadcast(_broadcast(query.shape[:-2], key.shape[:-2]), value.shape[:-2])
     shape = _shape((*batch, query.shape[-2], value.shape[-1]))
     operands = [query, key, value]
@@ -71,7 +77,8 @@ def scaled_dot_product_attention(query, key, value, *, is_causal=False, key_padd
         if not batch or mask.requires_grad or mask.shape != (batch[0], key.shape[-2]):
             raise ValueError("Expected an untracked [batch, keys] padding mask")
         operands.append(mask)
-    return _op(_ATTENTION, shape, *operands, axis=int(bool(is_causal)))
+    code = {"auto": _ATTENTION, "online": 44, "streaming": 45}[implementation]
+    return _op(_ATTENTION, shape, *operands, axis=(code, int(bool(is_causal))))
 
 
 class MultiheadAttention(Module):

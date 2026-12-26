@@ -79,7 +79,7 @@ priv fn next_id(t: Tape, cfg: DecoderConfig, params: [Tensor], tokens: [f32], st
 
 priv fn greedy_tokens(t: Tape, cfg: DecoderConfig, params: [Tensor], prompt: [f32], steps: u64,
         eos: u64) -> Vec<u64> needs { Compute } fails { Error } {
-    if prompt.len() == 0 || steps > MAX_ITEMS || t.mixed { fail Error.Shape }
+    if prompt.len() == 0 || steps > MAX_ITEMS || t.mixed || t.bfloat { fail Error.Shape }
     let tokens: Vec<f32> = []
     for id in prompt {
         if !id.is_finite() || id < 0.0f32 || id >= cfg.vocab_size.to_f32() || std.f32.floor(id) != id {

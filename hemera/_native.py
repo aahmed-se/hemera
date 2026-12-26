@@ -76,7 +76,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 5:
+if _call(_lib.hm_abi) != 6:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -114,7 +114,8 @@ def arrow_text(name, data, offsets):
 
 def decoder_memory(cfg, batch, steps, checkpoint):
     dims = array("Q", [cfg.vocab_size, cfg.context_length, cfg.width, cfg.layers, cfg.heads,
-                       cfg.kv_heads, cfg.hidden, batch, steps, checkpoint])
+                       cfg.kv_heads, cfg.hidden, batch, steps, checkpoint,
+                       {"auto": 0, "online": 1, "streaming": 2}[cfg.attention]])
     out = array("Q", [0]) * 6
     _checked(_lib.hm_decoder_memory, *_slice(dims), *_slice(out))
     return out

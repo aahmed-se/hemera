@@ -87,13 +87,17 @@ class Plans(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Logits"):
             hm.plan(cfg, batch_size=5)
         hm.plan(cfg, batch_size=8, sequence_length=1)
-        for options in (dict(device="nvidia"), dict(precision="float16")):
+        for dtype in (hm.float16, hm.bfloat16):
+            # The fused CPU decoder flattens token axes before computing dW.
+            mixed = hm.plan(cfg, batch_size=8, sequence_length=1, precision=dtype, checkpoint_blocks=True)
+            self.assertEqual(mixed.parameter_count, 10_367_680)
+            self.assertGreater(mixed.replay_bytes, 0)
             with self.assertRaisesRegex(ValueError, "weight gradient"):
-                hm.plan(cfg, batch_size=8, sequence_length=1, **options)
+                hm.plan(cfg, batch_size=8, sequence_length=1, precision=dtype, device="nvidia")
         for invalid in (dict(sequence_length=6), dict(sequence_length=0), dict(batch_size=True),
                         dict(accumulation_steps=-1), dict(precision="int32"), dict(device="cuda"),
                         dict(checkpoint_blocks=True, device="metal"),
-                        dict(checkpoint_blocks=True, precision=hm.bfloat16)):
+                        dict(checkpoint_blocks=True, precision=hm.bfloat16, device="webgpu")):
             with self.assertRaises(ValueError):
                 hm.plan(CFG, **invalid)
         with self.assertRaises(ValueError):

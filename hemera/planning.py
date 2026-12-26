@@ -82,6 +82,7 @@ class TrainingPlan:
     largest_buffer_bytes: int
     upload_bytes: int
     readback_bytes: int
+    attention_score_bytes: int
     inactive_expert_bytes: int = 0
 
     @property
@@ -151,6 +152,7 @@ class TrainingPlan:
                  f"scratch {mib(self.scratch_bytes)}",
                  f"Activations {mib(self.activation_bytes)}, replay {mib(self.replay_bytes)}, "
                  f"logits and adjoint {mib(2 * self.logits_bytes)}",
+                 f"Peak attention score buffers {self.attention_score_bytes:,} bytes included in scratch",
                  f"Estimated host peak {mib(self.host_peak_bytes)} for tensor storage"]
         if self.hardware.host_reserve_bytes:
             lines.append(f"Additional host reserve {mib(self.hardware.host_reserve_bytes)}")
@@ -314,9 +316,9 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | Muon
         checkpoint_blocks = getattr(model, "checkpoint_blocks", False)
     if type(checkpoint_blocks) is not bool or type(cfg.tie_embeddings) is not bool:
         raise TypeError("Expected boolean checkpoint_blocks and tie_embeddings")
-    fused = not gpu and dtype == float32 and cfg.tie_embeddings and cfg.moe is None
+    fused = not gpu and cfg.tie_embeddings and cfg.moe is None
     if checkpoint_blocks and not fused:
-        raise ValueError("Checkpointing requires the built-in tied FP32 CPU decoder")
+        raise ValueError("Checkpointing requires the built-in tied CPU decoder")
     if max(cfg.context_length, cfg.layers, cfg.width, cfg.hidden, cfg.vocab_size, batch_size) >= 2**64:
         raise ValueError("Decoder dimensions must fit uint64")
     tokens = batch_size * steps
@@ -336,7 +338,7 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | Muon
         inactive = expert * (moe.experts - moe.top_k)
         weights += expert * (moe.experts + moe.shared_experts - 1) + 4 * cfg.layers * cfg.width * moe.experts
     slots = _optimizer_bytes(model, optimizer, weights)
-    batched = gpu or dtype != float32
+    batched = gpu or (not fused and dtype != float32)
     largest_weight = max(src * dst for _, src, dst in _projections(cfg, routed=False))
     if batched and batch_size * largest_weight > _LIMIT:
         raise ValueError(f"Batched weight gradient exceeds {_LIMIT:,} elements, reduce batch_size")
@@ -345,13 +347,34 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | Muon
         extra, activations = _expanded_tape(cfg, tokens, steps, dtype, gpu)
     # Keep temporary projection gradients and a live activation adjoint.
     scratch += 4 * (tokens * max(cfg.width, cfg.hidden) + largest_weight * (batch_size if batched else 1))
+    if fused and dtype != float32:
+        # Extra live rounded operands for one projection at a time.
+        scratch += 4 * max(tokens * src + src * dst for _, src, dst in _projections(cfg))
     scratch += _muon_workspace(cfg, optimizer)
     cached, workspace, largest, sent, received = (
         _gpu_buffers(cfg, batch_size, tokens, dtype, accumulation_steps, hw.device) if gpu else (0,) * 5)
+    head = cfg.width // cfg.heads
+    online = (cfg.attention == "online" or (not gpu and cfg.attention == "auto" and steps >= 256))
+    if online and head <= _LIMIT // 64:
+        q, k = min(steps, 32), min(steps, 64)
+        score_bytes = 2 * q * k * 4
+        if gpu:
+            # Host tape sends each product to the selected GPU. Budget all
+            # tiles even when the triangular mask omits future keys.
+            tiles = ((steps + q - 1) // q) * ((steps + k - 1) // k)
+            calls = batch_size * cfg.heads * cfg.layers * accumulation_steps * tiles
+            workspace = max(workspace, 4 * (q * k + (q + k) * head))
+            largest = max(largest, 4 * max(q * k, q * head, k * head))
+            # Three QK products, PV, dV, dP, dQ and dK.
+            sent += 4 * calls * (4 * q * k + 6 * (q + k) * head)
+            received += 4 * calls * (4 * q * k + 2 * (q + k) * head)
+    elif not gpu and steps >= 16 and head >= 8 and steps <= _LIMIT // 32:
+        score_bytes = 2 * min(32, steps) * steps * 4
+    else:
+        score_bytes = steps * 4
     if cfg.moe is not None:
         # Conservative upper bound for the selected rows, pack/unpack indices,
-        # router reductions, batched projections and their adjoints. The grouped
-        # path is always FP32, including under autocast.
+        # router reductions, batched projections and their FP32 adjoints.
         moe = cfg.moe
         routed = tokens * moe.top_k
         d, h, layers = cfg.width, cfg.hidden, cfg.layers
@@ -359,6 +382,8 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | Muon
         activations += 4 * layers * (
             tokens * (5 * moe.experts + 12 + 4 * d) + 2 * moe.experts
             + routed * (10 + 5 * d + 3 * h) + moe.shared_experts * tokens * (5 * h + 2 * d))
+        if dtype != float32:
+            activations += 4 * layers * (routed * (2 * d + h) + min(moe.experts, routed) * 3 * d * h)
         packed = 2 * routed * (d + h)
         matrices = min(moe.experts, routed) * d * h
         scratch += 4 * (3 * packed + 3 * matrices + moe.experts * d * h)
@@ -370,7 +395,7 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | Muon
             sent += 24 * layers * accumulation_steps * (packed + matrices)
             received += 12 * layers * accumulation_steps * (packed + matrices)
     return TrainingPlan(
-        inactive_expert_bytes=inactive, hardware=hw, precision=dtype, batch_size=batch_size, sequence_length=steps,
+        attention_score_bytes=score_bytes, inactive_expert_bytes=inactive, hardware=hw, precision=dtype, batch_size=batch_size, sequence_length=steps,
         accumulation_steps=accumulation_steps, checkpoint_blocks=checkpoint_blocks,
         parameter_bytes=weights, optimizer_bytes=slots, batch_bytes=inputs * accumulation_steps,
         auxiliary_bytes=extra, tape_input_bytes=weights + inputs + extra,

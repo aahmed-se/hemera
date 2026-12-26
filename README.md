@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.24 includes [sparse mixture of experts and grouped matrix products](docs/moe.md). The mini-MoE preset selects two of four experts for each token. Run `python3 -m mini_gpt.pretrain --preset moe --steps 20 --pack --out runs/moe` to train with the bundled data. Use `python3 -m mini_gpt.compare_moe` to measure dense and sparse decoder performance.
+Version 0.26 adds [mixed precision and online attention](docs/precision.md). Try `python3 -m mini_gpt.pretrain --precision bfloat16 --attention online --checkpoint-blocks --out runs/mixed --steps 20 --pack` after building. Run `python3 -m mini_gpt.compare_precision` to measure validation loss, training speed and attention memory on your CPU. FP32 remains the default.
+
+The [mini-MoE preset](docs/moe.md) selects two of four experts for each token. Run `python3 -m mini_gpt.pretrain --preset moe --steps 20 --pack --out runs/moe` to train with the bundled data. Use `python3 -m mini_gpt.compare_moe` to measure dense and sparse decoder performance.
 
 For [Muon with AdamW](docs/muon.md), use `--optimizer muon` for hidden projection matrices and keep AdamW for embeddings, normalization weights and the output head. AdamW remains the default. Run `python3 -m mini_gpt.compare_optimizers` to compare held-out loss, throughput and optimizer state on the same training batches.
 

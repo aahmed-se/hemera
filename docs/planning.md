@@ -1,6 +1,6 @@
 # Plan a decoder training step
 
-Use the 0.24 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
+Use the 0.26 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
 
 ## Mini-GPT
 
@@ -41,7 +41,7 @@ with hm.backend("parallel"):
     estimate.validate()
 ```
 
-An existing `hm.Trainer` provides `trainer.memory_plan()`. This uses the dataset shape, accumulation count, model and optimizer. Both APIs default to the current backend and autocast policy. Explicit overrides let you compare scenarios without changing execution. Use matching settings when training. Supported optimizer names are `"adamw"` (default), `"adam"` and `"sgd"`. Pass a live SGD instance to include momentum or a live optimizer to account for a subset of parameters.
+An existing `hm.Trainer` provides `trainer.memory_plan()`. This uses the dataset shape, accumulation count, model and optimizer. The trainer uses its configured precision. Direct calls to `hm.plan` default to the active backend and autocast policy. Explicit overrides let you compare scenarios without changing execution. Use matching settings when training. Supported optimizer names are `"adamw"` (default), `"adam"` and `"sgd"`. Pass a live SGD instance to include momentum or a live optimizer to account for a subset of parameters.
 
 ## Hardware descriptions
 
@@ -77,7 +77,8 @@ Planning and offline validation make no GPU calls. On the training host, `valida
 This estimates tensor storage for one worker running a full update on the built-in causal decoder, without a padding mask. The estimate combines buffers that may peak at different times. It excludes Python object overhead, allocator retention, backend-private allocations, mapped files, loader prefetch and checkpoint serialization. Peak process memory can exceed the estimate. Measure a representative training run and leave headroom. The limits are preflight checks, with no operating-system memory enforcement.
 
 - Host storage includes FP32 parameters, gradient arrays, optimizer slots, inputs, masks, packed tape inputs and gradients, Blood leaf values and adjoints, retained activations, replay, logits and temporary work buffers. `tape_input_bytes` is per microbatch and can be compared with `hm.profile_storage()` around one `backward_and_item()` call.
-- The CPU fast path requires a tied FP32 decoder. Only that path supports block checkpointing. The planner accounts separately for the expanded graph used by other paths. All tensors still obey the 16,777,216-element limit, including batched weight gradients produced before reduction.
+- The CPU fast path supports tied dense decoders with FP32, FP16 or BF16 projection inputs and FP32 master weights. Only this path supports block checkpointing. It combines batch and sequence dimensions for the weight gradient. The planner accounts separately for the expanded graph used by other paths. All tensors still obey the 16,777,216-element limit, including any batched gradients on the expanded path.
+- `attention_score_bytes` is part of scratch. The [online algorithm](precision.md) bounds two score buffers at 16 KiB for ordinary decoder head sizes. This estimate excludes the rest of attention workspace.
 - GPU backends execute matrix products. The host retains the rest of the training step. Device storage includes cached projection weights and the largest synchronous matrix operation. FP16 rounds inputs, while adjoints and results remain FP32. BF16 uses explicit rounding on the FP32 tape.
 - Upload and readback totals count logical tensor payloads per update, starting with a cold weight cache and reusing it across microbatches. These figures exclude command metadata and driver staging. On unified memory they describe buffer operations. Physical bus traffic may differ.
 

@@ -1,4 +1,4 @@
-# Asynchronous execution in Hemera 0.24
+# Asynchronous execution in Hemera 0.26
 
 Use a stream when you can prepare the next input or process a previous result while a matrix product runs. This example reads two versions of the same output. Each read sees the value at its position in the queue.
 
@@ -40,6 +40,7 @@ Eight batches should finish with a final sum of 32768. CPU uses the Blood refere
 - `stream.tokens(ids)` creates a read-only int32 token buffer. Uploads of int32, int64 or uint8 tensors also use this path by default. Only embedding lookup and token loss accept integer operands.
 - `x.copy_(host)` queues a replacement of the same shape using the existing storage dtype. Inputs must be untracked floating-point tensors. Use `.detach()` to leave a training graph explicitly.
 - `a @ b` takes matching FP16 or FP32 matrices and returns FP32. Leading batch dimensions broadcast. Use `a.matmul(b, transpose_right=True)` for a transposed right operand.
+- [Autocast](precision.md) rounds FP32 matrix inputs on the stream. The product and gradients use FP32.
 - `out.addmm_(a, b, alpha=1.0, beta=1.0)` computes `alpha * (a @ b) + beta * out`. Use a separate FP32 output and set `beta=0.0` to overwrite it.
 - `out.cpu_async()` returns an event for an independent host copy, FP32 for floating-point data or int32 for token IDs. Use `event.wait(timeout=5)` in synchronous code or `await event` in an asyncio coroutine. The shortcut `out.cpu()` blocks until the copy is complete.
 

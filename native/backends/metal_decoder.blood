@@ -75,6 +75,14 @@ priv fn decoder_expr(g: Object, op: i32, x: [Object], p: [f32], rows: u64, cols:
             let along = MetalGraphSys.mul(g, norm, MetalGraphSys.div(g, dot, width, 0), 0)
             return MetalGraphSys.mul(g, MetalGraphSys.sub(g, x[1], along, 0), inv, 0)
         }
+        if op == 22 {
+            let dtype = 0x10000020u32
+            let i = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 0, shape, 0), dtype, 0)
+            let j = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 1, shape, 0), dtype, 0)
+            let row = MetalGraphSys.add(g, i, MetalGraphSys.scalar(g, p[0].to_f64(), dtype), 0)
+            let blocked = MetalGraphSys.scalar(g, -3.40282346e38f64, dtype)
+            return MetalGraphSys.select_value(g, MetalGraphSys.ge(g, row, j, 0), x[0], blocked, 0)
+        }
         if op == 15 { return graph_rope(g, x[0], p, rows, cols, shape)? }
         if op == 16 || op == 17 {
             let ids = MetalGraphSys.reshape(g, x[1], graph_vector(rows)?, 0)

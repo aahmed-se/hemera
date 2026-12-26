@@ -17,8 +17,10 @@ priv struct Node {
 /// activations at the end of the step, without reference cycles.
 pub struct Tape {
     priv mixed: bool,
+    priv bfloat: bool = false,
     priv blocked_attention: bool,
     priv direct_groups: bool,
+    priv attention_mode: AttentionMode = AttentionMode.Auto,
     priv owner: u64,
     priv nodes: Vec<Node>,
     priv groups: Vec<Vec<RowGroup>>,
@@ -27,6 +29,20 @@ pub struct Tape {
 
 pub fn Tape.new(mixed: bool = false) -> Tape {
     Tape { mixed, blocked_attention: false, direct_groups: false, owner: std.sync.next_unique_id(), nodes: [], groups: [], grads: [] }
+}
+
+/// Choose matrix input precision for subsequently recorded projections.
+/// Outputs, adjoints and optimizer parameters retain FP32 storage.
+@derive(Copy, Eq)
+pub enum Precision { Float32, Float16, BFloat16 }
+
+pub fn Tape.set_precision(mut t: Tape, precision: Precision) {
+    t.mixed = precision == Precision.Float16
+    t.bfloat = precision == Precision.BFloat16
+}
+
+priv fn matrix_precision(t: Tape) -> u64 {
+    if t.bfloat { 2u64 } else if t.mixed { 1u64 } else { 0u64 }
 }
 
 /// CPU tape with bounded attention tiles and unpadded grouped products.
@@ -111,12 +127,16 @@ priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix 
         .Leaf | .Attention(_) | .Grouped(_) => fail Error.InvalidProgram
         .TopK => best_routes(a, axis)?
         .Histogram => route_histogram(a, b, axis)?
-        .Projection(handle) => cached_projection(a, b, handle, axis == 1, true)?
+        .Projection(handle) => if axis == 2 {
+            cached_projection(round_matrix(a, true)?, round_matrix(b, true)?, 0, false, true)?
+        } else { cached_projection(a, b, handle, axis == 1, true)? }
         .Heads { kv, groups } => transform_heads(a.dims, a.data, kv, groups, b, axis == 1)?
         .WeightedRms => weighted_rms(a, b)?
         .SwiGlu => gated_product(a, b)?
         .Residual(bits) => residual_sum(a, b, std.f32.from_bits(bits), axis)?
-        .Matmul => Compute.gemm(a, b, Gemm { ta: false, tb: false, half: axis == 1 })?
+        .Matmul => if axis == 2 {
+            Compute.gemm(round_matrix(a, true)?, round_matrix(b, true)?, Gemm {})?
+        } else { Compute.gemm(a, b, Gemm { half: axis == 1 })? }
         .Add | .Sub | .Mul | .Div | .Bce => binary(op, a, b)?
         .Relu | .Tanh | .Sigmoid | .Exp | .Log | .Rsqrt => unary(op, a)?
         .Sum | .Mean | .SumDim | .MeanDim => reduce(op, a, axis)?
@@ -149,7 +169,7 @@ priv fn record(mut t: Tape, op: Op, a: Tensor, b: Tensor, axis: u64, dims: [u64]
 }
 
 priv fn Tape.apply(mut t: Tape, op: Op, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
-    let precision = if op == Op.Matmul && t.mixed { 1u64 } else { 0u64 }
+    let precision = if op == Op.Matmul { matrix_precision(t) } else { 0u64 }
     record(mut t, op, a, b, precision, [])?
 }
 

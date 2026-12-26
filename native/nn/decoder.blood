@@ -67,7 +67,7 @@ pub fn CausalLM.bind(model: CausalLM, mut t: Tape) -> BoundLM fails { Error } {
 }
 
 priv fn project_tokens(mut t: Tape, x: Tensor, weight: Tensor) -> Tensor needs { Compute } fails { Error } {
-    let precision = if t.mixed { 1u64 } else { 0u64 }
+    let precision = matrix_precision(t)
     record(mut t, .Projection(0), x, weight, precision, [])?
 }
 
@@ -82,7 +82,8 @@ priv fn self_attention(mut t: Tape, x: Tensor, p: [Tensor], cfg: DecoderConfig,
     let q = record(mut t, q_layout, queries, table, 1, [])?
     let k = record(mut t, kv_layout, keys, table, 1, [])?
     let v = record(mut t, kv_layout, values, table, 0, [])?
-    let attended = t.attention(q, k, v, true, padding)?
+    let mode = t.attention_mode
+    let attended = t.attention(q, k, v, true, padding, mode)?
     let tokens = record(mut t, q_layout, attended, table, 0, [])?
     project_tokens(mut t, tokens, p[3])?
 }
