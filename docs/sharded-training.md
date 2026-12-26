@@ -8,7 +8,7 @@ By default the stages run sequentially in one Python process. With two or more m
 
 ## Plan before allocating devices
 
-Use Python 3.15+ and the matching development wheel or run `make inplace` in the checkout. This command computes a layout without opening the listed GPUs or allocating a dense model.
+Use Python 3.15+ and the matching 0.60.0 wheel or run `make inplace` in the checkout. This command computes a layout without opening the listed GPUs or allocating a dense model.
 
 ```sh
 python3.15 -m mini_gpt.train_resident --devices nvidia:0 nvidia:1 --plan-only \

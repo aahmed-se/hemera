@@ -94,7 +94,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.60 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.60.0 checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2
@@ -133,7 +133,7 @@ Run `make inplace` followed by `python3 -m mini_gpt.stream --steps 20 --out runs
 
 From the root of the [Hemera repository](https://github.com/aahmed-se/hemera), run `make mini-gpt` with Blood 0.0.22 and Python 3.15+. This builds Hemera and runs `python3 -m mini_gpt.evaluate`.
 
-If you already installed the Hemera 0.9.0 wheel, put the `mini_gpt/` folder outside the source checkout and run the Python commands from its parent directory.
+If you already installed the Hemera 0.60.0 wheel, put the `mini_gpt/` folder outside the source checkout and run the Python commands from its parent directory.
 
 ```sh
 python3 -m mini_gpt.evaluate

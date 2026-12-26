@@ -23,7 +23,7 @@ The first product must finish reading `x` before the upload can overwrite it. Th
 
 ## Run a pipeline
 
-Use Python 3.15 or newer with the matching development wheel. In a source checkout, run `make inplace` first. The [pipeline example](../examples/pipeline.py) keeps a weight matrix on the selected device and alternates between two input and output pairs. Choose one of the following commands.
+Use Python 3.15 or newer with the matching 0.60.0 wheel. In a source checkout, run `make inplace` first. The [pipeline example](../examples/pipeline.py) keeps a weight matrix on the selected device and alternates between two input and output pairs. Choose one of the following commands.
 
 ```sh
 python3.15 -m examples.pipeline --device cpu

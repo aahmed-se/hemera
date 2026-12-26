@@ -2,9 +2,20 @@
 
 A small tensor and automatic differentiation engine written in [Blood](https://github.com/anomalyco/blood). Train a decoder in Python or Blood, then follow its gradients all the way down to the kernels. The reference CPU backend is pure Blood and the Python API uses the same engine.
 
-[Download wheels](https://github.com/aahmed-se/hemera/releases/tag/v0.9.0) · [Mini-GPT](mini_gpt/) · [Python and Blood APIs](docs/guide.md) · [Build](docs/build.md) · [GPU execution](docs/execution.md) · [Test results](docs/CHECKS.md)
+[Download wheels](https://github.com/aahmed-se/hemera/releases/tag/v0.60.0) · [Mini-GPT](mini_gpt/) · [Python and Blood APIs](docs/guide.md) · [Build](docs/build.md) · [GPU execution](docs/execution.md) · [Test results](docs/CHECKS.md)
 
-## Development build
+## Install Hemera 0.60.0
+
+Use Python 3.15 or newer. Download the [wheel for your platform](https://github.com/aahmed-se/hemera/releases/tag/v0.60.0) and run these commands outside the source checkout. This example uses macOS 15+ on Apple Silicon.
+
+```sh
+python3.15 -m pip install --no-index ./hemera_blood-0.60.0-py315-none-macosx_15_0_arm64.whl
+python3.15 -c 'import hemera as hm; print(hm.__version__, hm.available_backends())'
+```
+
+The CPU backend is included. The [platform guide](docs/build.md#cross-compilation) covers Windows, Linux with glibc or musl, and macOS on x86-64 and ARM64. The [mini-GPT starter](mini_gpt/) and examples are in the source archive. For a source checkout, run `make inplace PYTHON=python3.15` before importing the local package.
+
+## Release highlights
 
 Hemera 0.60 adds [combined data, pipeline and tensor parallelism](docs/parallel-training.md). Use `python3.15 -m mini_gpt.train_indexed --out runs/pair --replicas 2 --steps 3 --export` for two CPU processes. The replicas share a global sample cursor and weight each gradient by its valid targets. Restart with a different number of replicas or pipeline stages. Physical multi-GPU and multi-host validation remains open.
 
@@ -145,7 +156,7 @@ python3 -m mini_gpt.score_stream runs/demo
 The parallel CPU backend is pure Blood. It distributes large matrix products across worker threads. Use `--checkpoint-blocks` to exchange additional computation for lower activation storage. [Run the 10M-parameter benchmark](benchmarks/README.md#decoder-training).
 
 
-Run `make inplace` in the checkout for [typed buffers, shared views and DLPack](docs/storage.md) and the [streaming training example](docs/streaming.md). The published 0.9.0 wheels predate these features.
+Run `make inplace` in the checkout for [typed buffers, shared views and DLPack](docs/storage.md) and the [streaming training example](docs/streaming.md). The 0.60.0 wheels also include the storage and streaming APIs.
 
 ```sh
 python3 -m mini_gpt.stream --steps 20 --out runs/stream

@@ -2,7 +2,7 @@
 
 A tensor's `.device` identifies the owner of its storage. `hm.backend(...)` selects where Hemera runs matrix products. A training graph can use GPU matrix products while keeping its master parameters, activations, gradients and optimizer state on the CPU.
 
-Use Python 3.15 or newer and the matching 0.60 development wheel. In a source checkout, rebuild with `make inplace` after updating the source.
+Use Python 3.15 or newer and the matching 0.60.0 wheel. In a source checkout, rebuild with `make inplace` after updating the source.
 
 The examples here use `hm.DeviceTensor`. Use [asynchronous streams](streams.md) to queue transfers and matrix products on `hm.StreamTensor` buffers. Each stream owns its buffers, even if two streams select the same adapter.
 

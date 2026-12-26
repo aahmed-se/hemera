@@ -19,7 +19,7 @@ Use a machine with an NVIDIA GPU exposed through a [Vulkan-capable driver](https
 With Python 3.15 or newer, install the Linux x86-64 glibc wheel outside the checkout. The optional extra downloads wgpu and its dependencies. The base wheel can run without them.
 
 ```sh
-python3 -m pip install './hemera_blood-0.9.0-py315-none-linux_x86_64.whl[webgpu]'
+python3 -m pip install './hemera_blood-0.60.0-py315-none-linux_x86_64.whl[webgpu]'
 python3 -m hemera.gpu_check --backend nvidia
 ```
 

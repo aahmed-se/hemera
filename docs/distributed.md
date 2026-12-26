@@ -10,7 +10,7 @@ For single-host [layer-wise model parallelism](sharded-training.md), use `mini_g
 
 ## Run the starter
 
-Use Python 3.15+ and the matching development wheel. From a source checkout, run `make inplace` first. These commands use the bundled text.
+Use Python 3.15+ and the matching 0.60.0 wheel. From a source checkout, run `make inplace` first. These commands use the bundled text.
 
 ```sh
 python3.15 -m mini_gpt.pretrain --devices cpu cpu --shard-optimizer --precision float16 --pack --steps 20 --out runs/pair

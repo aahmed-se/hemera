@@ -1,6 +1,6 @@
-# Hemera 0.60 development checks
+# Hemera 0.60.0 verification
 
-Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
+The following checks used the 0.60 development build on Apple Silicon with Python 3.15.3 and Blood 0.0.22. The release uses the same engine and training code.
 
 | Check | Result |
 |---|---|

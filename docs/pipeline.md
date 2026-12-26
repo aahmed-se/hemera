@@ -6,7 +6,7 @@ Use one local stream per stage and several microbatches per optimizer update. Th
 
 ## Try the starter
 
-Use Python 3.15+ with the matching development wheel or run `make inplace` in the checkout. The following commands need only the CPU. Repeat a CPU selector to simulate separate ranks. For mixed hardware try `--devices cpu webgpu` with the optional WebGPU backend. To plan two NVIDIA devices offline, replace the two CPU selectors in the first command with `nvidia:0 nvidia:1`.
+Use Python 3.15+ with the matching 0.60.0 wheel or run `make inplace` in the checkout. The following commands need only the CPU. Repeat a CPU selector to simulate separate ranks. For mixed hardware try `--devices cpu webgpu` with the optional WebGPU backend. To plan two NVIDIA devices offline, replace the two CPU selectors in the first command with `nvidia:0 nvidia:1`.
 
 ```sh
 python3.15 -m mini_gpt.train_resident --devices cpu cpu --layers 4 --accumulation 4 --pipeline --plan-only

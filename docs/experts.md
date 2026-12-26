@@ -2,7 +2,7 @@
 
 A single Blood CPU tape routes each token to its top-k experts. Each routed expert has one worker and one local device stream. During training, the stream computes the expert output, input gradient and all three weight gradients. The host keeps the original FP32 parameters, optimizer, attention, shared experts, gate probabilities and auxiliary losses.
 
-This development build targets one computer. It uses host memory for transfers and needs no CUDA or NCCL. For the small bundled model, ordinary grouped CPU execution is faster. Use expert parallelism to check placement, transfers and numerical agreement on your hardware.
+This release targets one computer. It uses host memory for transfers and needs no CUDA or NCCL. For the small bundled model, ordinary grouped CPU execution is faster. Use expert parallelism to check placement, transfers and numerical agreement on your hardware.
 
 Enable [kernel fusion](compiler.md) with `--compile` to reduce expert stream submissions during forward and backward. The measurements below use ordinary execution.
 

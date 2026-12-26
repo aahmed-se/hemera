@@ -1,6 +1,6 @@
 # Streaming language model training
 
-Build the 0.12 development checkout with `make inplace`. The example uses the bundled training text, two sequences per update, 24 positions and up to 320 vocabulary entries.
+Build the 0.60.0 checkout with `make inplace`. The example uses the bundled training text, two sequences per update, 24 positions and up to 320 vocabulary entries.
 
 ```sh
 python3 -m mini_gpt.stream --out runs/stream --steps 20

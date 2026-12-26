@@ -1,10 +1,10 @@
-# Hemera training roadmap after v0.60 development
+# Hemera training roadmap after v0.60.0
 
 Use the 10M-parameter decoder baseline to prepare for a 100M-parameter run across devices. These are engineering milestones. A short run cannot establish model quality.
 
 Keep the core in Blood and Python 3.15+. Keep the CPU reference path runnable without accelerator packages. Validate Metal and WebGPU independently, including NVIDIA through Vulkan when hardware is available. Keep CUDA and NCCL out of the dependency tree. Linux RDMA remains an optional system transport.
 
-## Implemented in the development checkout
+## Implemented in the 0.60.0 release
 
 The [indexed training guide](indexed-resident.md) covers v0.53 schedule tuning, v0.54 indexed BPE data and resumable training, and the v0.55 10M-parameter recipe. See the [verification record](CHECKS.md) for measured results and remaining hardware checks.
 

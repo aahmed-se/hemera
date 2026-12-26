@@ -2,7 +2,7 @@
 
 A data replica is one process with a complete copy of the decoder and AdamW state. Each replica can divide its layers between local pipeline stages. Each stage can divide its attention heads, feed-forward projections and vocabulary rows between tensor ranks. This lets a replica train a decoder that cannot fit on one stream.
 
-Use Python 3.15+ with the 0.60 development wheel, or run `make inplace PYTHON=python3.15` in the source checkout. The example uses the bundled train and validation files.
+Use Python 3.15+ with the 0.60.0 wheel, or run `make inplace PYTHON=python3.15` in the source checkout. The example uses the bundled train and validation files.
 
 ## One machine
 

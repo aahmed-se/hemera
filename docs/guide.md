@@ -8,7 +8,7 @@ For [mixed precision and online attention](precision.md), start with the CPU tra
 
 See the [language model training guide](language-models.md) for decoder configuration, training and generation.
 
-See [typed storage and views](storage.md) and [streaming data and weights](streaming.md) for the development build. Use `make inplace` to rebuild the native engine before importing the Python package.
+See [typed storage and views](storage.md) and [streaming data and weights](streaming.md) in this release. Use `make inplace` to rebuild the native engine before importing the Python package.
 
 ## Start with the wheel
 
@@ -17,7 +17,7 @@ On Apple Silicon with macOS 15 or later and a native Python 3.15+ interpreter, r
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --no-index ./hemera_blood-0.9.0-py315-none-macosx_15_0_arm64.whl
+python -m pip install --no-index ./hemera_blood-0.60.0-py315-none-macosx_15_0_arm64.whl
 python -c 'import hemera as hm; print(hm.__version__, hm.available_backends())'
 ```
 

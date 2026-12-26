@@ -4,7 +4,7 @@ See [combined parallel training](parallel-training.md) for global token weightin
 
 See [tensor-parallel training](tensor-training.md) to split individual weights within a layer on local streams.
 
-Use Python 3.15+ with the development wheel or run `make inplace` in the repository. The starter includes the train and validation splits. The examples run offline with the Blood CPU engine.
+Use Python 3.15+ with the 0.60.0 wheel or run `make inplace` in the repository. The starter includes the train and validation splits. The examples run offline with the Blood CPU engine.
 
 [Compact activation storage](activation-storage.md) enables FP16 or BF16 checkpoint buffers and transfers independently of matrix input precision.
 
