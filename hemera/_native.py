@@ -20,6 +20,7 @@ for _key, _signature in {
     "hm_arrow_text": _bytes * 2 + _us + _bytes + _us,
     "hm_bpe": _bytes + _us * 3,
     "hm_decoder_memory": _us * 2,
+    "hm_resident_plan": _us * 2 + [_i, ct.POINTER(ct.c_uint32), _n],
     "hm_abi": [], "hm_has_metal": [], "hm_has_accelerate": [], "hm_run": [_i] + _us + _fs * 4,
     "hm_run_webgpu": [_u] + _us * 2 + _fs * 4,
     "hm_pack16": [_i] + _fs + _halves,
@@ -189,6 +190,14 @@ def clip(grad, limit):
     norm = ct.c_double()
     _checked(_lib.hm_clip, *_slice(grad), limit, ct.byref(norm), 1)
     return norm.value
+
+
+def resident_plan(left, right, flags):
+    # Six header words followed by one extent and two strides per batch axis.
+    words = array("I", [0]) * (3 * max(len(left), len(right)))
+    _checked(_lib.hm_resident_plan, *_slice(array("Q", left)), *_slice(array("Q", right)), flags,
+             (ct.c_uint32 * len(words)).from_buffer(words), len(words))
+    return words
 
 
 def metal_upload(shape, values, half):

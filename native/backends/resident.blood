@@ -5,6 +5,13 @@ namespace hemera
 priv struct BufferView { handle: Object, dims: Vec<u64>, half: bool }
 pub linear struct MetalTensor { priv buffer: BufferView }
 
+/// Validate the live buffer length without reading its contents.
+pub fn MetalTensor.residency(tensor: MetalTensor) -> Residency needs { MetalSys } fails { Error } {
+    validate_buffer(tensor.buffer)?
+    let width = if tensor.buffer.half { 2u64 } else { 4u64 }
+    Residency { device: .Metal, bytes: count(tensor.buffer.dims)? * width }
+}
+
 pub fn MetalTensor.release(move tensor: MetalTensor) needs { MetalSys } {
     let MetalTensor { buffer } = move tensor
     if std.os.target() is .MacOs { MetalSys.release(buffer.handle) }

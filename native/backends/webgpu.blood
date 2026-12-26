@@ -21,6 +21,27 @@ priv fn batch_step(s: [u64], reverse_axis: u64) -> u32 {
     if reverse_axis < s.len() { s[s.len() - 1 - reverse_axis].to_u32() } else { 0u32 }
 }
 
+// Both the host tape and explicit resident tensors use this shader layout.
+priv fn webgpu_plan(p: Product, options: Gemm) -> Vec<u32> fails { Error } {
+    let flags = 0u32
+    if options.ta { flags += 1 }
+    if options.tb { flags += 2 }
+    if options.half { flags += 4 }
+    let plan: Vec<u32> = []
+    plan.push(p.m.to_u32())
+    plan.push(p.n.to_u32())
+    plan.push(p.k.to_u32())
+    plan.push(flags)
+    plan.push(count(p.batch)?.to_u32())
+    plan.push(options.cached.to_u32())
+    for i in 0..p.batch.len() {
+        plan.push(p.batch[p.batch.len() - 1 - i].to_u32())
+        plan.push(batch_step(p.left, i))
+        plan.push(batch_step(p.right, i))
+    }
+    move plan
+}
+
 priv layer WebGPU(callback: u64): Compute needs { GpuDispatch } {
     fn exp(mut dst: [f32], src: [f32]) fails { Error } {
         scalar_exp(mut dst, src)?
@@ -29,22 +50,7 @@ priv layer WebGPU(callback: u64): Compute needs { GpuDispatch } {
     fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
         let p = product(a, b, options.ta, options.tb)?
         let out = product_output(p)?
-        let flags = 0u32
-        if options.ta { flags += 1 }
-        if options.tb { flags += 2 }
-        if options.half { flags += 4 }
-        let plan: Vec<u32> = []
-        plan.push(p.m.to_u32())
-        plan.push(p.n.to_u32())
-        plan.push(p.k.to_u32())
-        plan.push(flags)
-        plan.push(count(p.batch)?.to_u32())
-        plan.push(options.cached.to_u32())
-        for i in 0..p.batch.len() {
-            plan.push(p.batch[p.batch.len() - 1 - i].to_u32())
-            plan.push(batch_step(p.left, i))
-            plan.push(batch_step(p.right, i))
-        }
+        let plan = webgpu_plan(p, options)?
         let status = if options.half {
             let left = packed_half(a.data)?
             let right = if options.cached == 0 { packed_half(b.data)? } else { [] }

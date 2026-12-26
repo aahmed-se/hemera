@@ -6,9 +6,10 @@ import math
 import numbers
 import operator
 import random
-from typing import Any
+from typing import Any, Literal, overload
 from . import _native as native
 from . import dtypes as dt
+from .devices import CPU, Device, DeviceError, DeviceTensor, _WEBGPU, upload
 from .storage import Storage, strides, contiguous, _profile, acquire_grad, release_grad
 
 _backend = ContextVar("hemera_backend", default="reference")
@@ -16,6 +17,7 @@ _mixed: ContextVar[dt.DType | bool] = ContextVar("hemera_mixed", default=False)
 _record = ContextVar("hemera_grad", default=True)
 _rng = random.Random()
 _LIMIT = 16_777_216
+type _GPUName = Literal["metal", "webgpu", "nvidia", "vulkan"]
 
 # Wire opcodes match abi.blood.
 _ADD, _SUB, _MUL, _DIV, _MM, _T, _RELU, _TANH, _SIGMOID, _EXP, _LOG, _SUM, _MEAN, _SUM_DIM, _MEAN_DIM, _LOGSM, _CE, _RESHAPE, _BCE = range(1, 20)
@@ -40,10 +42,16 @@ def get_backend():
 
 
 @contextmanager
-def backend(name, *, device=0):
+def backend(name, *, device=None):
     """Select the matrix kernel for evaluations in this context."""
     from .webgpu import _index, _select
-    if name in ("webgpu", "vulkan", "nvidia"):
+    if isinstance(name, str) and (":" in name or name == "cpu"):
+        target = Device(name, device)
+        name = "reference" if target == CPU else target.backend
+        device = target.adapter_index
+    if device is None:
+        device = 0
+    if name in _WEBGPU:
         _select(name, device)
     elif name not in available_backends():
         raise ValueError(f"Backend {name!r} unavailable. Choose from {available_backends()}")
@@ -120,6 +128,8 @@ def _broadcast_indices(shape, output):
 
 
 def _parse(data, dtype):
+    if isinstance(data, DeviceTensor):
+        raise DeviceError(f"Tensor on {data.device} requires an explicit .cpu() download")
     if isinstance(data, Tensor):
         if data.dtype == dtype:
             return data.shape, data._packed()[:]
@@ -369,6 +379,20 @@ class Tensor[*Dims]:
         return self._node.dtype
 
     @property
+    def device(self) -> Device:
+        """Tensor and tape storage live on the CPU even when products run elsewhere."""
+        return CPU
+
+    @property
+    def cached_device(self) -> Device | None:
+        """Placement of the live projection cache for this parameter version."""
+        cached = self._node.resident
+        return None if cached is None or cached.closed else cached.device
+
+    def cpu(self) -> Tensor[*Dims]:
+        return self
+
+    @property
     def strides(self):
         return self._node.steps or strides(self.shape)
 
@@ -403,8 +427,37 @@ class Tensor[*Dims]:
             return _op(_RESHAPE, self.shape, self, dtype=self.dtype)
         return _leaf(self.shape, self._packed()[:], dtype=self.dtype)
 
-    def to(self, dtype):
-        dtype = dt.DType(dtype)
+    @overload
+    def to(self, target: dt.DType | Literal["float32", "float16", "bfloat16", "int32", "int64", "uint8",
+                                            "bool", "cpu"] | None = None, *,
+           dtype=None, device: Literal["cpu"] | None = None) -> Tensor[*Dims]: ...
+
+    @overload
+    def to(self, target: _GPUName, *, dtype=None) -> DeviceTensor[*Dims]: ...
+
+    @overload
+    def to(self, target: dt.DType | None = None, *, dtype=None, device: _GPUName) -> DeviceTensor[*Dims]: ...
+
+    @overload
+    def to(self, target: str | None = None, *, dtype=None, device: str | None = None
+           ) -> Tensor[*Dims] | DeviceTensor[*Dims]: ...
+
+    def to(self, target=None, *, dtype=None, device=None):
+        """Convert dtype or explicitly upload an untracked tensor to one device."""
+        if target is not None:
+            if isinstance(target, str) and target not in dt.DType:
+                if device is not None:
+                    raise TypeError("Specify the device once")
+                device = target
+            else:
+                if dtype is not None:
+                    raise TypeError("Specify the dtype once")
+                dtype = target
+        if device is None and dtype is None:
+            raise TypeError("Expected a device or dtype")
+        dtype = self.dtype if dtype is None else dt.DType(dtype)
+        if device is not None and (where := Device(device)) != CPU:
+            return upload(self, where, dtype=dtype)
         if self.dtype == dtype:
             return self
         if self.requires_grad and _record.get():
@@ -799,8 +852,26 @@ class Tensor[*Dims]:
         return self._reduce(dim, keepdim, True)
 
 
-def tensor(data, *, dtype=None, requires_grad=False):
-    return Tensor(data, dtype=dtype, requires_grad=requires_grad)
+@overload
+def tensor(data, *, dtype=None, requires_grad=False, device: Literal["cpu"] = "cpu") -> Tensor: ...
+
+
+@overload
+def tensor(data, *, dtype=None, requires_grad=False, device: _GPUName) -> DeviceTensor: ...
+
+
+@overload
+def tensor(data, *, dtype=None, requires_grad=False, device: str) -> Tensor | DeviceTensor: ...
+
+
+def tensor(data, *, dtype=None, requires_grad=False, device="cpu"):
+    target = Device(device)
+    if target == CPU:
+        return Tensor(data, dtype=dtype, requires_grad=requires_grad)
+    if requires_grad:
+        raise DeviceError("Resident GPU tensors use manual gradients")
+    x = _as_tensor(data)
+    return upload(x, target, dtype=dtype)
 
 
 def from_buffer(data, *, dtype=None, shape=None, copy=True, requires_grad=False):
@@ -845,22 +916,71 @@ def _factory_shape(shape):
     return _shape(shape[0] if len(shape) == 1 else shape)
 
 
-def zeros(shape, *more, dtype=dt.float32, requires_grad=False):
+def _factory_device(device, dtype, requires_grad):
+    target = Device(device)
+    if target != CPU and (requires_grad or dtype not in (dt.float16, dt.float32)):
+        raise DeviceError("GPU storage requires untracked float16 or float32 values")
+    return target
+
+
+@overload
+def zeros(shape, *more, dtype=dt.float32, requires_grad=False, device: Literal["cpu"] = "cpu") -> Tensor: ...
+
+
+@overload
+def zeros(shape, *more, dtype=dt.float32, requires_grad=False, device: _GPUName) -> DeviceTensor: ...
+
+
+@overload
+def zeros(shape, *more, dtype=dt.float32, requires_grad=False, device: str) -> Tensor | DeviceTensor: ...
+
+
+def zeros(shape, *more, dtype=dt.float32, requires_grad=False, device="cpu"):
     shape = _factory_shape((shape, *more))
     dtype = dt.DType(dtype)
-    return _leaf(shape, array(dtype.typecode, [0]) * math.prod(shape), requires_grad, dtype)
+    target = _factory_device(device, dtype, requires_grad)
+    x = _leaf(shape, array(dtype.typecode, [0]) * math.prod(shape), requires_grad, dtype)
+    return x if target == CPU else upload(x, target)
 
 
-def ones(shape, *more, dtype=dt.float32, requires_grad=False):
+@overload
+def ones(shape, *more, dtype=dt.float32, requires_grad=False, device: Literal["cpu"] = "cpu") -> Tensor: ...
+
+
+@overload
+def ones(shape, *more, dtype=dt.float32, requires_grad=False, device: _GPUName) -> DeviceTensor: ...
+
+
+@overload
+def ones(shape, *more, dtype=dt.float32, requires_grad=False, device: str) -> Tensor | DeviceTensor: ...
+
+
+def ones(shape, *more, dtype=dt.float32, requires_grad=False, device="cpu"):
     shape = _factory_shape((shape, *more))
     dtype = dt.DType(dtype)
-    return _leaf(shape, dt.encode([1], dtype) * math.prod(shape), requires_grad, dtype)
+    target = _factory_device(device, dtype, requires_grad)
+    x = _leaf(shape, dt.encode([1], dtype) * math.prod(shape), requires_grad, dtype)
+    return x if target == CPU else upload(x, target)
 
 
-def randn(*shape, dtype=dt.float32, requires_grad=False):
+@overload
+def randn(*shape, dtype=dt.float32, requires_grad=False, device: Literal["cpu"] = "cpu") -> Tensor: ...
+
+
+@overload
+def randn(*shape, dtype=dt.float32, requires_grad=False, device: _GPUName) -> DeviceTensor: ...
+
+
+@overload
+def randn(*shape, dtype=dt.float32, requires_grad=False, device: str) -> Tensor | DeviceTensor: ...
+
+
+def randn(*shape, dtype=dt.float32, requires_grad=False, device="cpu"):
     dtype = dt.DType(dtype)
+    target = _factory_device(device, dtype, requires_grad)
     if not dtype.is_floating_point:
         raise TypeError("randn needs floating-point storage")
     shape = _factory_shape(shape)
     values = array("f", (_rng.gauss(0.0, 1.0) for _ in range(math.prod(shape))))
-    return _leaf(shape, dt.encode(values, dtype), requires_grad, dtype)
+    x = _leaf(shape, dt.encode(values, dtype), requires_grad, dtype)
+    return x if target == CPU else upload(x, target)

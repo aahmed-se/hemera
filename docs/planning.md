@@ -1,6 +1,6 @@
 # Plan a decoder training step
 
-Use the 0.17 development checkout and rebuild with `make inplace`. The planner needs the new `hm_decoder_memory` Blood export. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train.
+Use the 0.18 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
 
 ## Mini-GPT
 

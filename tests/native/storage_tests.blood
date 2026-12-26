@@ -2,6 +2,7 @@ namespace hemera
 
 test "typed storage with borrowed views, offsets, and bounded strides" {
     let owner = Storage.Int32([0i32, 1i32, 2i32, 3i32, 4i32, 5i32])
+    assert owner.residency().device == Device.Cpu && owner.residency().bytes == 24
     let grid = Layout.dense([2, 3])?
     let cols = grid.slice(1, 0, 2, 2)?
     let v = cols.swap(0, 1)?

@@ -1,5 +1,12 @@
 namespace hemera
 
+/// Storage owner, independent of the selected Compute layer.
+@derive(Copy, Eq)
+pub enum Device { Cpu, Metal }
+
+@derive(Copy, Eq)
+pub struct Residency { pub device: Device, pub bytes: u64 }
+
 /// Typed owners can supply many independent layouts. The CPU tape computes
 /// and accumulates in FP32. Discrete inputs must fit its exact index range.
 pub enum Storage {
@@ -17,6 +24,16 @@ pub fn Storage.len(s: Storage) -> u64 {
         .UInt8(v) => v.len()
         .Bool(v) => v.len()
     }
+}
+
+pub fn Storage.residency(s: Storage) -> Residency {
+    let width = match s {
+        .Float32(_) | .Int32(_) => 4u64
+        .Float16(_) | .BFloat16(_) => 2u64
+        .Int64(_) => 8u64
+        .UInt8(_) | .Bool(_) => 1u64
+    }
+    Residency { device: .Cpu, bytes: s.len() * width }
 }
 
 pub fn Storage.at_f32(s: Storage, i: u64) -> f32 fails { Error } {

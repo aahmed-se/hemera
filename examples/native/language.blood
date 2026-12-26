@@ -13,6 +13,7 @@ pub fn main() fails { hemera.Error } {
         let model = hemera.CausalLM.new(cfg, 42)?
         // Inputs and next-token labels share a single typed owner.
         let tokens = hemera.Storage.Int32([0i32, 1i32, 2i32, 3i32, 0i32])
+        std.sys.Stdio.eprintln("CPU token storage   ${tokens.residency().bytes} bytes")
         let flat = hemera.Layout.dense([tokens.len()])?
         let column = flat.reshape([tokens.len(), 1])?
         let row = column.swap(0, 1)?

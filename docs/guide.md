@@ -68,6 +68,8 @@ def add_bias(x, bias):
 
 You can also annotate a parameter as `Annotated[Tensor, Shape("batch 3 height width")]` using `typing.Annotated` and `hemera.Shape`. Declared equalities are strict even when arithmetic would broadcast. Ordinary arithmetic retains singleton broadcasting.
 
+For explicit GPU operations, use `DeviceTensor[*Dims]` and [device contracts](devices.md). The same decorator checks shape, dtype and placement without reading tensor values.
+
 ## Work with batches and check gradients
 
 The last two axes hold matrix rows and columns. Earlier dimensions broadcast, so a single weight matrix can serve every batch. A vector on the left acts as one row, a vector on the right as one column. Two vectors produce a scalar.

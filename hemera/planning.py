@@ -6,13 +6,14 @@ from pathlib import Path
 from . import _native
 from ._files import unique_keys
 from .dtypes import DType, float32, float16, bfloat16
+from .devices import Device, _WEBGPU
 from .nn.decoder import CausalLM, DecoderConfig, _stock
 from .nn.modules import Linear
 from .optim import Adam, AdamW, SGD
 from .tensor import _LIMIT, _mixed, get_backend
 
 _CPU = ("reference", "parallel", "accelerate")
-_GPU = ("metal", "webgpu", "vulkan", "nvidia")
+_GPU = ("metal", *_WEBGPU)
 
 
 def _positive(name, value):
@@ -31,8 +32,10 @@ class Hardware:
     host_reserve_bytes: int = 0
 
     def __post_init__(self):
-        if self.device not in _CPU + _GPU:
-            raise ValueError(f"Unknown backend {self.device!r}")
+        if self.device == "cpu":
+            object.__setattr__(self, "device", "reference")
+        elif self.device not in _CPU + _GPU:
+            object.__setattr__(self, "device", Device(self.device))
         for name in ("host_bytes", "device_bytes", "max_buffer_bytes"):
             if (limit := getattr(self, name)) is not None:
                 _positive(name, limit)
@@ -108,7 +111,7 @@ class TrainingPlan:
     def _budgets(self):
         hw = self.hardware
         yield "Unified" if hw.unified else "Host", self.required_host_bytes, hw.host_bytes
-        if hw.device in _GPU:
+        if hw.device not in _CPU:
             yield "Device", self.device_peak_bytes, hw.device_bytes
             yield "Largest GPU buffer", self.largest_buffer_bytes, hw.max_buffer_bytes
 
@@ -123,8 +126,10 @@ class TrainingPlan:
                                   f"short by {gap:,} byte{'s' if gap != 1 else ''}")
         if require_available and self.hardware.device not in ("reference", "parallel"):
             from .tensor import available_backends
-            if self.hardware.device not in available_backends():
+            if self.hardware.device.partition(":")[0] not in available_backends():
                 raise ValueError(f"Backend {self.hardware.device!r} unavailable on this machine")
+            if ":" in self.hardware.device:
+                Device(self.hardware.device).resolve()
 
     def memory_report(self) -> str:
         def mib(n):
@@ -253,8 +258,13 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | str = "adam
          precision: DType | str | None = None) -> TrainingPlan:
     """Plan a stock decoder training update. Uses the active backend and autocast by default."""
     cfg = _model_config(model)
-    hw = device if isinstance(device, Hardware) else Hardware(get_backend() if device is None else device)
-    gpu = hw.device in _GPU
+    if device is None:
+        device = get_backend()
+        if device in _WEBGPU:
+            from .webgpu import _index
+            device = Device(device, _index.get())
+    hw = device if isinstance(device, Hardware) else Hardware(device)
+    gpu = hw.device not in _CPU
     dtype = DType(precision if precision is not None else _mixed.get() or float32)
     if not dtype.is_floating_point:
         raise ValueError("Expected floating-point precision")

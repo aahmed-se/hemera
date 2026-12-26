@@ -1,5 +1,23 @@
 namespace hemera
 
+// Build the existing WebGPU shader header from shapes only. No buffer
+// ownership crosses this boundary and no matrix data is read.
+@export("hm_resident_plan")
+pub fn resident_plan(ad: [u64], bd: [u64], flags: i32, mut out: [u32]) -> i32 {
+    if flags < 0 || flags > 7 { return 1 }
+    try {
+        let _ = count(ad)?
+        let _ = count(bd)?
+        let options = Gemm { ta: flags & 1 != 0, tb: flags & 2 != 0, half: flags & 4 != 0 }
+        let p = layout(ad, bd, options.ta, options.tb)?
+        let _ = count(output_shape(p))?
+        let plan = webgpu_plan(p, options)?
+        if out.len() != plan.len() { return 1 }
+        for i in 0..plan.len() { out[i] = plan[i] }
+        0
+    } catch { err => status(err) }
+}
+
 // Private FFI. Handles are process-local, retained Objective-C pointers.
 // Callers must hold each handle live until a synchronous operation returns.
 priv fn transfer(move t: MetalTensor) -> u64 {

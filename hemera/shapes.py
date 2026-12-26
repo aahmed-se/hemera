@@ -7,6 +7,7 @@ from typing import (Annotated, Any, Callable, Protocol, Literal, TypeVar, TypeVa
                     Unpack, get_args, get_origin, get_type_hints, overload)
 
 from .dtypes import DType
+from .devices import Device, DeviceError, DeviceTensor, _matches_device, require_same_device
 from .tensor import Tensor
 
 
@@ -20,9 +21,17 @@ class Shape:
     axes: tuple[str | int, ...]
 
     dtype: DType | None
+    device: str | None
 
-    def __init__(self, *axes: str | int, dtype: DType | str | None = None):
+    def __init__(self, *axes: str | int, dtype: DType | str | None = None, device: str | None = None):
         object.__setattr__(self, "dtype", DType(dtype) if dtype is not None else None)
+        if device is not None and device != "gpu":
+            if isinstance(device, str) and device.startswith("$"):
+                if not device[1:].isidentifier():
+                    raise ValueError(f"Invalid device binding {device!r}")
+            else:
+                device = Device(device)
+        object.__setattr__(self, "device", device)
         if len(axes) == 1 and isinstance(axes[0], str):
             axes = tuple(axes[0].split())
         normalized = []
@@ -48,8 +57,23 @@ class Shape:
         object.__setattr__(self, "axes", tuple(normalized))
 
     def _check(self, value, where, bindings):
-        if not isinstance(value, Tensor):
-            raise ShapeError(f"{where} expected a Tensor, got {type(value).__name__}")
+        if not isinstance(value, (Tensor, DeviceTensor)):
+            raise ShapeError(f"{where} expected a Hemera tensor, got {type(value).__name__}")
+        if isinstance(value, DeviceTensor):
+            value._check_live()
+        if self.device is not None:
+            if self.device.startswith("$"):
+                first, source = bindings.setdefault(self.device, (value, where))
+                try:
+                    require_same_device(first, value)
+                except DeviceError as exc:
+                    raise ShapeError(f"{where} expected {self.device} on {first.device} from {source}, "
+                                     f"got {value.device}") from exc
+            elif self.device == "gpu":
+                if not isinstance(value, DeviceTensor):
+                    raise ShapeError(f"{where} expected a GPU tensor, got {value.device}")
+            elif not _matches_device(value.device, Device(self.device)):
+                raise ShapeError(f"{where} expected device {self.device}, got {value.device}")
         if self.dtype is not None and self.dtype != value.dtype:
             raise ShapeError(f"{where} expected dtype {self.dtype}, got {value.dtype}")
         dims = value.shape
@@ -97,15 +121,31 @@ def _axis(arg):
     raise TypeError(f"Unsupported dimension {arg!r}. Use a type parameter, Literal[n], int or *Batch")
 
 
+@dataclass(frozen=True)
+class _TensorSpec:
+    kind: type
+    shape: Shape
+
+
+def _typed(hint, shape):
+    kind = get_origin(hint) or hint
+    if isinstance(kind, type) and issubclass(kind, (Tensor, DeviceTensor)):
+        return _TensorSpec(kind, shape)
+    return shape
+
+
 def _contract(hint):
     args = get_args(hint)
     if get_origin(hint) is Annotated:
         for meta in args[1:]:
             if isinstance(meta, Shape):
-                return meta
+                return _typed(args[0], meta)
         return _contract(args[0])
-    if get_origin(hint) is Tensor:
-        return Shape(*(_axis(arg) for arg in args))
+    origin = get_origin(hint)
+    if isinstance(hint, type) and issubclass(hint, (Tensor, DeviceTensor)):
+        return _TensorSpec(hint, Shape("..."))
+    if isinstance(origin, type) and issubclass(origin, (Tensor, DeviceTensor)):
+        return _TensorSpec(origin, Shape(*(_axis(arg) for arg in args)))
     if get_origin(hint) is tuple and Ellipsis not in args:
         items = tuple(_contract(arg) for arg in args)
         return items if any(item is not None for item in items) else None
@@ -129,6 +169,10 @@ def _validate(spec, value, where, bindings):
             raise ShapeError(f"{where} expected a tuple of length {len(spec)}")
         for i, (part, element) in enumerate(zip(spec, value)):
             _validate(part, element, f"{where}[{i}]", bindings)
+    elif isinstance(spec, _TensorSpec):
+        if not isinstance(value, spec.kind):
+            raise ShapeError(f"{where} expected {spec.kind.__name__}, got {type(value).__name__}")
+        spec.shape._check(value, where, bindings)
     elif isinstance(spec, Shape):
         spec._check(value, where, bindings)
 
@@ -161,7 +205,7 @@ def check_shapes(func=None, /, **patterns) -> Callable:
             specs = {name: _contract(hint) for name, hint in hints.items()}
             for name, spec in patterns.items():
                 key = "return" if name == "returns" else name
-                specs[key] = spec if isinstance(spec, Shape) else Shape(spec)
+                specs[key] = _typed(hints.get(key), spec if isinstance(spec, Shape) else Shape(spec))
             if not any(spec is not None for spec in specs.values()):
                 raise TypeError(f"{fn.__qualname__} has no tensor shape contracts")
             return specs

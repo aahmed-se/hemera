@@ -73,7 +73,7 @@ with upload([[1, 2]]) as x, upload([[3], [4]]) as w, x @ w as y:
     print(y.cpu().item())  # 8.25
 ```
 
-Use `hm.metal.tensor` for native Metal. Both APIs support same-dtype FP16 or FP32 operands, FP32 results, transpose flags, and `dest.addmm_(a, b, alpha=..., beta=...)` for a separate FP32 destination. The explicit WebGPU API supports rank-two products. The training graph and explicit Metal tensors support batched broadcasting. Explicit buffers use manual differentiation. Detach a tracked host tensor before upload. Keep buffers in one process and use `with` or `close()` for early release.
+Use `hm.metal.tensor` for native Metal or the common [device tensor API](devices.md) for either backend. Both support batched broadcasting, matching FP16 or FP32 operands, FP32 results, transpose flags and `dest.addmm_(a, b, alpha=..., beta=...)` for a separate FP32 destination. Explicit buffers use manual differentiation. Detach a tracked host tensor before upload. Keep buffers in one process and use `with` or `close()` for early release.
 
 ## Precision policy
 

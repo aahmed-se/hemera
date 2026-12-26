@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.18 (development) | [Device-aware tensors](docs/devices.md), explicit uploads and downloads, residency contracts, indexed GPU plans and batched WebGPU products |
 | 0.17 (development) | [Decoder memory planning](docs/planning.md) in Blood and Python, hardware budgets, GPU transfer estimates and mini-GPT preflight |
 | 0.16 (development) | Parallel Blood matrix products, SIMD AdamW, transposed CPU projections and a 10M-parameter training comparison |
 | 0.15 (development) | Decoder block replay, fused residual dropout and token loss, gradient workspace reuse and lower-copy clipping |

@@ -11,6 +11,8 @@ pub fn main() fails { hemera.Error } {
         defer hemera.MetalTensor.release(move w)
         let residual = x.matmul(w)?
         defer hemera.MetalTensor.release(move residual)
+        let placement = residual.residency()?
+        std.sys.Stdio.eprintln("Metal residual storage   ${placement.bytes} bytes")
         for _step in 0..30 {
             residual.addmm(x, w, 1.0f32, 0.0f32)?
             residual.addmm(x, teacher, -1.0f32)?

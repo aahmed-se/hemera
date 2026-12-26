@@ -11,11 +11,12 @@ import struct
 from threading import RLock
 
 from . import _native
-from .tensor import Tensor, _as_tensor, _leaf, _shape, get_backend
+from .devices import Device, DeviceTensor, _WEBGPU
+from .tensor import Tensor, _as_tensor, _leaf, get_backend
 
 _index = ContextVar("hemera_gpu_index", default=0)
 _lock = RLock()
-_NAMES = ("webgpu", "vulkan", "nvidia")
+_NAMES = _WEBGPU
 _discovery_error = None
 
 
@@ -62,6 +63,13 @@ def _select(name, device):
     return devices[device]
 
 
+def _placement(adapter):
+    for index, current in enumerate(_adapters(os.getpid())):
+        if current is adapter:
+            return Device("webgpu", index)
+    raise RuntimeError("Unknown or foreign WebGPU adapter")
+
+
 @lru_cache
 def _engine(pid, adapter):
     return _Engine(adapter)
@@ -75,6 +83,7 @@ def _get_engine(backend, device):
 class _Engine:
     def __init__(self, adapter):
         self.pid = os.getpid()
+        self.placement = _placement(adapter)
         self.device = adapter.request_device_sync()
         self.usage = import_module("wgpu").BufferUsage
         source = Path(__file__).with_name("matmul.wgsl").read_text(encoding="utf-8")
@@ -160,79 +169,58 @@ def _evaluate(backend, program, residents, buffers):
         raise ValueError(_native._ERRORS.get(status, f"Blood error {status}"))
 
 
-class GPUTensor[*Dims]:
-    """Explicit resident WebGPU buffer for manual, rank-two matrix operations."""
-    def __init__(self, engine, buffer, shape, half):
-        self._engine, self._buffer, self._shape, self._half = engine, buffer, shape, half
+class GPUTensor[*Dims](DeviceTensor[*Dims]):
+    """Explicit WebGPU storage bound to one device in the current process."""
+    __slots__ = ("_engine", "_buffer", "_shape", "_half")
+
+    def __new__(cls):
+        raise TypeError("Create a GPUTensor using hemera.webgpu.tensor")
+
+    @classmethod
+    def _owned(cls, engine, buffer, shape, half):
+        obj = object.__new__(cls)
+        obj._engine, obj._buffer, obj._shape, obj._half = engine, buffer, shape, half
+        return obj
 
     @property
-    def shape(self) -> tuple[int, ...]:
-        return self._shape
+    def device(self) -> Device:
+        return self._engine.placement
 
     @property
-    def dtype(self):
-        return "float16" if self._half else "float32"
+    def _owner(self):
+        return self._engine
 
     @property
-    def nbytes(self):
-        return math.prod(self.shape) * (2 if self._half else 4)
+    def closed(self) -> bool:
+        return self._buffer is None or self._engine.pid != os.getpid()
 
     def _live(self):
-        if self._buffer is None or self._engine.pid != os.getpid():
-            raise RuntimeError("Closed or foreign GPU buffer")
+        self._check_live()
         return self._buffer
 
     def close(self):
         with _lock:
             self._buffer = None
 
-    def __enter__(self):
-        self._live()
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-
     def cpu(self) -> Tensor[*Dims]:
         with _lock:
-            raw = self._engine.device.queue.read_buffer(self._live()).tobytes()
+            buffer = self._live()
+            raw = self._engine.device.queue.read_buffer(buffer).tobytes()
         values = (array("f", (v for v, in struct.iter_unpack("e", raw[:self.nbytes])))
                   if self._half else array("f", raw))
         return _leaf(self.shape, values)
 
-    def matmul(self, other, *, transpose_left=False, transpose_right=False):
-        return _product(self, other, transpose_left, transpose_right, None, 1.0, 0.0)
-
-    __matmul__ = matmul
-
-    def addmm_(self, left, right, *, alpha=1.0, beta=1.0, transpose_left=False, transpose_right=False):
-        return _product(left, right, transpose_left, transpose_right, self, alpha, beta)
-
-
-def _product(a, b, ta, tb, dest, alpha, beta):
-    if not isinstance(a, GPUTensor) or not isinstance(b, GPUTensor):
-        raise TypeError("Expected WebGPU inputs")
-    if (a._engine is not b._engine or a.dtype != b.dtype or len(a.shape) != 2 or len(b.shape) != 2
-            or type(ta) is not bool or type(tb) is not bool):
-        raise ValueError("Expected matrices on the same device with matching dtypes and boolean flags")
-    m, k = a.shape[::-1] if ta else a.shape
-    inner, n = b.shape[::-1] if tb else b.shape
-    shape = _shape((m, n))
-    if k != inner:
-        raise ValueError("Matrix inner dimensions must agree")
-    if dest is not None and (dest._engine is not a._engine or dest._half or dest.shape != shape or
-                             dest is a or dest is b):
-        raise ValueError("Expected a separate FP32 output matrix on this device")
-    flags = int(ta) | (int(tb) << 1) | (int(a._half) << 2)
-    plan = array("I", [m, n, k, flags, 1, 0])
-    with _lock:
-        result = a._engine.product(plan, a._live(), b._live(), None if dest is None else dest._live(), alpha, beta)
-        return dest if dest is not None else GPUTensor(a._engine, result, shape, False)
+    def _dispatch(self, other, shape, flags, dest, alpha, beta):
+        plan = _native.resident_plan(self.shape, other.shape, flags)
+        with _lock:
+            result = self._engine.product(plan, self._live(), other._live(),
+                                          None if dest is None else dest._live(), alpha, beta)
+            return dest if dest is not None else GPUTensor._owned(self._engine, result, shape, False)
 
 
 def _upload(engine, shape, values, half):
     data = _native.pack_half(values) if half else values
-    return GPUTensor(engine, engine.upload(memoryview(data).cast("B")), shape, half)
+    return GPUTensor._owned(engine, engine.upload(memoryview(data).cast("B")), shape, half)
 
 
 def tensor(data, *, backend="webgpu", device=0, dtype="float32") -> GPUTensor:
@@ -244,15 +232,17 @@ def tensor(data, *, backend="webgpu", device=0, dtype="float32") -> GPUTensor:
         raise TypeError("GPU uploads require floating-point values")
     if x.requires_grad:
         raise ValueError("Use detach() before manual GPU execution")
+    engine = _get_engine(backend, device)
     values = x._read()
     with _lock:
-        return _upload(_get_engine(backend, device), x.shape, values, dtype == "float16")
+        return _upload(engine, x.shape, values, dtype == "float16")
 
 
 def _weight_buffer(node, half):
     engine = _get_engine(get_backend(), _index.get())
     with _lock:
         obj = node.resident
-        if not isinstance(obj, GPUTensor) or obj._engine is not engine or obj._half != half:
+        if (not isinstance(obj, GPUTensor) or obj._engine is not engine or obj.closed
+                or obj._half != half or obj.shape != node.shape):
             node.resident = _upload(engine, node.shape, node.values, half)
         return node.resident
