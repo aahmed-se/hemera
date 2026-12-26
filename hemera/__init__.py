@@ -12,7 +12,7 @@ from .quantization import QuantizedWeight, quantize
 from . import autograd, nn, optim, metal, distributed, webgpu, rdma, profiler
 from . import models
 from .hf_tokenizer import HFTokenizer
-from .models import from_pretrained, from_gguf
+from .models import from_pretrained, from_gguf, plan_pretrained
 from .gguf import GGUFFile, GGUFTensor
 from .mesh import DeviceMesh, DistributedTensor
 from .weights import MappedWeights
@@ -37,9 +37,9 @@ from .streams import Stream, StreamTensor, StreamStats, Event
 from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.44.0.dev0"
+__version__ = "0.46.0.dev0"
 int4, int8 = "int4", "int8"
-__all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel",
+__all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "plan_pretrained", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel",
            "compile", "GraphCompiler", "CompileStats", "CompiledFunction",
            "ExpertParallel", "ExpertStats", "BatchStats", "DecodeChunk", "DecodeState", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
            "quantize", "QuantizedWeight", "profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",

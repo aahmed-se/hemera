@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 
 import hemera as hm
+from ._memory import memory_args, memory_options
 from hemera.server import InferenceServer
 from .finetune import read_base
 from .model import DEMO
@@ -16,10 +17,20 @@ from .model import DEMO
 
 def load_model(args):
     if getattr(args, "hf", None):
-        mesh = hm.DeviceMesh(args.mesh or [args.device or "cpu"])
-        imported = hm.from_pretrained(args.hf, mesh=mesh, dtype=args.format,
-                                      kv_dtype=args.kv_dtype, context_length=args.context_length,
-                                      partitions=getattr(args, "partitions", None))
+        mesh = hm.DeviceMesh(args.mesh) if args.mesh else None
+        opts = memory_options(args)
+        if getattr(args, "pages", None) and opts["reserve_tokens"] is None:
+            opts["reserve_tokens"] = args.pages * args.page_size
+        imported = hm.from_pretrained(
+            args.hf,
+            mesh=mesh,
+            dtype=args.format,
+            kv_dtype=args.kv_dtype,
+            context_length=args.context_length,
+            partitions=getattr(args, "partitions", None),
+            device=args.device,
+            **opts,
+        )
         return imported, imported.tokenizer
     if args.run:
         path = args.run
@@ -78,7 +89,7 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8000, help="TCP port, or zero to pick an available port")
     p.add_argument("--model", default="hemera-mini", help="Model ID reported to HTTP clients")
     p.add_argument("--api-key-env", help="Require the bearer token stored in this environment variable")
-    p.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
+    memory_args(p)
     p.add_argument("--no-share-prefix", dest="share_prefix", action="store_false")
     placement = p.add_mutually_exclusive_group()
     placement.add_argument("--mesh", nargs="+", help="Tensor-parallel devices for --hf or --gguf")
@@ -108,6 +119,16 @@ def main(argv=None):
         p.error("Explicit float32 or gguf requires --hf or --gguf")
     if args.hf and (args.adapter or args.format=="nf4" or args.backend!="reference"):
         p.error("--hf and --gguf require the reference backend without NF4 or adapters")
+    if not args.hf and (
+        args.sliding_window is not None
+        or args.memory_budget is not None
+        or args.offload
+        or args.kv_dtype in ("int4", "int8")
+        or args.staging_bytes
+        or args.reserve_tokens is not None
+        or args.device == "auto"
+    ):
+        p.error("Memory placement and compressed KV options require --hf or --gguf")
     if args.partitions is not None and not args.hf:
         p.error("--partitions requires --hf or --gguf")
     if not args.hf and (args.mesh or args.context_length is not None):

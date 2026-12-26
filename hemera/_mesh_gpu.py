@@ -30,6 +30,7 @@ class ResidentWebDecoder(GPUDecoder):
         self.layout = first.layout
         self.capacity = first.capacity
         self.half = first.half
+        self.bits, self.window = first.bits, first.window
         self.eps = cfg.eps
         self.model_width = cfg.width
         # Reuse the same scratch across unequal partitions. Each shader
@@ -59,6 +60,10 @@ class ResidentWebDecoder(GPUDecoder):
             self.shards.append((state.rank.part, layers))
         self.layers = self.shards[0][1]
         self._init_plans(len(self.shards))
+        # Plans in a cache run serially. Share identical scratch slots across
+        # history buckets, with the last referencing plan releasing the buffer.
+        self.scratch = {}
+        self.scratch_hits = 0
 
 
 class MeshWebPlan(WebPlan):
@@ -69,7 +74,7 @@ class MeshWebPlan(WebPlan):
         self.old = old
         self.capacity = state.capacity
         self.steps, self.buffers = [], []
-        self.stride = p.kv * (2 if state.half else 4)
+        self.stride = state.cpu_words * (2 if state.half else 4)
         self.n = layout[9]
         self.ffn = stage.ffn
         keys, values = state.pool[layer]
@@ -87,6 +92,8 @@ class MeshWebPlan(WebPlan):
             config=config,
             kv=p.kv,
             half=state.half,
+            bits=state.bits,
+            window=state.window,
             capacity=self.capacity,
             model_width=cfg.width,
             eps=cfg.eps,

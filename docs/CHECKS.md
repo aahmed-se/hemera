@@ -1,12 +1,15 @@
-# Hemera 0.44 development checks
+# Hemera 0.46 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 
 | Check | Result |
 |---|---|
 | Source | 62 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
-| Python | 338 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
-| [Local WebGPU partitions and context benchmarks](gguf.md) | SmolLM2 and Qwen3 matched 24 reference predictions on two and three local partitions. Automatic partitioning passed with a synthetic 17,301,504-element projection. SmolLM2 at 2,048 prompt tokens decoded at 38.84 tokens/s, up from 9.10. Naga translated 338 WGSL variants to SPIR-V. |
+| Python in 0.46 | 349 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
+| Wheels in 0.46 | Eight wheels passed archive, architecture and 56 ABI export checks. The macOS arm64 wheel passed 327 tests in isolation with 25 skips. The extracted starter passed all 25 focused tests with WebGPU. The remaining targets were cross-built and inspected only. |
+| WebGPU in 0.46 | Naga compiled 402 shader variants to SPIR-V. Four local HTTP requests completed with INT8 KV and a 64-token window. All KV pages were released. |
+| [Inference memory in 0.46](inference-memory.md) | Qwen3 1.7B and 4B matched the memory plan. At 32 fixed 1.7B prefixes, INT8 and INT4 KV preserved 30 and 28 FP32 top predictions respectively. On 4B, WebGPU INT8 KV matched all four greedy predictions on the Blood CPU FP32 KV path. |
+| [Local WebGPU partitions and context benchmarks in 0.44](gguf.md) | SmolLM2 and Qwen3 matched 24 reference predictions on two and three local partitions. Automatic partitioning passed with a synthetic 17,301,504-element projection. SmolLM2 at 2,048 prompt tokens decoded at 38.84 tokens/s, up from 9.10. Naga translated 338 WGSL variants to SPIR-V. |
 | [Fused WebGPU inference in 0.43](gguf.md) | On an M1 Pro, 24 full-vocabulary rows across two models agreed with the Transformers reference within 9e-5 and all greedy IDs matched. The 32-step SmolLM2 benchmark measured 60.72 decode tokens/s, up from 4.82 in 0.42. Naga translated 132 WGSL variants to SPIR-V. No Vulkan device was available. |
 | [Packed GGUF on GPU in 0.42](gguf.md) | All 48 next-token predictions matched Transformers across SmolLM2 and Qwen3 on Metal and WebGPU. Maximum absolute logit error was 1.04e-4. The 20 WGSL lookup and projection variants translated to SPIR-V. Vulkan hardware remains untested. |
 | [CPU GGUF in 0.41](gguf.md) | Ten Blood decoders matched gguf-py exactly on 534,240 values. All 64 full-vocabulary comparisons agreed on greedy IDs with Transformers, with maximum absolute error below 1.51e-4. Three CPU ranks served streamed and buffered SmolLM2 chat requests. |

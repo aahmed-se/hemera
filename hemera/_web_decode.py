@@ -4,6 +4,7 @@ from functools import lru_cache
 from typing import Any
 
 from ._gpu_pages import Projection
+from ._memory import head_words
 from ._web_attention import attention_kernel, merge_kernel
 from ._web_gguf import packed_step
 from .tensor import _LIMIT, _shape
@@ -28,14 +29,25 @@ class WebPlan:
         self.capacity = net.capacity
         self.steps = []
         self.buffers = []
-        self.stride = net.kv * (2 if net.half else 4)
+        bits = getattr(net, "bits", 0)
+        dim = net.config.width // net.config.heads
+        head_bytes = 4 * head_words(dim, bits) if bits else dim * (2 if net.half else 4)
+        self.stride = net.config.kv_heads * head_bytes
         self.shards = getattr(net, "shards", ((net.config, net.layers),))
         self.pools = [
-            (pool._live(), part.width // part.heads * part.kv_heads * (2 if net.half else 4))
-            for part, layers in self.shards for layer in layers for pool in (layer.keys, layer.values)
+            (pool._live(), part.kv_heads * head_bytes)
+            for part, layers in self.shards
+            for layer in layers
+            for pool in (layer.keys, layer.values)
         ]
+        self.scratch = getattr(net, "scratch", None)
+        self.leases = []
         with self.engine.lock:
-            self._build(net, n, old, batch, greedy)
+            try:
+                self._build(net, n, old, batch, greedy)
+            except BaseException:
+                self.close()
+                raise
 
     def _build(self, net, n, old, batch, greedy, stage=None):
         cfg = net.config
@@ -48,7 +60,19 @@ class WebPlan:
 
         def buf(size, extra=0):
             _shape((size,))
-            b = dev.create_buffer(size=size*4, usage=usage.STORAGE | usage.COPY_SRC | usage.COPY_DST | extra)
+            pool = getattr(self, "scratch", None)
+            key = (len(self.buffers), size, extra)
+            if pool is not None and key in pool:
+                b, refs = pool[key]
+                net.scratch_hits += 1
+            else:
+                b = dev.create_buffer(
+                    size=size * 4, usage=usage.STORAGE | usage.COPY_SRC | usage.COPY_DST | extra
+                )
+                refs = 0
+            if pool is not None:
+                pool[key] = b, refs + 1
+                self.leases.append(key)
             self.buffers.append(b)
             return b
 
@@ -222,7 +246,52 @@ class WebPlan:
                 y[j]=a*c-b*s; y[j+1u]=a*s+b*c;
                 """, m=m, y=src)
 
+        bits = getattr(net, "bits", 0)
+
         def scatter(src, pool, kv):
+            if bits:
+                # A single invocation owns one scale group. Independently
+                # packed words never share lanes between tokens or heads.
+                lanes = 32 // bits
+                group = 16 if bits == 4 else dim
+                groups = (dim + group - 1) // group
+                words = (group + lanes - 1) // lanes
+                zero = (1 << (bits - 1)) - 1
+                heads = kv // dim
+                op(
+                    n * heads * groups,
+                    f"""
+                    let head=i/{groups}u;
+                    let addr=m[4u+2u*m[0]+head/{heads}u];
+                    if (addr>=dims.w) {{ return; }}
+                    let first=(i%{groups}u)*{group}u;
+                    let count=min({group}u,{dim}u-first);
+                    let base=head*{dim}u+first;
+                    let out=(addr*{heads}u+head%{heads}u)*{head_words(dim, bits)}u+(i%{groups}u)*{words + 1}u;
+                    var peak=0.0f;
+                    for (var j=0u; j<count; j++) {{
+                        peak=max(peak,abs(a[base+j]));
+                    }}
+                    dst[out]=bitcast<u32>(peak/{zero}.0f);
+                    let divisor=select(peak,1.0f,peak==0.0f);
+                    for (var word=0u; word*{lanes}u<count; word++) {{
+                        var packed=0u;
+                        for (var j=0u; j<{lanes}u; j++) {{
+                            let index=word*{lanes}u+j;
+                            if (index>=count) {{ break; }}
+                            let x=a[base+index]/divisor;
+                            let mag=u32(abs(x)*{zero}.0f+0.5f);
+                            let code=select({zero}u+mag,{zero}u-mag,x<0.0f);
+                            packed |= code<<(j*{bits}u);
+                        }}
+                        dst[out+1u+word]=packed;
+                    }}
+                """,
+                    m=m,
+                    a=src,
+                    dst=pool._live(),
+                )
+                return
             row_words = kv//2 if net.half else kv
             value = "pack2x16float(vec2f(a[2u*i],a[2u*i+1u]))" if net.half else "bitcast<u32>(a[i])"
             op(n*row_words, f"""
@@ -253,7 +322,9 @@ class WebPlan:
             scatter(k,keys,kv)
             scatter(v,values,kv)
             decode = n <= 4
-            shared, body = attention_kernel(part, net.half, decode, block, splits)
+            shared, body = attention_kernel(
+                part, net.half, decode, block, splits, bits, getattr(net, "window", 0)
+            )
             groups = n * part.heads if decode else part.kv_heads*((n*(part.heads//part.kv_heads)+31)//32)
             op(groups*32*splits,body,shared=shared,m=m,q=q,keys=keys._live(),vals=values._live(),
                y=pieces if splits>1 else attn)
@@ -352,7 +423,7 @@ class WebPlan:
                 writes[end] += span.pages[-1]*plan.block + span.start%plan.block
         if hasattr(self, "source"):
             ends = []
-        old = positions[0] if visible is None else self.old
+        old = plan.spans[0].start if visible is None else self.old
         header = array("I", [n, old, len(ends), self.capacity])
         for values in (plan.tokens, positions, writes, ends, history):
             header.extend(int(x) for x in values)
@@ -388,9 +459,20 @@ class WebPlan:
 
     def close(self):
         with self.engine.lock:
-            if self.emit:
+            if hasattr(self, "output"):
                 self.output.close()
             self.steps.clear()
-            for b in self.buffers:
-                b.destroy()
+            pool = getattr(self, "scratch", None)
+            if pool is None:
+                for b in self.buffers:
+                    b.destroy()
+            else:
+                for key in self.leases:
+                    b, refs = pool[key]
+                    if refs == 1:
+                        del pool[key]
+                        b.destroy()
+                    else:
+                        pool[key] = b, refs - 1
+                self.leases.clear()
             self.buffers.clear()

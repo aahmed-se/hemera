@@ -7,6 +7,7 @@ from statistics import median
 from time import perf_counter
 
 import hemera as hm
+from ._memory import memory_args, memory_options
 
 
 def measure(model, size, steps, repeats):
@@ -19,7 +20,7 @@ def measure(model, size, steps, repeats):
     prompt = (seed * ((size + len(seed) - 1) // len(seed)))[:size]
     first, decode = [], []
     reference = None
-    pages = (size + steps + 15) // 16
+    pages = model.cache_pages(size + steps)
     with model.cache(max_sequences=1, page_size=16, num_pages=pages, share_prefix=False) as cache:
         for trial in range(1 + repeats):
             output = []
@@ -61,19 +62,30 @@ def main():
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--partitions", type=int)
-    parser.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
+    memory_args(parser)
     args = parser.parse_args()
     options = {} if args.partitions is None else {"partitions": args.partitions}
     try:
         with hm.from_pretrained(
-            args.path, device=args.device, kv_dtype=args.kv_dtype, **options
+            args.path, device=args.device, kv_dtype=args.kv_dtype, **options, **memory_options(args)
         ) as model:
             runs = [measure(model, size, args.steps, args.repeats) for size in args.lengths]
-            print(json.dumps(dict(
-                version=hm.__version__, model=args.path.name, device=str(model.mesh.devices[0]),
-                format=model.format, kv_dtype=args.kv_dtype, partitions=len(model.partitions),
-                repeats=args.repeats, runs=runs,
-            ), indent=2))
+            print(
+                json.dumps(
+                    dict(
+                        version=hm.__version__,
+                        model=args.path.name,
+                        device=str(model.mesh.devices[0]),
+                        format=model.format,
+                        kv_dtype=args.kv_dtype,
+                        partitions=len(model.partitions),
+                        repeats=args.repeats,
+                        runs=runs,
+                        memory=model.memory_summary(),
+                    ),
+                    indent=2,
+                )
+            )
     except (TypeError, ValueError, BufferError, OSError) as exc:
         parser.error(str(exc))
 

@@ -1,7 +1,10 @@
 """Generate paged WebGPU attention with bounded online softmax scratch."""
 
 
-def attention_kernel(cfg, half, decode=False, block=0, splits=1):
+from ._memory import head_words
+
+
+def attention_kernel(cfg, half, decode=False, block=0, splits=1, bits=0, window=0):
     """Use lanes for history columns on short batches or query rows on prefill."""
     d = cfg.width
     dim = d // cfg.heads
@@ -9,6 +12,17 @@ def attention_kernel(cfg, half, decode=False, block=0, splits=1):
     group = cfg.heads // cfg.kv_heads
 
     def load(pool):
+        if bits:
+            lanes = 32 // bits
+            words = head_words(dim, bits)
+            offset = f"(p/{dim}u*{words}u)"
+            group = f"(p%{dim}u/16u)" if bits == 4 else "0u"
+            code = f"{pool}[{offset}+1u+{group}+p%{dim}u/{lanes}u]"
+            shift = f"(p%{dim}u%{lanes}u*{bits}u)"
+            return (
+                f"((f32(({code}>>{shift})&{2**bits - 1}u)-{2 ** (bits - 1) - 1}.0f)"
+                f"*bitcast<f32>({pool}[{offset}+3u*{group}]))"
+            )
         if half:
             return f"unpack2x16float({pool}[p/2u])[p%2u]"
         return f"bitcast<f32>({pool}[p])"
@@ -18,6 +32,8 @@ def attention_kernel(cfg, half, decode=False, block=0, splits=1):
     if block:
         address = f"addr=m[first+col/{block}u]*{block}u+col%{block}u;"
         visible = "col<=old+row"
+        if window:
+            visible += f" && col+{window}u>old+row"
         stop = f"old+min(n,((tile/{cfg.kv_heads}u+1u)*32u+{group-1}u)/{group}u)"
     else:
         address = """

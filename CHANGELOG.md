@@ -2,6 +2,8 @@
 
 | Version | Main additions |
 |---|---|
+| 0.46 (development) | [Compressed KV pages and sliding attention](docs/inference-memory.md) on CPU and WebGPU, absolute rotary positions, rollback during eviction and CPU placement of KV with its layer. |
+| 0.45 (development) | [Inference memory planning](docs/inference-memory.md), bounded mapped uploads, scratch reuse, CPU layer offload, streaming text and Qwen3 1.7B and 4B checks. |
 | 0.44 (development) | [WebGPU inference](docs/gguf.md) across multiple local partitions with on-device sums, tiled prompt projections, compact page tables and parallel long-context attention. |
 | 0.43 (development) | [Fused WebGPU decoding](docs/gguf.md) for single-partition models, GPU residuals and RMS normalization, parallel short-batch attention, chunked vocabulary lookup and greedy token readback. |
 | 0.42 (development) | [GPU GGUF inference](docs/gguf.md) with packed embeddings, projections and output heads. Ten GGML formats run on Metal and WebGPU, with mixed CPU/GPU meshes, FP16 KV and scale validation before upload. |

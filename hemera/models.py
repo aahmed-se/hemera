@@ -4,6 +4,7 @@ from dataclasses import replace
 import math
 from pathlib import Path
 import re
+from typing import Literal
 
 from .gguf import GGUFFile
 from .hf_tokenizer import HFTokenizer
@@ -146,6 +147,19 @@ def _resolve(source, cache_dir, revision, download):
     return target
 
 
+def _placement(device):
+    if device == "auto":
+        from .webgpu import _devices
+
+        device = "webgpu" if _devices("webgpu") else "cpu"
+    return DeviceMesh([device or "cpu"])
+
+
+def plan_pretrained(source, **options):
+    """Inspect parameter and KV payloads without constructing any model buffers."""
+    return from_pretrained(source, _inspect=True, **options).memory
+
+
 def from_pretrained(
     source,
     *,
@@ -160,12 +174,18 @@ def from_pretrained(
     cache_dir=None,
     revision="main",
     download=False,
+    memory_budget: int | str | None = None,
+    offload: int | Literal["auto"] = 0,
+    reserve_tokens: int | None = None,
+    staging_bytes: int | str = 4 << 20,
+    sliding_window: int | None = None,
+    _inspect=False,
 ) -> ParallelLM:
     """Load a local GGUF file, SafeTensors directory or explicitly cached Hub model."""
     if parallelism != "tensor" or (mesh is not None and device is not None):
         raise ValueError("Use tensor parallelism with either a mesh or a device")
     if mesh is None:
-        mesh = DeviceMesh([device or "cpu"])
+        mesh = _placement(device)
     path = Path(source).expanduser()
     if path.suffix.lower() == ".gguf" and not path.is_dir():
         if download or cache_dir is not None or revision != "main":
@@ -178,6 +198,12 @@ def from_pretrained(
             block_size=block_size,
             context_length=context_length,
             partitions=partitions,
+            memory_budget=memory_budget,
+            offload=offload,
+            reserve_tokens=reserve_tokens,
+            staging_bytes=staging_bytes,
+            sliding_window=sliding_window,
+            _inspect=_inspect,
         )
     if dtype is None:
         dtype = "float32"
@@ -187,6 +213,22 @@ def from_pretrained(
     gen = read_json(root / "generation_config.json") if (root / "generation_config.json").exists() else {}
     with MappedWeights(root) as weights:
         _validate(weights, cfg)
+        if _inspect:
+            return ParallelLM(
+                cfg,
+                weights,
+                mesh,
+                dtype,
+                block_size,
+                kv_dtype,
+                partitions=partitions,
+                memory_budget=memory_budget,
+                offload=offload,
+                reserve_tokens=reserve_tokens,
+                staging_bytes=staging_bytes,
+                sliding_window=sliding_window,
+                _inspect=_inspect,
+            )
         tok = HFTokenizer(root, vocab_size=cfg.vocab_size)
         eos = gen.get("eos_token_id", obj.get("eos_token_id", tok.eos_token_id))
         if eos is None:
@@ -202,7 +244,23 @@ def from_pretrained(
             raise ValueError("Mismatched tokenizer and model EOS")
         if tok.bos_token_id is not None and bos is not None and tok.bos_token_id != bos:
             raise ValueError("Mismatched tokenizer and model BOS")
-        return ParallelLM(cfg, weights, mesh, dtype, block_size, kv_dtype, tok, eos, partitions=partitions)
+        return ParallelLM(
+            cfg,
+            weights,
+            mesh,
+            dtype,
+            block_size,
+            kv_dtype,
+            tok,
+            eos,
+            partitions=partitions,
+            memory_budget=memory_budget,
+            offload=offload,
+            reserve_tokens=reserve_tokens,
+            staging_bytes=staging_bytes,
+            sliding_window=sliding_window,
+            _inspect=_inspect,
+        )
 
 
 _GGUF_LAYERS = {
@@ -283,7 +341,10 @@ def _gguf_spec(file, limit):
         rope_theta=options.get("rope.freq_base", 10000),
         tie_word_embeddings="output.weight" not in file,
     )
-    for key, name in (("attention.head_count_kv", "num_key_value_heads"), ("attention.key_length", "head_dim")):
+    for key, name in (
+        ("attention.head_count_kv", "num_key_value_heads"),
+        ("attention.key_length", "head_dim"),
+    ):
         if key in options:
             obj[name] = options[key]
     spec = _config(obj, limit)
@@ -296,14 +357,27 @@ def _gguf_spec(file, limit):
 
 
 def from_gguf(
-    source, *, mesh=None, device=None, dtype=None, kv_dtype="float32", block_size=64, context_length=None,
+    source,
+    *,
+    mesh=None,
+    device=None,
+    dtype=None,
+    kv_dtype="float32",
+    block_size=64,
+    context_length=None,
     partitions=None,
+    memory_budget: int | str | None = None,
+    offload: int | Literal["auto"] = 0,
+    reserve_tokens: int | None = None,
+    staging_bytes: int | str = 4 << 20,
+    sliding_window: int | None = None,
+    _inspect=False,
 ) -> ParallelLM:
     """Load a local GGUF decoder. All devices preserve quantized blocks by default."""
     if mesh is not None and device is not None:
         raise ValueError("Use either a mesh or a device")
     if mesh is None:
-        mesh = DeviceMesh([device or "cpu"])
+        mesh = _placement(device)
     if not isinstance(mesh, DeviceMesh):
         raise TypeError("Expected DeviceMesh")
     if dtype is None:
@@ -312,6 +386,38 @@ def from_gguf(
         spec = _gguf_spec(file, context_length)
         weights = _gguf_weights(file)
         _validate(weights, spec)
+        if _inspect:
+            return ParallelLM(
+                spec,
+                weights,
+                mesh,
+                dtype,
+                block_size,
+                kv_dtype,
+                partitions=partitions,
+                memory_budget=memory_budget,
+                offload=offload,
+                reserve_tokens=reserve_tokens,
+                staging_bytes=staging_bytes,
+                sliding_window=sliding_window,
+                _inspect=_inspect,
+            )
         tok = HFTokenizer.from_gguf(file.metadata, vocab_size=spec.vocab_size)
         eos = () if tok.eos_token_id is None else (tok.eos_token_id,)
-        return ParallelLM(spec, weights, mesh, dtype, block_size, kv_dtype, tok, eos, partitions=partitions)
+        return ParallelLM(
+            spec,
+            weights,
+            mesh,
+            dtype,
+            block_size,
+            kv_dtype,
+            tok,
+            eos,
+            partitions=partitions,
+            memory_budget=memory_budget,
+            offload=offload,
+            reserve_tokens=reserve_tokens,
+            staging_bytes=staging_bytes,
+            sliding_window=sliding_window,
+            _inspect=_inspect,
+        )

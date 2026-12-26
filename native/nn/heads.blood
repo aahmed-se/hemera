@@ -2,13 +2,18 @@ namespace hemera
 
 // One RoPE table per decoder pass, reused by all layers and their gradients.
 priv fn rotation_table(length: u64, width: u64, base: u64) -> Matrix fails { Error } {
+    rotation_table_at(length, width, base, 0)?
+}
+
+priv fn rotation_table_at(length: u64, width: u64, base: u64, start: u64) -> Matrix fails { Error } {
     let table = zeros([length, width])?
     for pair in 0..(width / 2) {
         let freq = 1.0f32 / std.f32.pow(base.to_f32(), (2 * pair).to_f32() / width.to_f32())
         for pos in 0..length {
             let index = pos * width + 2 * pair
-            table.data[index] = std.f32.cos(pos.to_f32() * freq)
-            table.data[index + 1] = std.f32.sin(pos.to_f32() * freq)
+            let phase = (start + pos).to_f32() * freq
+            table.data[index] = std.f32.cos(phase)
+            table.data[index + 1] = std.f32.sin(phase)
         }
     }
     move table

@@ -1,5 +1,7 @@
 # Tensor parallel inference in Hemera
 
+For imported decoders, see [planning inference memory](inference-memory.md) for CPU layer placement, compressed KV, streaming and sliding windows. The default uses full attention and FP32 KV.
+
 A `DeviceMesh` names the ranks that share one decoder. Use repeated CPU ranks to test the partitioning on one machine. For separate GPUs, use distinct WebGPU adapters. Tensor parallelism here is for inference. The training and expert-parallel APIs have their own execution paths.
 
 ## Run the same model on two CPU ranks

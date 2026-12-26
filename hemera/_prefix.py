@@ -8,6 +8,7 @@ from dataclasses import dataclass
 class History:
     ids: tuple[int, ...] = ()
     pages: tuple[int, ...] = ()
+    base: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,11 +17,18 @@ class Span:
     count: int
     pages: tuple[int, ...]
     readonly: bool = False
+    base: int = 0
 
 
 class PagePlan:
     """Stage unique rows in dependency order. No published metadata is mutated."""
-    def __init__(self, live, batch, block, capacity, sharing):
+
+    def __init__(self, live, batch, block, capacity, sharing, window=0):
+        self.window = window
+        # Equal suffixes from different absolute positions or ancestors
+        # must never alias. Explicit forks still share their stored pages.
+        if window and any(entry.base for entry in live.values()):
+            sharing = False
         self.live = dict(live)
         self.block = block
         self.capacity = capacity
@@ -75,7 +83,8 @@ class PagePlan:
                     index[parent, part] = page
                 pages.append(page)
                 parent = page
-            self.live[slot] = History(ids, tuple(pages))
+            drop = max(0, len(ids) - window + 1) // block if window else 0
+            self.live[slot] = History(ids[drop * block :], tuple(pages[drop:]), before.base + drop * block)
             end = (parent, len(ids))
             self.reused += start - len(before.ids)
             if start == len(ids) and end in endings:
@@ -88,7 +97,7 @@ class PagePlan:
                 start -= 1
                 self.reused -= 1
             self.tokens.extend(ids[start:])
-            self.spans.append(Span(start, len(ids)-start, tuple(pages), readonly))
+            self.spans.append(Span(start, len(ids) - start, tuple(pages), readonly, before.base))
             endings[end] = len(self.spans)-1
             self.last.append(endings[end])
         self.refs = Counter(p for entry in self.live.values() for p in entry.pages)
@@ -97,7 +106,7 @@ class PagePlan:
         out = array("Q", [len(self.spans)])
         for span in self.spans:
             out.extend((span.start, span.count, int(span.readonly)))
-            out.extend(span.pages)
+            out.extend(span.pages[: (span.start + span.count + self.block - 1) // self.block])
         return out
 
     def split(self, entries):
@@ -118,8 +127,8 @@ class PagePlan:
                 raise ValueError("One attention row exceeds the device limit")
             while pos < stop:
                 count = min(stop-pos, entries//stop)
-                tile = PagePlan({}, [], self.block, self.capacity, False)
-                tile.spans = [Span(pos, count, span.pages, span.readonly)]
+                tile = PagePlan({}, [], self.block, self.capacity, False, self.window)
+                tile.spans = [Span(pos, count, span.pages, span.readonly, span.base)]
                 tile.tokens = self.tokens[offset:offset+count]
                 if not offset:
                     tile.copies = self.copies
@@ -141,6 +150,8 @@ class PagePlan:
                 for pos in positions
             ]
             pages = span.pages[:(stop + self.block - 1) // self.block]
+            if span.base:
+                positions = [span.base + p for p in positions]
             return positions, writes, [span.count - 1], pages, None
         old = {}
         pending = {}
@@ -148,7 +159,7 @@ class PagePlan:
         for span in self.spans:
             for pos in range(span.start, span.start+span.count):
                 physical = span.pages[pos//self.block]*self.block + pos%self.block
-                positions.append(pos)
+                positions.append(span.base + pos)
                 writes.append(self.capacity*self.block if span.readonly else physical)
                 if not span.readonly:
                     pending[physical] = len(writes)-1
@@ -164,5 +175,5 @@ class PagePlan:
                 else:
                     prefix.append(old.setdefault(address, len(old)))
                 if pos >= span.start:
-                    visible.append(tuple(prefix))
+                    visible.append(tuple(prefix[-self.window :]) if self.window else tuple(prefix))
         return positions, writes, ends, list(old), visible

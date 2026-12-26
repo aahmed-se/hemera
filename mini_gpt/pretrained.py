@@ -7,6 +7,19 @@ from pathlib import Path
 from time import perf_counter
 
 import hemera as hm
+from ._memory import MemoryOptions, memory_args, memory_options
+
+
+class _LoadOptions(MemoryOptions):
+    mesh: hm.DeviceMesh | None
+    device: str | None
+    dtype: str | None
+    kv_dtype: str
+    context_length: int | None
+    partitions: int | None
+    revision: str
+    cache_dir: Path | None
+    download: bool
 
 
 def main(argv=None):
@@ -17,13 +30,18 @@ def main(argv=None):
     )
     p.add_argument("--cache-dir", type=Path)
     p.add_argument("--revision", default="main")
-    p.add_argument("--mesh", nargs="+", default=["cpu"])
+    placement = p.add_mutually_exclusive_group()
+    placement.add_argument("--mesh", nargs="+")
+    placement.add_argument("--device", help="auto, cpu, metal, webgpu, nvidia:N or vulkan:N")
+    p.add_argument(
+        "--plan-only", action="store_true", help="Print buffer sizes without loading model weights"
+    )
     p.add_argument(
         "--format",
         choices=("gguf", "float32", "int8", "int4"),
         help="Keep GGUF blocks by default on all devices. SafeTensors default to float32.",
     )
-    p.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
+    memory_args(p)
     p.add_argument("--context-length", type=int)
     p.add_argument("--partitions", type=int, help="Exact projection partition count, default automatic")
     p.add_argument("--prompt", default="The capital of France is")
@@ -35,9 +53,9 @@ def main(argv=None):
         p.error("Expected a positive number of tokens")
     start = perf_counter()
     try:
-        with hm.from_pretrained(
-            args.source,
-            mesh=hm.DeviceMesh(args.mesh),
+        options = _LoadOptions(
+            mesh=hm.DeviceMesh(args.mesh) if args.mesh else None,
+            device=args.device,
             dtype=args.format,
             kv_dtype=args.kv_dtype,
             context_length=args.context_length,
@@ -45,7 +63,12 @@ def main(argv=None):
             revision=args.revision,
             cache_dir=args.cache_dir,
             download=args.download,
-        ) as model:
+            **memory_options(args),
+        )
+        if args.plan_only:
+            print(json.dumps(hm.plan_pretrained(args.source, **options).summary(), indent=2))
+            return
+        with hm.from_pretrained(args.source, **options) as model:
             elapsed = perf_counter() - start
             tok = model.tokenizer
             if tok is None:
@@ -56,7 +79,7 @@ def main(argv=None):
                 else tok.encode(args.prompt)
             )
             assert isinstance(ids, list)
-            pages = (min(model.config.context_length, len(ids) + args.tokens - 1) + 15) // 16
+            pages = model.cache_pages(len(ids) + args.tokens - 1)
             with (
                 hm.ContinuousBatcher(model, max_batch_size=1, num_pages=max(1, pages)) as batch,
                 hm.profiler.profile() if args.profile else nullcontext() as trace,
@@ -85,6 +108,7 @@ def main(argv=None):
                     prompt_tokens=len(ids),
                     format=model.format,
                     weight_bytes=model.weight_bytes,
+                    memory=model.memory_summary(),
                     device_weight_bytes=model.device_bytes,
                     kv_bytes=cache.nbytes,
                     transfers=cache.transfers,

@@ -13,6 +13,7 @@ from typing import Literal, Protocol, Self
 
 from .parallel import ParallelLM, MeshState
 from ._prefix import History, PagePlan
+from ._memory import pages_for, kv_bits
 from .devices import CPU, Device, _WEBGPU
 
 from . import _native, profiler
@@ -156,9 +157,17 @@ class PagedKVCache:
     Each append consumes only new IDs. Release a slot before starting a different
     sequence or replaying a shifted window. All returned logits are untracked.
     """
-    def __init__(self, model: CausalLM | ParallelLM, *, page_size: int = 16, num_pages: int | None = None,
-                 max_sequences: int = 1, device: str | None = None, share_prefix: bool = False,
-                 kv_dtype: Literal["float32", "float16"] | None = None):
+    def __init__(
+        self,
+        model: CausalLM | ParallelLM,
+        *,
+        page_size: int = 16,
+        num_pages: int | None = None,
+        max_sequences: int = 1,
+        device: str | None = None,
+        share_prefix: bool = False,
+        kv_dtype: Literal["float32", "float16", "int4", "int8"] | None = None,
+    ):
         if not isinstance(model, (CausalLM,ParallelLM)):
             raise TypeError("Expected a CausalLM")
         if _mixed.get():
@@ -175,9 +184,12 @@ class PagedKVCache:
             self.backend = "mesh["+",".join(model.mesh.devices)+"]"
         else:
             self.device, self.backend = _placement(device)
-        if type(share_prefix) is not bool or kv_dtype not in ("float32", "float16"):
-            raise ValueError("Expected boolean share_prefix and float32 or float16 kv_dtype")
-        if kv_dtype!="float32" and (CPU in model.mesh.devices if parallel else self.device==CPU):
+        self.window = (model.sliding_window or 0) if parallel else 0
+        if type(share_prefix) is not bool or kv_dtype not in ("float32", "float16", "int8", "int4"):
+            raise ValueError("Expected boolean share_prefix and a supported KV dtype")
+        if kv_bits(kv_dtype) and (not parallel or "metal" in model.mesh.devices):
+            raise ValueError("Compressed KV requires a CPU or WebGPU ParallelLM")
+        if kv_dtype == "float16" and (CPU in model.mesh.devices if parallel else self.device == CPU):
             raise ValueError("FP16 KV storage requires a GPU")
         if not parallel and self.device != CPU and not (type(model) is CausalLM or
                                       (type(model) is QuantizedLM and model.format in ("int4", "int8"))):
@@ -201,6 +213,13 @@ class PagedKVCache:
                 # Bound the default reservation for long-context HF checkpoints.
                 # Explicit sizes are checked against each rank's local pool.
                 budget = max(max_sequences,self.pages_for(1024))
+                if model.memory.budget_bytes is not None:
+                    budget = max(max_sequences, model.memory.reserved_tokens // page_size)
+                if self.window:
+                    window_pages = max_sequences * pages_for(cfg.context_length, page_size, self.window)
+                    budget = (
+                        min(budget, window_pages) if model.memory.budget_bytes is not None else window_pages
+                    )
                 num_pages = min(num_pages,budget)
         self.num_pages = _positive("num_pages", num_pages)
         if max_sequences > num_pages or cfg.context_length >= 2**64:
@@ -211,7 +230,7 @@ class PagedKVCache:
         self._gpu = None
         if parallel:
             self._state = array("Q")
-            self._mesh = MeshState(model,num_pages,page_size,kv_dtype=="float16")
+            self._mesh = MeshState(model, num_pages, page_size, kv_dtype)
             self._nbytes = self._mesh.nbytes
             self._weight_bytes = model.weight_bytes
             return
@@ -309,7 +328,9 @@ class PagedKVCache:
         return self.num_pages - self.free_pages
 
     def reservation(self, prompt_length: int, steps: int) -> int:
-        return self.pages_for(min(self.config.context_length, prompt_length + steps - 1))
+        return pages_for(
+            min(self.config.context_length, prompt_length + steps - 1), self.page_size, self.window
+        )
 
     def prepare(self, prompt: list[int]) -> list[int]:
         return prompt[-self.config.context_length:]
@@ -321,6 +342,9 @@ class PagedKVCache:
             # Sliding changes RoPE positions and all earlier hidden states.
             self.release(slot)
             start = 0
+        if self.window:
+            room = pages_for(self.config.context_length, self.page_size, self.window) * self.page_size
+            budget = min(budget, room - len(self._live.get(slot, History()).ids))
         return DecodeChunk(window[start:start+budget], start+budget >= len(window), replay)
 
     def advance(self, window: list[int], token: int) -> list[int]:
@@ -347,7 +371,8 @@ class PagedKVCache:
         self._check(slot)
         with self._lock:
             if self._mapped:
-                return len(self._live.get(slot, History()).ids)
+                entry = self._live.get(slot, History())
+                return entry.base + len(entry.ids)
             return self._state[slot]
 
     def page_table(self, slot: int) -> tuple[int, ...]:
@@ -395,9 +420,22 @@ class PagedKVCache:
                 need += self.pages_for(end) - self.pages_for(start)
                 segments.extend((slot, len(values)))
                 tokens.extend(values)
+            if self.window:
+                limit = (
+                    min(self.num_pages, pages_for(cfg.context_length, self.page_size, self.window))
+                    * self.page_size
+                )
+                if any(
+                    len(self._live.get(slot, History()).ids) + len(values) > limit for slot, values in batch
+                ):
+                    return self._window_append(batch, greedy, limit, shape)
             if self._mapped:
-                plan = PagePlan(self._live, batch, self.page_size, self.num_pages, self.share_prefix)
-                _shape((len(plan.tokens), max(cfg.width, cfg.hidden)))
+                plan = PagePlan(
+                    self._live, batch, self.page_size, self.num_pages, self.share_prefix, self.window
+                )
+                # Parallel GPU prefill checks each bounded tile independently.
+                if self._mesh is None or not self._mesh.has_gpu:
+                    _shape((len(plan.tokens), max(cfg.width, cfg.hidden)))
                 with profiler.record_function("paged forward", category="inference", backend=self.backend,
                                               sequences=len(batch), tokens=len(plan.tokens), reused=plan.reused,
                                               copies=len(plan.copies), unique_sequences=len(plan.spans)):
@@ -427,6 +465,34 @@ class PagedKVCache:
                                             tokens, self._state, self._pool, math.prod(shape))
             self.last_forwarded = len(tokens)
             return _leaf(shape, logits)
+
+    def _window_append(self, batch, greedy, limit, shape):
+        # A large direct append can circle the pool several times. The normal
+        # scheduler already chunks at page boundaries and needs no backup.
+        assert self._mesh is not None
+        old = self._live, self._refs, self._reused, self._copies, self._peak_shared, self.last_forwarded
+        pages = {p for slot, _ in batch for p in self._live.get(slot, History()).pages}
+        saved = self._mesh.backup_pages(pages)
+        out = array("f")
+        forwarded = 0
+        try:
+            for slot, ids in batch:
+                offset = 0
+                while offset < len(ids):
+                    room = limit - len(self._live.get(slot, History()).ids)
+                    if room <= 0:
+                        raise BufferError("Insufficient pages for sliding attention")
+                    row = self._append({slot: ids[offset : offset + room]}, greedy)
+                    offset += room
+                    forwarded += self.last_forwarded
+                    if offset >= len(ids):
+                        out.extend(row._read())
+            self.last_forwarded = forwarded
+            return _leaf(shape, out)
+        except BaseException:
+            self._live, self._refs, self._reused, self._copies, self._peak_shared, self.last_forwarded = old
+            self._mesh.restore_pages(saved)
+            raise
 
     def _mapped_cpu(self, plan):
         cfg = self.config
@@ -482,10 +548,18 @@ class ContinuousBatcher:
     decoder allocates physical pages only when written. Custom state uses
     the same counters in its own units.
     """
-    def __init__(self, model: CausalLM | ParallelLM, *, max_batch_size: int = 8, page_size: int = 16,
-                 num_pages: int | None = None, max_batch_tokens: int | None = None,
-                 device: str | None = None, share_prefix: bool = True,
-                 kv_dtype: Literal["float32", "float16"] | None = None):
+    def __init__(
+        self,
+        model: CausalLM | ParallelLM,
+        *,
+        max_batch_size: int = 8,
+        page_size: int = 16,
+        num_pages: int | None = None,
+        max_batch_tokens: int | None = None,
+        device: str | None = None,
+        share_prefix: bool = True,
+        kv_dtype: Literal["float32", "float16", "int4", "int8"] | None = None,
+    ):
         slots = _positive("max_batch_size", max_batch_size)
         if num_pages is not None:
             slots = min(slots, _positive("num_pages", num_pages))
@@ -674,9 +748,20 @@ class ContinuousBatcher:
         return events
 
 
-def generate_batch(model, prompts, max_new_tokens, *, max_batch_size=8, page_size=16,
-                   num_pages=None, max_batch_tokens=None, device=None, share_prefix=True,
-                   kv_dtype: Literal["float32", "float16"] | None = None, **sampling):
+def generate_batch(
+    model,
+    prompts,
+    max_new_tokens,
+    *,
+    max_batch_size=8,
+    page_size=16,
+    num_pages=None,
+    max_batch_tokens=None,
+    device=None,
+    share_prefix=True,
+    kv_dtype: Literal["float32", "float16", "int4", "int8"] | None = None,
+    **sampling,
+):
     outputs = [_ids(prompt, model.config.vocab_size) for prompt in prompts]
     if type(max_new_tokens) is not int or max_new_tokens < 0:
         raise ValueError("Expected a nonnegative generation length")
@@ -687,7 +772,8 @@ def generate_batch(model, prompts, max_new_tokens, *, max_batch_size=8, page_siz
     if num_pages is None:
         # For a known workload the largest concurrent reservations suffice.
         sizes = (min(model.config.context_length, len(p) + max_new_tokens - 1) for p in outputs)
-        num_pages = sum((n + page_size - 1) // page_size for n in nlargest(slots, sizes))
+        window = getattr(model, "sliding_window", None)
+        num_pages = sum(pages_for(n, page_size, window) for n in nlargest(slots, sizes))
     with ContinuousBatcher(model, max_batch_size=slots, page_size=page_size, device=device,
                            num_pages=num_pages, max_batch_tokens=max_batch_tokens,
                            share_prefix=share_prefix, kv_dtype=kv_dtype) as engine:

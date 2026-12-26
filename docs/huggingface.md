@@ -1,8 +1,10 @@
-# Running Hugging Face checkpoints with Hemera 0.44
+# Running Hugging Face checkpoints with Hemera 0.46
+
+For imported decoders, see [planning inference memory](inference-memory.md) for CPU layer placement, compressed KV, streaming and sliding windows. The default uses full attention and FP32 KV.
 
 For local quantized files see [GGUF inference](gguf.md).
 
-Hemera imports selected Llama and Qwen3 causal decoders for inference. The runtime uses Python 3.15+ and Blood ABI 15. Build with `make inplace` in a checkout or install the matching wheel. PyTorch and Transformers are optional reference tools for developers.
+Hemera imports selected Llama and Qwen3 causal decoders for inference. The runtime uses Python 3.15+ and Blood ABI 16. Build with `make inplace` in a checkout or install the matching wheel. PyTorch and Transformers are optional reference tools for developers.
 
 ## Quick start
 

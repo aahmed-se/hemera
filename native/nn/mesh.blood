@@ -61,9 +61,9 @@ priv fn mesh_run(l: [u64], x: [f32], data: [f32], codes: [u8], requests: [u64], 
         if l.len() != 12 || codes.len() != 0 { fail Error.Shape }
         return page_dense(input, data, cfg.hidden)?
     }
-    let desc = l[12..l.len()]
     let expected = if l[10] == 0 { 12u64 } else { 9u64 }
-    if desc.len() != expected { fail Error.Shape }
+    if l.len() < 12 + expected || (l.len() != 12 + expected && (l[10] != 0 || l.len() < 27)) { fail Error.Shape }
+    let desc = l[12..12 + expected]
     for i in 0..(expected / 3) {
         if desc[3 * i + 2] != 0 || (desc[3 * i] > 2 && desc[3 * i] < 100) { fail Error.Shape }
     }
@@ -74,10 +74,15 @@ priv fn mesh_run(l: [u64], x: [f32], data: [f32], codes: [u8], requests: [u64], 
         let hidden = gated_product(gate, up)?
         mesh_project(hidden, d, desc, data, codes, mut cur)?
     } else {
+        let bits = if l.len() == 24 { 0u64 } else { l[24] }
+        let window = if l.len() == 24 { 0u64 } else { l[25] }
+        if (bits != 0 && bits != 4 && bits != 8) || window > cfg.context_length { fail Error.Shape }
         let kv = l[0] * cfg.kv_heads
-        if count([l[7], l[8], 2, kv])? != pool.len() { fail Error.Shape }
+        if count([l[7], l[8], 2, cfg.kv_heads, cache_words(l[0], bits)])? != pool.len() { fail Error.Shape }
         let batch = mapped_pages(cfg, l[7], l[8], requests, n)?
-        let table = rotation_table(batch.longest, l[0], cfg.rope_base)?
+        let bases = l[if l.len() == 24 { 24u64 } else { 26u64 }..l.len()]
+        if l.len() != 24 && bases.len() != batch.spans.len() { fail Error.Shape }
+        let table = if window == 0 { rotation_table(batch.longest, l[0], cfg.rope_base)? } else { zeros([1, 1])? }
         let q = mesh_project(input, cfg.width, desc, data, codes, mut cur)?
         let k = mesh_project(input, kv, desc, data, codes, mut cur)?
         let v = mesh_project(input, kv, desc, data, codes, mut cur)?
@@ -88,7 +93,7 @@ priv fn mesh_run(l: [u64], x: [f32], data: [f32], codes: [u8], requests: [u64], 
             mesh_rms(mut k.data.view_of_mut(), data[start + l[0]..start + 2 * l[0]], eps)?
             cur.floats += 2 * l[0]
         }
-        let mix = page_attention(cfg, batch, l[8], table, mut pool, move q, k, v)?
+        let mix = page_attention_storage(cfg, batch, l[8], table, mut pool, move q, k, v, bits, window, bases)?
         mesh_project(mix, d, desc, data, codes, mut cur)?
     }
     if cur.floats != data.len() || cur.bytes != codes.len() { fail Error.Shape }

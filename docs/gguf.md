@@ -1,6 +1,8 @@
-# GGUF inference in Hemera 0.44
+# GGUF inference in Hemera 0.46
 
-Run a local quantized Llama or Qwen3 text decoder with Python 3.15+ and the Blood engine. Install the matching wheel or run `make inplace` for ABI 15 in a checkout. The file contains the tokenizer, model metadata and weights. Model downloads are separate. The loader never executes model code or a chat template.
+For imported decoders, see [planning inference memory](inference-memory.md) for CPU layer placement, compressed KV, streaming and sliding windows. The default uses full attention and FP32 KV.
+
+Run a local quantized Llama or Qwen3 text decoder with Python 3.15+ and the Blood engine. Install the matching wheel or run `make inplace` for ABI 16 in a checkout. The file contains the tokenizer, model metadata and weights. Model downloads are separate. The loader never executes model code or a chat template.
 
 ## First run
 

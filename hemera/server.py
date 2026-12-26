@@ -150,12 +150,25 @@ async def _watch(job, reader, writer):
 
 class InferenceServer:
     """Single-model local server. Use 'async with server.listen()' to own its lifetime."""
-    def __init__(self, model: CausalLM | ParallelLM, *, model_id: str = "hemera-mini",
-                 tokenizer: ByteTokenizer | BPETokenizer | HFTokenizer | None = None,
-                 max_batch_size: int = 8, max_batch_tokens: int | None = None, page_size: int = 4,
-                 num_pages: int | None = None, max_requests: int = 32, max_tokens: int = 256,
-                 timeout: float = 60., api_key: str | None = None, profile=None, device: str | None = None,
-                 share_prefix: bool = True, kv_dtype: Literal["float32", "float16"] | None = None):
+    def __init__(
+        self,
+        model: CausalLM | ParallelLM,
+        *,
+        model_id: str = "hemera-mini",
+        tokenizer: ByteTokenizer | BPETokenizer | HFTokenizer | None = None,
+        max_batch_size: int = 8,
+        max_batch_tokens: int | None = None,
+        page_size: int = 4,
+        num_pages: int | None = None,
+        max_requests: int = 32,
+        max_tokens: int = 256,
+        timeout: float = 60.0,
+        api_key: str | None = None,
+        profile=None,
+        device: str | None = None,
+        share_prefix: bool = True,
+        kv_dtype: Literal["float32", "float16", "int4", "int8"] | None = None,
+    ):
         if not isinstance(model_id, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", model_id):
             raise ValueError("Expected a short model ID of letters, digits, dots, dashes or underscores")
         if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
