@@ -88,15 +88,20 @@ def _index(view):
 def load_safetensors(path: str | Path, *, names: Iterable[str] | None = None,
                      copy: bool = False) -> dict[str, Tensor]:
     """Validate every span. Borrow selected weights from a pinned read-only map by default."""
+    return _load_with_metadata(path, names=names, copy=copy)[0]
+
+
+def _load_with_metadata(path, *, names=None, copy=False):
+    """Read metadata and data from the same mapping, even if a writer replaces the path."""
     view = memoryview(mapped_file(path))
-    entries, _ = _index(view)
+    entries, metadata = _index(view)
     if isinstance(names, str):
         names = (names,)
     result = {}
     for name in entries if names is None else names:
         shape, dtype, start, end = entries[name]
         result[name] = from_buffer(view[start:end], shape=shape, dtype=dtype, copy=copy)
-    return result
+    return result, metadata
 
 
 def safetensors_metadata(path: str | Path) -> dict[str, str]:

@@ -12,7 +12,11 @@ priv fn replay(t: Tape, loss: Tensor, x: Tensor, index: u64, value: f32) -> Tape
         } else {
             let a = Tensor { owner: copy.owner, id: node.a }
             let b = Tensor { owner: copy.owner, id: node.b }
-            let _ = record(mut copy, node.op, a, b, node.axis, node.value.dims)?
+            if node.op is .Quantized(idx) {
+                let _ = copy.quantized_linear(a, t.packed[idx])?
+            } else {
+                let _ = record(mut copy, node.op, a, b, node.axis, node.value.dims)?
+            }
         }
     }
     move copy

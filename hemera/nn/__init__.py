@@ -10,9 +10,11 @@ from .attention import (Embedding, LayerNorm, MultiheadAttention, TransformerEnc
 from .moe import MoE, MoEConfig, Routing, grouped_matmul
 from .decoder import (DecoderConfig, CausalLM, GroupedQueryAttention, DecoderBlock, RMSNorm,
                       SwiGLU, rotary_embedding, rms_norm, swiglu)
+from .adapters import AdapterLM, LoRALinear, QuantizedLinear, QuantizedLM
 from ..optim import clip_grad_norm_
 
 __all__ = [
+    "AdapterLM", "LoRALinear", "QuantizedLinear", "QuantizedLM",
     "MoE", "MoEConfig", "Routing", "grouped_matmul",
     "DecoderConfig", "CausalLM", "GroupedQueryAttention", "DecoderBlock", "RMSNorm", "SwiGLU",
     "rotary_embedding", "rms_norm", "swiglu", "Dropout", "SiLU", "token_cross_entropy", "clip_grad_norm_",

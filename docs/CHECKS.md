@@ -1,3 +1,16 @@
+# Hemera 0.32 development checks
+
+Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
+
+| Check | Result |
+|---|---|
+| Source | 52 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
+| Python | 230 passed with Metal and WebGPU available. The optional live RDMA test requires an endpoint. |
+| Adapter parity | 20 comparisons per CPU backend against a separate PyTorch 2.16.0 process. Maximum absolute error across the reference, parallel and Accelerate runs was 3.81e-6. |
+| Mini-GPT | All 12 [adapter runs](adapters.md) improved loss over their initial frozen bases on 7,042 validation targets. The seed-7 NF4 run reproduced the same base, adapter, trainer state and merged weights after a split run. |
+
+The earlier release below used a different validation window policy.
+
 # Hemera 0.9.0 verification
 
 Tested on an Apple M1 Pro with Blood 0.0.22 and Python 3.15.3.

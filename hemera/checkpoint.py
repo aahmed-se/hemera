@@ -10,7 +10,7 @@ from ._files import atomic_write
 from .safetensors import load_safetensors, save_safetensors
 from . import dtypes as dt
 from .optim import Adam, AdamW, Muon, MuonWithAdamW, SGD
-from .nn.decoder import CausalLM
+from .nn import AdapterLM, CausalLM
 from .tensor import Tensor, _shape, _leaf, _rng
 
 
@@ -127,6 +127,8 @@ def save_checkpoint(path, model, optimizer=None, *, epoch=0):
     record = {"version": 1, "tensors": _records(model.state_dict()), "epoch": epoch}
     if isinstance(model, CausalLM):
         record["decoder_config"] = model.config.to_dict()
+    if isinstance(model, AdapterLM):
+        record["adapter"] = model.adapter_metadata()
     record["rng_state"] = _rng.getstate()
     if optimizer is not None:
         record["optimizer"] = _optimizer_record(model, optimizer)
@@ -182,6 +184,8 @@ def load_checkpoint(path, model, optimizer=None):
     if "decoder_config" in record and (
             not isinstance(model, CausalLM) or model.config.to_dict() != record["decoder_config"]):
         raise ValueError("Decoder configuration does not match the training checkpoint")
+    if record.get("adapter") != (model.adapter_metadata() if isinstance(model, AdapterLM) else None):
+        raise ValueError("Adapter configuration or base weights differ")
     epoch = record.get("epoch", 0)
     if type(epoch) is not int or epoch < 0:
         raise ValueError("Invalid checkpoint epoch")

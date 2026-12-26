@@ -1,6 +1,6 @@
 namespace hemera
 
-// ABI 6. Decoder flags above dropout bits select precision and attention. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
+// ABI 7. Code 46 carries a packed projection. Decoder flags above dropout bits select precision and attention. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
 // Code 31 is FP16-input matmul. Leaves are (0, rank, dims...), reshapes (18, src, rank, dims...).
 // Windows carry kernel, stride and padding, swaps carry two axes. Other
 // instructions are (op, src, rhs_or_axis). References index previous
@@ -106,6 +106,10 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
                 if words > program.len() - pc { fail Error.InvalidProgram }
                 let decoded = decode_graph(mut tape, tensors, tensors[a], program[pc..pc + words], b, code == 35, code == 38)?
                 tensors.push(decoded)
+                pc += words
+            } else if code == 46 {
+                let (w, words) = unpack_program(b, program[pc..program.len()])?
+                tensors.push(packed_record(mut tape, tensors[a], move w)?)
                 pc += words
             } else if code == 40 || code == 43 {
                 // [40, x, groups, precision, weight IDs..., row counts...]
@@ -213,7 +217,7 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 6 }
+pub fn abi_version() -> i32 { 7 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }

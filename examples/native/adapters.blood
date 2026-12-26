@@ -1,0 +1,34 @@
+namespace hemera.adapter_demo
+
+/// Train a rank-one update to a frozen NF4 projection on the CPU.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.Reference, std.sys.SystemStdio } {
+        let w = hemera.quantize(1, 4, [1.0f32, -0.5f32, 0.0f32, 0.5f32], .NF4)?
+        let a = Vec.filled(4, 0.25f32)
+        let b = Vec.filled(1, 0.0f32)
+        let bytes = w.nbytes()
+        let peak = w.scales()[0]
+        std.sys.Stdio.eprintln("Frozen weight  ${bytes} bytes, peak ${peak}")
+        for step in 0..24 {
+            let t = hemera.Tape.new()
+            let x = t.tensor(1, 4, [1.0f32, 1.0f32, 0.0f32, 1.0f32])?
+            let left = t.tensor(1, 4, a)?
+            let right = t.tensor(1, 1, b)?
+            let base = t.quantized_linear(x, w)?
+            let y = t.lora(x, base, left, right, 1.0f32)?
+            let target = t.tensor(1, 1, [3.0f32])?
+            let loss = t.mse(y, target)?
+            t.backward(loss)?
+            hemera.sgd(mut a.view_of_mut(), t.grad(left)?, 0.05f32)?
+            hemera.sgd(mut b.view_of_mut(), t.grad(right)?, 0.05f32)?
+            if step == 0 || step == 23 {
+                let value = t.item(loss)?
+                std.sys.Stdio.eprintln("Step ${step}  loss ${value}")
+            }
+        }
+        let merged = w.dequantize()
+        for i in 0..4 { merged[i] += a[i] * b[0] }
+        let prediction = merged[0] + merged[1] + merged[3]
+        std.sys.Stdio.eprintln("Merged prediction  ${prediction}")
+    }
+}

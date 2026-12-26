@@ -12,7 +12,7 @@ from .checkpoint import _optimizer_record, _restore_optimizer, _names
 from .amp import GradScaler
 from .dtypes import DType, float16, float32
 from .distributed import ProcessGroup, ShardedOptimizer, _configuration, _rank_plan
-from .nn import CausalLM
+from .nn import AdapterLM, CausalLM
 from .optim import clip_grad_norm_
 from .planning import Hardware, TrainingPlan, plan
 from .safetensors import save_safetensors, _index
@@ -114,6 +114,8 @@ class Trainer:
         options: dict[str, object] = dict(config=self.model.config.to_dict(), schedule=asdict(self.schedule) if self.schedule else None,
                     accumulation_steps=self.accumulation_steps, max_grad_norm=self.max_grad_norm,
                     dataset=dataset)
+        if isinstance(self.model, AdapterLM):
+            options["adapter"] = self.model.adapter_metadata()
         if self.precision != float32:
             options["precision"] = str(self.precision)
         if self.group is not None:

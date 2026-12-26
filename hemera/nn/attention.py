@@ -2,11 +2,13 @@
 import math
 import operator
 
-from ..tensor import _op, _shape, _as_tensor, zeros, ones, randn, _CAUSAL, _MASK_KEYS, _ATTENTION, _broadcast
+from ..tensor import Tensor, _op, _shape, _as_tensor, zeros, ones, randn, _CAUSAL, _MASK_KEYS, _ATTENTION, _broadcast
 from .modules import Linear, Module, Parameter
 
 
 class Embedding(Module):
+    weight: Tensor
+
     def __init__(self, num_embeddings, embedding_dim, *, std=1.0):
         weights = randn(num_embeddings, embedding_dim)
         self.weight = Parameter(weights if std == 1.0 else weights * std)

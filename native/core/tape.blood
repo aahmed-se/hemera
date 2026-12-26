@@ -23,12 +23,13 @@ pub struct Tape {
     priv attention_mode: AttentionMode = AttentionMode.Auto,
     priv owner: u64,
     priv nodes: Vec<Node>,
+    priv packed: Vec<QuantizedWeight>,
     priv groups: Vec<Vec<RowGroup>>,
     priv grads: Vec<Vec<f32>>
 }
 
 pub fn Tape.new(mixed: bool = false) -> Tape {
-    Tape { mixed, blocked_attention: false, direct_groups: false, owner: std.sync.next_unique_id(), nodes: [], groups: [], grads: [] }
+    Tape { mixed, blocked_attention: false, direct_groups: false, owner: std.sync.next_unique_id(), nodes: [], groups: [], packed: [], grads: [] }
 }
 
 /// Choose matrix input precision for subsequently recorded projections.
@@ -124,7 +125,7 @@ pub fn Tape.grad(t: Tape, x: Tensor) -> [f32] from { t } fails { Error } {
 
 priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix needs { Compute } fails { Error } {
     match op {
-        .Leaf | .Attention(_) | .Grouped(_) => fail Error.InvalidProgram
+        .Leaf | .Quantized(_) | .Attention(_) | .Grouped(_) => fail Error.InvalidProgram
         .TopK => best_routes(a, axis)?
         .Histogram => route_histogram(a, b, axis)?
         .Projection(handle) => if axis == 2 {
@@ -319,4 +320,12 @@ priv fn append_objective(mut tape: Tape, mean: f32, logits: u64, labels: u64) ->
 
 priv fn append_grouped(mut t: Tape, move value: Matrix, id: u64, src: u64) -> Tensor {
     t.append(move value, Op.Grouped(id), src, src, 0)
+}
+
+priv fn packed_record(mut t: Tape, x: Tensor, move w: QuantizedWeight) -> Tensor fails { Error } {
+    t.check(x)?
+    let value = packed_forward(t.nodes[x.id].value, w)?
+    let idx = t.packed.len()
+    t.packed.push(move w)
+    t.append(move value, Op.Quantized(idx), x.id, x.id, 0)
 }

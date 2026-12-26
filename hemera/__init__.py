@@ -8,6 +8,7 @@ from .devices import Device, DeviceError, DeviceTensor, require_same_device, upl
 from .shapes import Shape, ShapeError, check_shapes
 from .tensor import (Tensor, tensor, from_buffer, from_numpy, ones, zeros, randn, backend, get_backend,
                      available_backends, manual_seed, no_grad, autocast)
+from .quantization import QuantizedWeight, quantize
 from . import autograd, nn, optim, metal, distributed, webgpu, rdma, profiler
 from .storage import profile_storage, clear_workspace
 from .dlpack import from_dlpack
@@ -25,8 +26,8 @@ from .trainer import Trainer, LRSchedule
 from .planning import Hardware, TrainingPlan, plan
 from .streams import Stream, StreamTensor, StreamStats, Event
 
-__version__ = "0.30.0.dev0"
-__all__ = ["profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",
+__version__ = "0.32.0.dev0"
+__all__ = ["quantize", "QuantizedWeight", "profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",
            "DType", "float32", "float16", "bfloat16", "int32", "int64", "uint8", "bool",
            "from_buffer", "from_numpy", "from_dlpack", "profile_storage", "clear_workspace", "Tensor", "Shape", "ShapeError", "check_shapes", "tensor", "ones", "zeros", "randn", "backend", "get_backend",
            "available_backends", "manual_seed", "no_grad", "autocast", "autograd", "gradcheck", "nn", "optim", "metal", "distributed", "webgpu",

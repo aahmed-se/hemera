@@ -184,7 +184,7 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
         }
         .TopK => {}
         .Histogram => { gb = Vec.filled(b.data.len(), 0.0f32) }
-        .Leaf | .Grouped(_) | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope => fail Error.InvalidProgram
+        .Leaf | .Quantized(_) | .Grouped(_) | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope => fail Error.InvalidProgram
     }
     (move ga, move gb)
 }
@@ -246,6 +246,8 @@ priv fn reverse_pass(mut t: Tape, loss: Tensor, seed: [f32], consume: bool, move
                 if grads[weight].len() == 0 { grads[weight] = weights[i].clone() }
                 else { for j in 0..weights[i].len() { grads[weight][j] += weights[i][j] } }
             }
+        } else if t.nodes[cursor].op is .Quantized(id) {
+            accumulate(mut grads[a], packed_backward(t.packed[id], grads[cursor]))
         } else if t.nodes[cursor].op is .Attention(spec) {
             let (dq, dk, dv) = attention_backward(t, t.nodes[cursor], spec, grads[cursor])?
             accumulate(mut grads[a], move dq)

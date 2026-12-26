@@ -2,9 +2,22 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## Fine-tune the bundled model
+
+Run `make inplace` from the source checkout. Use the matching Python 3.15+ wheel in the standalone starter.
+
+```sh
+python3.15 -m mini_gpt.finetune --format nf4 --out runs/nf4 --steps 40 --merge
+python3.15 -m mini_gpt.score_adapter runs/nf4
+python3.15 -m mini_gpt.finetune --out runs/nf4 --resume --steps 10
+python3.15 -m mini_gpt.finetune --format float32 --out runs/lora --steps 40
+```
+
+The [adapter guide](../docs/adapters.md) explains how to use custom text, select projections, compare storage and load the saved model. Each run validates the reloaded adapter against the held-out corpus.
+
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.30 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.32 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

@@ -1,0 +1,59 @@
+namespace hemera
+
+priv fn quant_format(id: u64) -> QuantFormat fails { Error } {
+    match id {
+        0 => QuantFormat.Int8
+        1 => QuantFormat.Int4
+        2 => QuantFormat.NF4
+        _ => fail Error.InvalidProgram
+    }
+}
+
+// After [46, src, rows]: cols, format, block size, two FP32 scales
+// per word, then eight packed bytes per word. Each section is padded.
+priv fn unpack_program(rows: u64, words: [u64]) -> (QuantizedWeight, u64) fails { Error } {
+    if words.len() < 3 { fail Error.InvalidProgram }
+    let cols = words[0]
+    let format = quant_format(words[1])?
+    let block = words[2]
+    let (bytes, groups) = packed_sizes(rows, cols, format, block)?
+    let offset = 3 + (groups + 1) / 2
+    let n = offset + (bytes + 7) / 8
+    if n > words.len() { fail Error.InvalidProgram }
+    let scales = Vec.filled(groups, 0.0f32)
+    for i in 0..groups {
+        let bits = words[3 + i / 2]
+        scales[i] = std.f32.from_bits(if i % 2 == 0 { (bits & 0xffffffffu64).to_u32() } else { (bits >> 32).to_u32() })
+    }
+    let codes = Vec.filled(bytes, 0u8)
+    let word = 0u64
+    for i in 0..bytes {
+        if i % 8 == 0 { word = words[offset + i / 8] }
+        codes[i] = (word & 255).to_u8()
+        word = word >> 8
+    }
+    let w = QuantizedWeight { rows, cols, format, block, codes: move codes, scales: move scales }
+    check_packed(w)?
+    (move w, n)
+}
+
+@export("hm_quantize")
+pub fn pack_weight(rows: u64, cols: u64, kind: u64, block: u64, src: [f32], mut dst: [u8], mut scales: [f32]) -> i32 {
+    try {
+        let w = quantize(rows, cols, src, quant_format(kind)?, block)?
+        if dst.len() != w.codes.len() || scales.len() != w.scales.len() { return 1 }
+        for i in 0..dst.len() { dst[i] = w.codes[i] }
+        for i in 0..scales.len() { scales[i] = w.scales[i] }
+        0
+    } catch { err => status(err) }
+}
+
+@export("hm_dequantize")
+pub fn unpack_weight(rows: u64, words: [u64], mut result: [f32]) -> i32 {
+    try {
+        let (w, used) = unpack_program(rows, words)?
+        if used != words.len() || result.len() != rows * w.cols { return 1 }
+        for i in 0..rows { decode_row(w, i, mut result[i * w.cols..(i + 1) * w.cols]) }
+        0
+    } catch { err => status(err) }
+}

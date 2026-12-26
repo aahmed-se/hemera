@@ -27,6 +27,7 @@ _ROPE, _MASK_KEYS, _TOKEN_LOSS, _ATTENTION, _MM16 = range(27, 32)
 _DECODER, _GREEDY = 34, 35
 _SLICE, _ROUND, _CHECKPOINT_DECODER = 36, 37, 38
 _GROUPED, _TOPK, _HISTOGRAM, _ROUTED = 40, 41, 42, 43
+_QUANTIZED_LINEAR = 46
 
 
 def available_backends():
@@ -267,6 +268,11 @@ def _run(root, backward=False, seed=None, only=None):
                 plan.extend((node.op, src, len(parents) - 1, *node.axis[:4]))
                 plan.extend(indices[p] for p in parents[1:])
                 plan.extend(node.axis[4:])
+            elif node.op == _QUANTIZED_LINEAR:
+                if gpu:
+                    raise DeviceError("Packed projections require a CPU backend")
+                plan.extend((_QUANTIZED_LINEAR, src, node.axis.shape[0]))
+                node.axis._append(plan)
             elif node.op == _GROUPED:
                 plan.extend((_GROUPED, src, len(parents) - 1, node.axis[0],
                              *(indices[p] for p in parents[1:]), *node.axis[1:]))
@@ -306,9 +312,11 @@ def _run(root, backward=False, seed=None, only=None):
     if trace:
         from collections import Counter
         codes = {v: k[1:].lower() for k, v in globals().items()
-                 if k.startswith("_") and type(v) is int and 0 < v <= 43}
+                 if k.startswith("_") and type(v) is int and 0 < v <= 46}
         ops = Counter(codes.get(node.op, str(node.op)) for node in indices if node.op)
         fields = dict(backend=get_backend(), nodes=len(indices), ops=dict(ops), input_bytes=len(inputs)*4)
+        if packed := sum(n.axis.nbytes for n in indices if n.op == _QUANTIZED_LINEAR):
+            fields["packed_weight_bytes"] = packed
         if trace.shapes:
             fields["output_shape"] = root.shape
         with trace.span("forward + backward" if backward else "forward", "native", **fields):

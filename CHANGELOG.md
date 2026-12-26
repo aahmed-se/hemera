@@ -2,6 +2,8 @@
 
 | Version | Main additions |
 |---|---|
+| 0.32 (development) | [LoRA and QLoRA](docs/adapters.md) with frozen dense decoders, adapter-only SafeTensors, exact trainer resume, FP32 merge and mini-GPT fine-tuning |
+| 0.31 (development) | [Weight quantization](docs/adapters.md) with INT8, INT4, NF4, direct packed CPU forward and backward, and standalone compressed decoders |
 | 0.30 (development) | [Training profiler](docs/fabric.md) with per-rank timelines, communication bytes, sampled steps, stream activity, an offline report and Perfetto traces |
 | 0.29 (development) | [Linux RDMA and TCP](docs/fabric.md) with explicit rendezvous, verbs device enumeration, external ranks and sharded training over rdma-core rsockets |
 | 0.28 (development) | [Sharded optimizer state](docs/distributed.md), per-worker memory estimates and collective checkpoint directories with checksum validation |

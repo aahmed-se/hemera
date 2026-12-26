@@ -1,0 +1,43 @@
+namespace hemera
+
+priv fn check_quantized(kind: QuantFormat) needs { Compute } fails { Error } {
+    let w = quantize(3, 3, [1.0f32, 0.0f32, -2.0f32, 0.0f32, 0.0f32, 0.0f32, -3.0f32, 3.0f32, 1.0f32], kind, 2)?
+    assert w.scales().len() == 6
+    assert w.nbytes() == (if kind == QuantFormat.Int8 { 33u64 } else { 29u64 })
+    let data = w.dequantize()
+    assert data[0] == 1.0f32 && data[2] == -2.0f32 && data[5] == 0.0f32 && data[8] == 1.0f32
+    let t = Tape.new()
+    let x = t.nd([1, 1, 3], [2.0f32, 1.0f32, 1.0f32])?
+    let y = t.quantized_linear(x, w)?
+    let loss = t.sum(y)?
+    assert t.item(loss)? == -2.0f32
+    assert t.gradcheck(loss, x)?
+    t.backward(loss)?
+    let g = t.grad(x)?
+    assert g[0] == -2.0f32 && g[1] == 3.0f32 && g[2] == -1.0f32
+}
+
+test "packed odd rows, partial blocks, zero scales and input adjoint" {
+    provide { Reference } {
+        check_quantized(.Int8)?
+        check_quantized(.Int4)?
+        check_quantized(.NF4)?
+    }
+}
+
+test "LoRA derivatives through packed and residual branches" {
+    provide { Reference } {
+        let w = quantize(2, 2, [1.0f32, -1.0f32, 0.0f32, 1.0f32], .NF4)?
+        let t = Tape.new()
+        let x = t.tensor(1, 2, [2.0f32, 3.0f32])?
+        let a = t.tensor(1, 2, [0.5f32, -0.25f32])?
+        let b = t.tensor(2, 1, [1.0f32, 0.5f32])?
+        let base = t.quantized_linear(x, w)?
+        let y = t.lora(x, base, a, b, 2.0f32)?
+        let loss = t.sum(y)?
+        assert t.item(loss)? == 2.75f32
+        assert t.gradcheck(loss, x)?
+        assert t.gradcheck(loss, a)?
+        assert t.gradcheck(loss, b)?
+    }
+}

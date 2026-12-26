@@ -120,6 +120,8 @@ def swiglu(gate, up):
 
 
 class RMSNorm(Module):
+    weight: Tensor
+
     def __init__(self, width, eps=1e-6):
         if not math.isfinite(eps) or eps <= 0:
             raise ValueError("Expected positive finite eps")

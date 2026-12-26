@@ -6,7 +6,17 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.30 adds [training profiles and optional Linux RDMA](docs/fabric.md). Profile the bundled decoder with `python3 -m mini_gpt.pretrain --devices cpu cpu --shard-optimizer --pack --steps 20 --out runs/pair --profile profiles/pair --profile-warmup 2 --profile-steps 10`. Open `profiles/pair/report.html` for an offline comparison of the workers or use `trace.json` in Perfetto.
+Version 0.32 adds [LoRA and QLoRA](docs/adapters.md) for dense, tied decoders. Version 0.31 added packed INT8, INT4 and NF4 projections on the CPU. Fine-tune the bundled mini-GPT with Python 3.15+ and the reference Blood backend.
+
+```sh
+make inplace
+python3.15 -m mini_gpt.finetune --out runs/nf4 --steps 40 --merge
+python3.15 -m mini_gpt.finetune --out runs/nf4 --resume --steps 10
+```
+
+The default run trains 896 parameters. It writes a packed base, a separate adapter, an exact training snapshot and held-out loss measurements. Use `--format float32` in a new directory for ordinary LoRA. The [native Blood example](examples/native/adapters.blood) trains a rank-one update.
+
+For [training profiles and optional Linux RDMA](docs/fabric.md), profile the bundled decoder with `python3 -m mini_gpt.pretrain --devices cpu cpu --shard-optimizer --pack --steps 20 --out runs/pair --profile profiles/pair --profile-warmup 2 --profile-steps 10`. Open `profiles/pair/report.html` for an offline comparison of the workers or use `trace.json` in Perfetto.
 
 The [distributed trainer](docs/distributed.md) uses local socket pairs by default. Externally launched workers can select TCP or rdma-core rsockets for host-memory transfers over InfiniBand or RoCE. The Linux RDMA libraries are optional and loaded on demand. Use `--resume --out runs/pair` to restore the local example.
 

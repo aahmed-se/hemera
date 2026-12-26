@@ -1,0 +1,193 @@
+namespace hemera
+
+/// Packed row-major weight [output, input]. Blocks restart in each row.
+/// Symmetric integer codes use offsets 127 and 7. NF4 uses a fixed table.
+/// Even logical indices occupy the low nibble. Only the final byte is padded.
+@derive(Copy, Eq)
+pub enum QuantFormat { Int8, Int4, NF4 }
+
+pub struct QuantizedWeight {
+    priv rows: u64, priv cols: u64, priv format: QuantFormat, priv block: u64,
+    priv codes: Vec<u8>, priv scales: Vec<f32>
+}
+
+pub fn QuantizedWeight.codes(w: QuantizedWeight) -> [u8] from { w } { w.codes.view_of() }
+pub fn QuantizedWeight.scales(w: QuantizedWeight) -> [f32] from { w } { w.scales.view_of() }
+pub fn QuantizedWeight.nbytes(w: QuantizedWeight) -> u64 { w.codes.len() + 4 * w.scales.len() }
+
+priv fn packed_sizes(rows: u64, cols: u64, format: QuantFormat, block: u64) -> (u64, u64) fails { Error } {
+    let n = size(rows, cols)?
+    if block == 0 || block > MAX_ITEMS { fail Error.Shape }
+    let bytes = if format == QuantFormat.Int8 { n } else { (n + 1) / 2 }
+    (bytes, rows * (1 + (cols - 1) / block))
+}
+
+// Normalized NF4 levels from bitsandbytes functional.get_4bit_type.
+priv fn nf4(code: u8) -> f32 {
+    match code {
+        0 => -1.0f32
+        1 => -0.696192801f32
+        2 => -0.525073051f32
+        3 => -0.394917488f32
+        4 => -0.284441382f32
+        5 => -0.184773430f32
+        6 => -0.091050036f32
+        7 => 0.0f32
+        8 => 0.079580300f32
+        9 => 0.160930201f32
+        10 => 0.246112302f32
+        11 => 0.337915242f32
+        12 => 0.440709829f32
+        13 => 0.562617004f32
+        14 => 0.722956836f32
+        _ => 1.0f32
+    }
+}
+
+priv fn quant_code(x: f32, format: QuantFormat) -> u8 {
+    if format == QuantFormat.NF4 {
+        let lo = 0u8
+        let hi = 15u8
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if x <= (nf4(mid) + nf4(mid + 1)) * 0.5f32 { hi = mid }
+            else { lo = mid + 1 }
+        }
+        return lo
+    }
+    let limit = if format == QuantFormat.Int8 { 127u64 } else { 7u64 }
+    let v = (x.abs() * limit.to_f32() + 0.5f32).to_u64()
+    if x < 0.0f32 { (limit - v).to_u8() } else { (limit + v).to_u8() }
+}
+
+pub fn quantize(rows: u64, cols: u64, values: [f32], format: QuantFormat, block: u64 = 64) -> QuantizedWeight fails { Error } {
+    let (bytes, groups) = packed_sizes(rows, cols, format, block)?
+    if values.len() != rows * cols { fail Error.Shape }
+    let codes = Vec.filled(bytes, 0u8)
+    let scales = Vec.filled(groups, 0.0f32)
+    let g = 0u64
+    for row in 0..rows {
+        let pos = row * cols
+        let end = pos + cols
+        while pos < end {
+            let stop = if pos + block < end { pos + block } else { end }
+            let peak = 0.0f32
+            for i in pos..stop {
+                if !values[i].is_finite() { fail Error.PrecisionOverflow }
+                if values[i].abs() > peak { peak = values[i].abs() }
+            }
+            scales[g] = peak
+            for i in pos..stop {
+                let code = quant_code(if peak == 0.0f32 { 0.0f32 } else { values[i] / peak }, format)
+                if format == QuantFormat.Int8 { codes[i] = code }
+                else if i % 2 == 0 { codes[i / 2] = code }
+                else { codes[i / 2] = codes[i / 2] | (code << 4) }
+            }
+            g += 1
+            pos = stop
+        }
+    }
+    QuantizedWeight { rows, cols, format, block, codes: move codes, scales: move scales }
+}
+
+priv fn check_packed(w: QuantizedWeight) fails { Error } {
+    for scale in w.scales {
+        if !scale.is_finite() || scale < 0.0f32 { fail Error.InvalidProgram }
+    }
+    if w.format != QuantFormat.Int8 && w.rows * w.cols % 2 == 1 && w.codes[w.codes.len() - 1] > 15 {
+        fail Error.InvalidProgram
+    }
+    if w.format == QuantFormat.Int8 {
+        for c in w.codes { if c == 255 { fail Error.InvalidProgram } }
+    } else if w.format == QuantFormat.Int4 {
+        for c in w.codes { if (c & 15) == 15 || (c >> 4) == 15 { fail Error.InvalidProgram } }
+    }
+}
+
+priv fn decode_row(w: QuantizedWeight, row: u64, mut dst: [f32]) {
+    let g = row * (1 + (w.cols - 1) / w.block)
+    let pos = 0u64
+    while pos < w.cols {
+        let stop = if pos + w.block < w.cols { pos + w.block } else { w.cols }
+        let scale = w.scales[g]
+        for j in pos..stop {
+            let i = row * w.cols + j
+            if w.format == QuantFormat.Int8 {
+                dst[j] = ((w.codes[i].to_f32() - 127.0f32) / 127.0f32) * scale
+            } else {
+                let c = if i % 2 == 0 { w.codes[i / 2] & 15 } else { w.codes[i / 2] >> 4 }
+                let level = if w.format == QuantFormat.NF4 { nf4(c) } else { (c.to_f32() - 7.0f32) / 7.0f32 }
+                dst[j] = level * scale
+            }
+        }
+        g += 1
+        pos = stop
+    }
+}
+
+pub fn QuantizedWeight.dequantize(w: QuantizedWeight) -> Vec<f32> {
+    let data = Vec.filled(w.rows * w.cols, 0.0f32)
+    for row in 0..w.rows {
+        decode_row(w, row, mut data[row * w.cols..(row + 1) * w.cols])
+    }
+    move data
+}
+
+// Reuse a single decoded row for every token, including in the adjoint.
+priv fn packed_forward(x: Matrix, w: QuantizedWeight) -> Matrix fails { Error } {
+    let rank = x.dims.len()
+    if rank == 0 || x.dims[rank - 1] != w.cols { fail Error.Shape }
+    let dims = x.dims.clone()
+    dims[rank - 1] = w.rows
+    let out = zeros(move dims)?
+    let row = Vec.filled(w.cols, 0.0f32)
+    for i in 0..w.rows {
+        decode_row(w, i, mut row.view_of_mut())
+        for token in 0..(x.data.len() / w.cols) {
+            let total = 0.0f32
+            for j in 0..w.cols { total += x.data[token * w.cols + j] * row[j] }
+            out.data[token * w.rows + i] = total
+        }
+    }
+    move out
+}
+
+priv fn packed_backward(w: QuantizedWeight, grad: [f32]) -> Vec<f32> {
+    let tokens = grad.len() / w.rows
+    let dx = Vec.filled(tokens * w.cols, 0.0f32)
+    let row = Vec.filled(w.cols, 0.0f32)
+    for i in 0..w.rows {
+        decode_row(w, i, mut row.view_of_mut())
+        for token in 0..tokens {
+            let g = grad[token * w.rows + i]
+            for j in 0..w.cols { dx[token * w.cols + j] += g * row[j] }
+        }
+    }
+    move dx
+}
+
+pub fn Tape.quantized_linear(mut t: Tape, x: Tensor, w: QuantizedWeight) -> Tensor fails { Error } {
+    packed_record(mut t, x, QuantizedWeight { rows: w.rows, cols: w.cols, format: w.format,
+        block: w.block, codes: w.codes.clone(), scales: w.scales.clone() })?
+}
+
+/// Add a low-rank update to either a dense or packed projection.
+/// A has shape [rank, input] and B has shape [output, rank].
+pub fn Tape.lora(mut t: Tape, x: Tensor, base: Tensor, a: Tensor, b: Tensor, alpha: f32) -> Tensor needs { Compute } fails { Error } {
+    let ad = t.dims(a)?
+    let bd = t.dims(b)?
+    let xd = t.dims(x)?
+    let yd = t.dims(base)?
+    if ad.len() != 2 || bd.len() != 2 || xd.len() == 0 || xd.len() != yd.len() ||
+            ad[0] != bd[1] || ad[1] != xd[xd.len() - 1] || bd[0] != yd[yd.len() - 1] ||
+            !alpha.is_finite() || alpha <= 0.0f32 { fail Error.Shape }
+    for i in 0..(xd.len() - 1) { if xd[i] != yd[i] { fail Error.Shape } }
+    let scale = alpha / ad[0].to_f32()
+    let at = t.transpose(a)?
+    let bt = t.transpose(b)?
+    let low = t.matmul(x, at)?
+    let delta = t.matmul(low, bt)?
+    let factor = t.scalar(scale)?
+    let update = t.mul(delta, factor)?
+    t.add(base, update)?
+}

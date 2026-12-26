@@ -16,6 +16,8 @@ _us = [ct.POINTER(_u), _n]
 _bytes = [ct.POINTER(ct.c_uint8), _n]
 _halves = [ct.POINTER(ct.c_uint16), _n]
 for _key, _signature in {
+    "hm_quantize": [_u] * 4 + _fs + _bytes + _fs,
+    "hm_dequantize": [_u] + _us + _fs,
     "hm_arrow_column": _bytes + [_u, _i] + _bytes + _us,
     "hm_arrow_text": _bytes * 2 + _us + _bytes + _us,
     "hm_bpe": _bytes + _us * 3,
@@ -76,7 +78,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 6:
+if _call(_lib.hm_abi) != 7:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -139,6 +141,19 @@ _ZERO = array("f", [0])
 
 def zeros(n):
     return _ZERO * n
+
+
+def quantize(rows, cols, kind, block, values):
+    codes = bytearray(rows * cols if kind == 0 else (rows * cols + 1) // 2)
+    scales = zeros(rows * ((cols + block - 1) // block))
+    _checked(_lib.hm_quantize, rows, cols, kind, block, *_slice(values), *_octets(codes), *_slice(scales))
+    return bytes(codes), scales.tobytes()
+
+
+def dequantize(rows, cols, program):
+    values = zeros(rows * cols)
+    _checked(_lib.hm_dequantize, rows, *_slice(program), *_slice(values))
+    return values
 
 
 def evaluate(program, inputs, count, backward, backend, seed=None, residents=(), *, workspace=None):
