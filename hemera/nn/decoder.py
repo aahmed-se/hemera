@@ -361,7 +361,15 @@ class CausalLM(Module):
                 return token_cross_entropy(logits, targets)
         return token_cross_entropy(self(ids, key_padding_mask=key_padding_mask), targets)
 
-    def generate(self, prompt, max_new_tokens, *, temperature=0.0, top_k=None, seed=None, eos_id=None):
+    def generate_batch(self, prompts, max_new_tokens, *, temperature=0.0, top_k=None, seed=None,
+                       eos_id=None, max_batch_size=8, page_size=16, num_pages=None, max_batch_tokens=None):
+        """Generate in prompt order using one continuously refilled CPU page pool."""
+        from ..inference import generate_batch
+        return generate_batch(self, prompts, max_new_tokens, temperature=temperature, top_k=top_k,
+                              seed=seed, eos_id=eos_id, max_batch_size=max_batch_size, page_size=page_size,
+                              num_pages=num_pages, max_batch_tokens=max_batch_tokens)
+
+    def generate(self, prompt, max_new_tokens, *, temperature=0.0, top_k=None, seed=None, eos_id=None, paged=False):
         """Return one prompt plus generated IDs. Zero temperature selects the most likely token."""
         tokens = [operator.index(i) for i in prompt]
         steps = operator.index(max_new_tokens)
@@ -373,6 +381,10 @@ class CausalLM(Module):
         k = vocab if top_k is None else operator.index(top_k)
         if not 1 <= k <= vocab or (eos_id is not None and not 0 <= eos_id < vocab):
             raise ValueError("Invalid top_k or EOS token")
+        if type(paged) is not bool:
+            raise TypeError("paged must be a bool")
+        if paged:
+            return self.generate_batch([tokens], steps, temperature=temperature, top_k=k, seed=seed, eos_id=eos_id)[0]
         rng = random.Random(seed)
         modes = [(m, m.training) for m in self.modules()]
         try:
@@ -401,13 +413,7 @@ class CausalLM(Module):
                     scores = self(context)._read()[-vocab:]
                     if not all(map(math.isfinite, scores)):
                         raise ValueError("Nonfinite generation logits")
-                    if temperature == 0:
-                        choice = max(range(vocab), key=scores.__getitem__)
-                    else:
-                        order = sorted(range(vocab), key=scores.__getitem__, reverse=True)[:k]
-                        choice = order[0]
-                        probs = [math.exp((scores[i] - scores[choice]) / temperature) for i in order]
-                        choice = rng.choices(order, weights=probs, k=1)[0]
+                    choice = _sample_token(scores, temperature, k, rng)
                     tokens.append(choice)
                     if choice == eos_id:
                         break
@@ -415,3 +421,13 @@ class CausalLM(Module):
             for module, mode in modes:
                 module.training = mode
         return tokens
+
+
+def _sample_token(scores, temperature, k, rng):
+    vocab = range(len(scores))
+    if temperature == 0:
+        return max(vocab, key=scores.__getitem__)
+    order = sorted(vocab, key=scores.__getitem__, reverse=True)[:k]
+    peak = scores[order[0]]
+    probs = [math.exp((scores[i] - peak) / temperature) for i in order]
+    return rng.choices(order, weights=probs, k=1)[0]

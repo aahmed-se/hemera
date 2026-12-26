@@ -204,6 +204,20 @@ class Profile:
                     traffic[k] += fields[k]
             if event["cat"] == "training" and "tokens" in fields:
                 steps.append(dict(duration_us=event["dur"], **fields))
+        batches = [e for e in events if e["cat"] == "inference" and e["name"] == "continuous batch"
+                   and {"generated", "forwarded", "replays", "pages", "sequences"} <= e["args"].keys()
+                   and "error" not in e["args"]]
+        inference = {}
+        if batches:
+            durations = [b["dur"] for b in batches]
+            emitted = sum(b["args"]["generated"] for b in batches)
+            inference = dict(ticks=len(batches), generated=emitted,
+                             forwarded=sum(b["args"]["forwarded"] for b in batches),
+                             replays=sum(b["args"]["replays"] for b in batches),
+                             peak_pages=max(b["args"]["pages"] for b in batches),
+                             peak_batch=max(b["args"]["sequences"] for b in batches),
+                             tokens_per_second=emitted * 1e6 / sum(durations) if sum(durations) else None,
+                             p50_us=_percentile(durations, .5), p95_us=_percentile(durations, .95))
         timings = [s["duration_us"] for s in steps]
         tokens = sum(s["tokens"] for s in steps)
         table: list[dict[str, Any]] = [dict(category=cat, name=name, calls=len(times), total_us=sum(times),
@@ -213,7 +227,7 @@ class Profile:
                     warmup=self.warmup, active=self.active, updates=len(steps), tokens=tokens,
                     tokens_per_second=tokens * 1e6 / sum(timings) if sum(timings) else None,
                     step_p50_us=_percentile(timings, .5), step_p95_us=_percentile(timings, .95),
-                    communication=dict(traffic), graph_ops=dict(ops), steps=steps,
+                    communication=dict(traffic), graph_ops=dict(ops), steps=steps, inference=inference,
                     timings=sorted(table, key=lambda x: -x["total_us"]))
 
     def table(self, limit=20):

@@ -2,6 +2,15 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## Generate several continuations
+
+```sh
+python3.15 -m mini_gpt.generate --format nf4 --prompt "The model " --prompt "The data " --tokens 12
+python3.15 -m mini_gpt.compare_inference
+```
+
+Read the [paged inference guide](../docs/inference.md) for admission, page budgets and streaming. To use a trained adapter, replace `--format nf4` with `--adapter runs/nf4`. Add `--profile profiles/decode` for an offline report.
+
 ## Fine-tune the bundled model
 
 Run `make inplace` from the source checkout. Use the matching Python 3.15+ wheel in the standalone starter.
@@ -17,7 +26,7 @@ The [adapter guide](../docs/adapters.md) explains how to use custom text, select
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.32 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.33 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

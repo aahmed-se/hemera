@@ -1,0 +1,164 @@
+namespace hemera
+
+// One immutable snapshot per engine. All requests share each projection.
+// Dense values, packed block scales and adapter factors use a single FP32
+// buffer. Codes remain packed for the lifetime of the decoder.
+@derive(Copy)
+priv struct PageCursor { floats: u64, bytes: u64, descriptor: u64 }
+
+priv fn page_norm(x: Matrix, data: [f32], mut cursor: PageCursor) -> Matrix fails { Error } {
+    let d = x.dims[1]
+    if d > data.len() - cursor.floats { fail Error.Shape }
+    let out = zeros(x.dims.clone())?
+    for row in 0..x.dims[0] {
+        let scale = rms_scale(x.data[row * d..(row + 1) * d])
+        for j in 0..d {
+            out.data[row * d + j] = x.data[row * d + j] * scale * data[cursor.floats + j]
+        }
+    }
+    cursor.floats += d
+    move out
+}
+
+priv fn page_dense(x: Matrix, weight: [f32], rows: u64) -> Matrix needs { Compute } fails { Error } {
+    let cols = x.dims[1]
+    if size(rows, cols)? != weight.len() { fail Error.Shape }
+    // Prefill can amortize a full matrix pack. For narrow decode batches
+    // borrow the original rows directly, including the tied embedding.
+    if x.dims[0] >= 8 {
+        let matrix = panel(weight, 0, rows, cols)?
+        return Compute.gemm(x, matrix, Gemm { tb: true })?
+    }
+    let result = zeros([x.dims[0], rows])?
+    for i in 0..rows {
+        for r in 0..x.dims[0] {
+            result.data[r * rows + i] = feature_dot(x.data, r * cols, weight, i * cols, cols)
+        }
+    }
+    move result
+}
+
+priv fn page_project(x: Matrix, rows: u64, desc: [u64], data: [f32], codes: [u8], mut cur: PageCursor)
+        -> Matrix needs { Compute } fails { Error } {
+    let cols = x.dims[1]
+    let kind = desc[cur.descriptor]
+    let block = desc[cur.descriptor + 1]
+    let rank = desc[cur.descriptor + 2]
+    cur.descriptor += 3
+    let y = if kind == 0 {
+        let n = size(rows, cols)?
+        if n > data.len() - cur.floats { fail Error.Shape }
+        let result = page_dense(x, data[cur.floats..cur.floats + n], rows)?
+        cur.floats += n
+        move result
+    } else {
+        let fmt = quant_format(kind - 1)?
+        let (bytes, groups) = packed_sizes(rows, cols, fmt, block)?
+        if bytes > codes.len() - cur.bytes || groups > data.len() - cur.floats { fail Error.Shape }
+        let packed = codes[cur.bytes..cur.bytes + bytes]
+        let scales = data[cur.floats..cur.floats + groups]
+        let result = zeros([x.dims[0], rows])?
+        let row = Vec.filled(cols, 0.0f32)
+        for i in 0..rows {
+            decode_blocks(cols, block, fmt, packed, scales, i, mut row.view_of_mut())
+            for r in 0..x.dims[0] {
+                result.data[r * rows + i] = feature_dot(x.data, r * cols, row, 0, cols)
+            }
+        }
+        cur.bytes += bytes
+        cur.floats += groups
+        move result
+    }
+    if rank > 0 {
+        if rank > cols || rank > rows { fail Error.Shape }
+        let a = cur.floats
+        let b = a + rank * cols
+        let c = b + rank * rows
+        if c >= data.len() || !data[c].is_finite() { fail Error.Shape }
+        let low = page_dense(x, data[a..b], rank)?
+        let delta = page_dense(low, data[b..c], rows)?
+        for j in 0..y.data.len() { y.data[j] += delta.data[j] * data[c] }
+        cur.floats = c + 1
+    }
+    move y
+}
+
+priv fn page_run(cfg: DecoderConfig, block: u64, pages: u64, slots: u64, desc: [u64], data: [f32],
+        codes: [u8], requests: [u64], ids: [u64], mut state: [u64], mut pool: [f32])
+        -> Vec<f32> needs { Compute } fails { Error } {
+    if page_cells(cfg, slots, pages, block)? != pool.len() || desc.len() != 21 * cfg.layers { fail Error.Shape }
+    let batch = reserve_pages(cfg, state, slots, pages, block, requests, ids.len())?
+    let d = cfg.width
+    let kv = d / cfg.heads * cfg.kv_heads
+    let stride = pool.len() / cfg.layers
+    let embedding = cfg.vocab_size * d
+    if data.len() < embedding { fail Error.Shape }
+    let x = zeros([ids.len(), d])?
+    for r in 0..ids.len() {
+        if ids[r] >= cfg.vocab_size { fail Error.Shape }
+        for j in 0..d { x.data[r * d + j] = data[ids[r] * d + j] }
+    }
+    let table = rotation_table(batch.longest, d / cfg.heads, cfg.rope_base)?
+    let cur = PageCursor { floats: embedding, bytes: 0, descriptor: 0 }
+    for layer in 0..cfg.layers {
+        let h = page_norm(x, data, mut cur)?
+        let q = page_project(h, d, desc, data, codes, mut cur)?
+        let k = page_project(h, kv, desc, data, codes, mut cur)?
+        let v = page_project(h, kv, desc, data, codes, mut cur)?
+        let attn = page_attention(cfg, batch, block, table, mut pool[layer * stride..(layer + 1) * stride], move q, k, v)?
+        let branch = page_project(attn, d, desc, data, codes, mut cur)?
+        for j in 0..x.data.len() { x.data[j] += branch.data[j] }
+        let y = page_norm(x, data, mut cur)?
+        let gate = page_project(y, cfg.hidden, desc, data, codes, mut cur)?
+        let up = page_project(y, cfg.hidden, desc, data, codes, mut cur)?
+        let hidden = gated_product(gate, up)?
+        let down = page_project(hidden, d, desc, data, codes, mut cur)?
+        for j in 0..x.data.len() { x.data[j] += down.data[j] }
+    }
+    // Only the final token of each segment needs a vocabulary projection.
+    let last = zeros([batch.spans.len(), d])?
+    for i in 0..batch.spans.len() {
+        let r = batch.spans[i].offset + batch.spans[i].rows - 1
+        for j in 0..d { last.data[i * d + j] = x.data[r * d + j] }
+    }
+    let norm = page_norm(last, data, mut cur)?
+    if cur.floats != data.len() || cur.bytes != codes.len() { fail Error.Shape }
+    let Matrix { data: logits, .. } = page_dense(norm, data[0..embedding], cfg.vocab_size)?
+    if !finite_block(logits) { fail Error.NonfiniteLogits }
+    for i in 0..state.len() { state[i] = batch.state[i] }
+    move logits
+}
+
+/// Inference snapshot with independent request slots. The training model
+/// can change after construction without invalidating cached keys or values.
+pub struct PagedDecoder {
+    priv config: DecoderConfig, priv block: u64, priv pages: u64, priv slots: u64,
+    priv state: Vec<u64>, priv pool: Vec<f32>, priv data: Vec<f32>, priv desc: Vec<u64>
+}
+
+pub fn PagedDecoder.new(model: CausalLM, page_size: u64, num_pages: u64, slots: u64) -> PagedDecoder fails { Error } {
+    let n = page_cells(model.config, slots, num_pages, page_size)?
+    let data: Vec<f32> = []
+    for w in model.weights { for v in w.data { data.push(v) } }
+    PagedDecoder { config: model.config.clone(), block: page_size, pages: num_pages, slots,
+        state: Vec.filled(slots + 2 * num_pages, 0u64), pool: Vec.filled(n, 0.0f32),
+        data: move data, desc: Vec.filled(21 * model.config.layers, 0u64) }
+}
+
+/// Pass [slot, token_count, ...] and the concatenated new tokens. Returns
+/// one vocabulary row per slot in request order. A slot can occur only once.
+pub fn PagedDecoder.append(mut net: PagedDecoder, requests: [u64], ids: [u64])
+        -> Vec<f32> needs { Compute } fails { Error } {
+    page_run(net.config, net.block, net.pages, net.slots, net.desc, net.data, [], requests, ids,
+        mut net.state.view_of_mut(), mut net.pool.view_of_mut())?
+}
+
+pub fn PagedDecoder.release(mut net: PagedDecoder, slot: u64) fails { Error } {
+    release_pages(mut net.state.view_of_mut(), net.slots, slot)?
+}
+
+pub fn PagedDecoder.free_pages(net: PagedDecoder) -> u64 {
+    let free = 0u64
+    for i in 0..net.pages { if net.state[net.slots + i] == 0 { free += 1 } }
+    free
+}

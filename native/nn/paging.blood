@@ -1,0 +1,148 @@
+namespace hemera
+
+// A page owns the same token interval across all layers and KV heads.
+// Metadata is [length per slot, owner+1 per page, logical index per page].
+// Zero owners denote free pages. No allocation proportional to slots * context.
+priv struct PageSpan {
+    slot: u64, start: u64, rows: u64, offset: u64, pages: Vec<u64>
+}
+
+priv struct PageBatch {
+    spans: Vec<PageSpan>, state: Vec<u64>, longest: u64
+}
+
+priv fn page_cells(cfg: DecoderConfig, slots: u64, pages: u64, block: u64) -> u64 fails { Error } {
+    validate_decoder(cfg)?
+    if slots == 0 || slots > pages { fail Error.Shape }
+    count([pages, block, cfg.layers, 2, cfg.kv_heads, cfg.width / cfg.heads])?
+}
+
+priv fn release_pages(mut state: [u64], slots: u64, slot: u64) fails { Error } {
+    if slot >= slots || slots > state.len() || (state.len() - slots) % 2 != 0 { fail Error.Shape }
+    let pages = (state.len() - slots) / 2
+    for i in 0..pages {
+        if state[slots + i] == slot + 1 {
+            state[slots + i] = 0
+            state[slots + pages + i] = 0
+        }
+    }
+    state[slot] = 0
+}
+
+// Construct a candidate page map before touching the pool. A failed pass may
+// leave scratch values past a committed length, never a readable partial token.
+priv fn reserve_pages(cfg: DecoderConfig, state: [u64], slots: u64, pages: u64, block: u64,
+        requests: [u64], tokens: u64) -> PageBatch fails { Error } {
+    if state.len() != slots + pages * 2 || requests.len() == 0 || requests.len() % 2 != 0 ||
+            requests.len() / 2 > slots { fail Error.Shape }
+    let next = dimensions(state)
+    let spans: Vec<PageSpan> = []
+    let selected = Vec.filled(slots, 0u64)
+    let longest = 0u64
+    let offset = 0u64
+    let total = 0u64
+    for i in 0..(requests.len() / 2) {
+        let slot = requests[2 * i]
+        let rows = requests[2 * i + 1]
+        if slot >= slots || selected[slot] != 0 || rows == 0 || rows > tokens - offset { fail Error.Shape }
+        let start = state[slot]
+        if start > cfg.context_length || rows > cfg.context_length - start { fail Error.Shape }
+        let end = start + rows
+        let n = 1 + (end - 1) / block
+        if n > pages - total { fail Error.TooLarge }
+        total += n
+        if end > longest { longest = end }
+        selected[slot] = i + 1
+        next[slot] = end
+        spans.push(PageSpan { slot, start, rows, offset, pages: Vec.filled(n, pages) })
+        offset += rows
+    }
+    if offset != tokens { fail Error.Shape }
+    for page in 0..pages {
+        let owner = state[slots + page]
+        if owner > slots { fail Error.InvalidProgram }
+        if owner == 0 || selected[owner - 1] == 0 { continue }
+        let i = selected[owner - 1] - 1
+        let logical = state[slots + pages + page]
+        if logical >= spans[i].pages.len() || logical * block >= spans[i].start ||
+                spans[i].pages[logical] != pages { fail Error.InvalidProgram }
+        spans[i].pages[logical] = page
+    }
+    let cursor = 0u64
+    for i in 0..spans.len() {
+        for j in 0..spans[i].pages.len() {
+            if spans[i].pages[j] != pages { continue }
+            if j * block < spans[i].start { fail Error.InvalidProgram }
+            while cursor < pages && state[slots + cursor] != 0 { cursor += 1 }
+            if cursor == pages { fail Error.TooLarge }
+            spans[i].pages[j] = cursor
+            next[slots + cursor] = spans[i].slot + 1
+            next[slots + pages + cursor] = j
+            cursor += 1
+        }
+    }
+    PageBatch { spans: move spans, state: move next, longest }
+}
+
+priv fn page_rotate(mut data: [f32], offset: u64, heads: u64, table: Matrix, pos: u64) {
+    let d = table.dims[1]
+    for head in 0..heads {
+        for pair in 0..(d / 2) {
+            let phase = pos * d + 2 * pair
+            let c = table.data[phase]
+            let s = table.data[phase + 1]
+            let i = offset + head * d + 2 * pair
+            let x = data[i]
+            let y = data[i + 1]
+            data[i] = x * c - y * s
+            data[i + 1] = x * s + y * c
+        }
+    }
+}
+
+// Token-major pool [layer, page, offset, K/V, kv_head, head_width].
+// Resolve physical locations once per sequence. Each head reads the original
+// pages directly and only one softmax row is live, even during prefill.
+priv fn page_attention(cfg: DecoderConfig, batch: PageBatch, block: u64, table: Matrix,
+        mut pool: [f32], move q: Matrix, k: Matrix, v: Matrix) -> Matrix fails { Error } {
+    let d = cfg.width / cfg.heads
+    let kv = d * cfg.kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(d.to_f32())
+    let out = zeros(q.dims.clone())?
+    let scores = Vec.filled(batch.longest, 0.0f32)
+    let positions = Vec.filled(batch.longest, 0u64)
+    for span in batch.spans {
+        for pos in 0..(span.start + span.rows) {
+            positions[pos] = (span.pages[pos / block] * block + pos % block) * 2 * kv
+        }
+        for r in 0..span.rows {
+            let row = span.offset + r
+            let pos = span.start + r
+            let slot = positions[pos]
+            for j in 0..kv {
+                pool[slot + j] = k.data[row * kv + j]
+                pool[slot + kv + j] = v.data[row * kv + j]
+            }
+            page_rotate(mut pool, slot, cfg.kv_heads, table, pos)
+            page_rotate(mut q.data.view_of_mut(), row * cfg.width, cfg.heads, table, pos)
+            for h in 0..cfg.heads {
+                let x = row * cfg.width + h * d
+                let kh = (h / (cfg.heads / cfg.kv_heads)) * d
+                let peak = std.f32.from_bits(0xff800000u32)
+                for j in 0..(pos + 1) {
+                    scores[j] = feature_dot(q.data, x, pool, positions[j] + kh, d) * scale
+                    if scores[j] > peak { peak = scores[j] }
+                }
+                let total = 0.0f32
+                for j in 0..(pos + 1) {
+                    scores[j] = std.f32.exp(scores[j] - peak)
+                    total += scores[j]
+                }
+                for j in 0..(pos + 1) {
+                    add_scaled(mut out.data.view_of_mut(), x, pool, positions[j] + kv + kh, d, scores[j] / total)
+                }
+            }
+        }
+    }
+    move out
+}

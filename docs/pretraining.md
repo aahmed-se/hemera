@@ -1,6 +1,6 @@
 # Indexed language model training
 
-Use the 0.32 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+Use the 0.33 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
 
 Use [training profiles](fabric.md) to inspect per-rank timelines and communication. The network launcher supports TCP and Linux rdma-core with explicit ranks.
 

@@ -6,7 +6,17 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.32 adds [LoRA and QLoRA](docs/adapters.md) for dense, tied decoders. Version 0.31 added packed INT8, INT4 and NF4 projections on the CPU. Fine-tune the bundled mini-GPT with Python 3.15+ and the reference Blood backend.
+Version 0.33 adds [paged KV caching and continuous batching](docs/inference.md). Run multiple prompts on the CPU with dense, packed or adapter weights. The scheduler can admit and cancel requests between steps.
+
+```sh
+make inplace
+python3.15 -m mini_gpt.generate --format nf4 --prompt "The model " --prompt "Train " --profile profiles/decode
+python3.15 -m mini_gpt.compare_inference
+```
+
+Open `profiles/decode/report.html` for the generated token rate, peak page use and scheduler timings. The [native Blood example](examples/native/paged.blood) shows how to append unequal chunks and reuse slots.
+
+Version 0.32 added [LoRA and QLoRA](docs/adapters.md) for dense, tied decoders. Version 0.31 added packed INT8, INT4 and NF4 projections on the CPU. Fine-tune the bundled mini-GPT with Python 3.15+ and the reference Blood backend.
 
 ```sh
 make inplace

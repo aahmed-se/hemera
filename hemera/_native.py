@@ -16,6 +16,8 @@ _us = [ct.POINTER(_u), _n]
 _bytes = [ct.POINTER(ct.c_uint8), _n]
 _halves = [ct.POINTER(ct.c_uint16), _n]
 for _key, _signature in {
+    "hm_paged_step": [_i] + _us + _fs + _bytes + _us * 3 + _fs * 2,
+    "hm_paged_release": _us + [_u, _u],
     "hm_quantize": [_u] * 4 + _fs + _bytes + _fs,
     "hm_dequantize": [_u] + _us + _fs,
     "hm_arrow_column": _bytes + [_u, _i] + _bytes + _us,
@@ -78,7 +80,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 7:
+if _call(_lib.hm_abi) != 8:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -141,6 +143,18 @@ _ZERO = array("f", [0])
 
 def zeros(n):
     return _ZERO * n
+
+
+def paged_step(backend, layout, weights, codes, segments, tokens, state, pool, count):
+    result = zeros(count)
+    mode = {"reference": 0, "accelerate": 1, "parallel": 3}[backend]
+    _checked(_lib.hm_paged_step, mode, *_slice(layout), *_slice(weights), *_octets(codes),
+             *_slice(segments), *_slice(tokens), *_slice(state), *_slice(pool), *_slice(result))
+    return result
+
+
+def paged_release(state, slots, slot):
+    _checked(_lib.hm_paged_release, *_slice(state), slots, slot)
 
 
 def quantize(rows, cols, kind, block, values):

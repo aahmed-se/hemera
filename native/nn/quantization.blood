@@ -105,18 +105,24 @@ priv fn check_packed(w: QuantizedWeight) fails { Error } {
 }
 
 priv fn decode_row(w: QuantizedWeight, row: u64, mut dst: [f32]) {
-    let g = row * (1 + (w.cols - 1) / w.block)
+    decode_blocks(w.cols, w.block, w.format, w.codes, w.scales, row, mut dst)
+}
+
+// Both the differentiable tape and the inference snapshot borrow packed rows.
+priv fn decode_blocks(cols: u64, block: u64, format: QuantFormat, codes: [u8], scales: [f32],
+        row: u64, mut dst: [f32]) {
+    let g = row * (1 + (cols - 1) / block)
     let pos = 0u64
-    while pos < w.cols {
-        let stop = if pos + w.block < w.cols { pos + w.block } else { w.cols }
-        let scale = w.scales[g]
+    while pos < cols {
+        let stop = if pos + block < cols { pos + block } else { cols }
+        let scale = scales[g]
         for j in pos..stop {
-            let i = row * w.cols + j
-            if w.format == QuantFormat.Int8 {
-                dst[j] = ((w.codes[i].to_f32() - 127.0f32) / 127.0f32) * scale
+            let i = row * cols + j
+            if format == QuantFormat.Int8 {
+                dst[j] = ((codes[i].to_f32() - 127.0f32) / 127.0f32) * scale
             } else {
-                let c = if i % 2 == 0 { w.codes[i / 2] & 15 } else { w.codes[i / 2] >> 4 }
-                let level = if w.format == QuantFormat.NF4 { nf4(c) } else { (c.to_f32() - 7.0f32) / 7.0f32 }
+                let c = if i % 2 == 0 { codes[i / 2] & 15 } else { codes[i / 2] >> 4 }
+                let level = if format == QuantFormat.NF4 { nf4(c) } else { (c.to_f32() - 7.0f32) / 7.0f32 }
                 dst[j] = level * scale
             }
         }

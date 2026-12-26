@@ -1,0 +1,35 @@
+namespace hemera
+
+// One call per scheduler tick. The caller owns both the immutable weights
+// and the mutable cache. The native side retains no addresses between calls.
+@export("hm_paged_step")
+pub fn paged_step(mode: i32, layout: [u64], weights: [f32], codes: [u8], requests: [u64], ids: [u64],
+        mut state: [u64], mut pool: [f32], mut scores: [f32]) -> i32 {
+    if layout.len() < 11 { return 1 }
+    let cfg = DecoderConfig { vocab_size: layout[0], context_length: layout[1], width: layout[2],
+        layers: layout[3], heads: layout[4], kv_heads: layout[5], hidden: layout[6], rope_base: layout[7] }
+    let desc = layout[11..layout.len()]
+    try {
+        if size(requests.len() / 2, cfg.vocab_size)? != scores.len() { return 1 }
+        let result = if mode == 0 {
+            provide { Reference } {
+                page_run(cfg, layout[8], layout[9], layout[10], desc, weights, codes, requests, ids, mut state, mut pool)?
+            }
+        } else if mode == 1 && std.os.macos() {
+            provide { Apple, Accelerate } {
+                page_run(cfg, layout[8], layout[9], layout[10], desc, weights, codes, requests, ids, mut state, mut pool)?
+            }
+        } else if mode == 3 {
+            provide { std.tasks.PoolTasks, Parallel } {
+                page_run(cfg, layout[8], layout[9], layout[10], desc, weights, codes, requests, ids, mut state, mut pool)?
+            }
+        } else { return 6 }
+        for i in 0..scores.len() { scores[i] = result[i] }
+        0
+    } catch { err => status(err) }
+}
+
+@export("hm_paged_release")
+pub fn paged_release(mut state: [u64], slots: u64, slot: u64) -> i32 {
+    try { release_pages(mut state, slots, slot)?; 0 } catch { err => status(err) }
+}

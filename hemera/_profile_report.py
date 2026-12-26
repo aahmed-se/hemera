@@ -25,7 +25,7 @@ rect:hover{stroke:#153c3f;stroke-width:2}small{color:#4e676a}
 
 _COLORS = {"training": "#24484e", "data": "#689496", "compute": "#139881", "native": "#69b49a",
            "collective": "#e29945", "optimizer": "#6769ad", "checkpoint": "#b45152",
-           "stream": "#198ead", "user": "#79527c"}
+           "stream": "#198ead", "inference": "#167f77", "user": "#79527c"}
 
 
 def _table(cols, rows):
@@ -43,6 +43,8 @@ def _timeline(events):
     rows = {}
     for e in intervals:
         label = e["args"].get("lane", e["cat"]) if e["cat"] == "stream" else e["cat"]
+        if e["cat"] == "inference" and e["name"] == "paged forward":
+            label = "paged forward"
         rows.setdefault((e["pid"]-1, label), []).append(e)
     height = 45 + len(rows)*27
     pieces = [f'<svg role="img" aria-label="Host timeline by rank and category" viewBox="0 0 1000 {height}">']
@@ -80,27 +82,42 @@ def render(path, ranks, events, skew):
     cards = [("Ranks", len(ranks)), ("Captured updates", updates),
              ("Tokens per second¹", f"{min(rates):,.0f}" if rates else "—"),
              ("Largest step spread", f"{max(s['spread_us'] for s in skew)/1000:.3f} ms" if skew else "—")]
+    decode = first.get("inference") if len(ranks) == 1 and not updates else None
+    title, unit = "Training profile", "updates"
+    if decode:
+        title, unit = "Inference profile", "ticks"
+        rate = decode["tokens_per_second"]
+        cards = [("Output tokens", decode["generated"]), ("Tokens per second¹", f"{rate:,.0f}" if rate else "—"),
+                 ("Peak batch size", decode["peak_batch"]), ("Peak KV pages", decode["peak_pages"])]
     text = [f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>Hemera training profile</title><style>{_STYLE}</style><main><header><b>HEMERA / PROFILER</b>'
-            f'<h1>Training profile</h1><p>{escape(label)} · {escape(first["system"])} · {escape(first["machine"])}'
-            f' · {first["warmup"]} warmup updates</p></header>']
+            f'<title>Hemera {title}</title><style>{_STYLE}</style><main><header><b>HEMERA / PROFILER</b>'
+            f'<h1>{title}</h1><p>{escape(label)} · {escape(first["system"])} · {escape(first["machine"])}'
+            f' · {first["warmup"]} warmup {unit}</p></header>']
     dropped = sum(r["dropped_events"] for r in ranks)
     if dropped:
         text.append(f'<p class="warning">Dropped {dropped:,} events. Statistics cover retained events only.</p>')
-    text.append('<div class="grid">' + "".join(f"<div>{k}<strong>{v}</strong></div>" for k,v in cards) + "</div>")
-    text.append("<h2>Rank comparison</h2><section>")
-    rows = []
-    for r in ranks:
-        t = r["communication"]
-        rows.append((r["rank"], _ms(r["step_p50_us"]), _ms(r["step_p95_us"]), _size(r["peak_process_bytes"]),
-                     _size(t.get("sent_bytes")), _size(t.get("received_bytes")), _ms(t.get("receive_us"))))
-    text.append(_table(["Rank","Step p50 ms","Step p95 ms","Peak RSS MiB","Sent MiB","Received MiB","Receive ms"], rows))
-    text.append("</section><p>¹ Global tokens divided by timed update durations on the slowest rank. Receive time includes waiting and copying. Peak RSS covers the process lifetime.</p>")
+    text.append('<div class="grid">' + "".join(f"<div>{k}<strong>{escape(str(v))}</strong></div>" for k,v in cards) + "</div>")
+    if decode:
+        text.append("<h2>Scheduler</h2><section>")
+        text.append(_table(["Ticks", "Forwarded tokens", "Window replays", "Tick p50 ms", "Tick p95 ms", "Peak RSS MiB"],
+                           [(decode["ticks"], decode["forwarded"], decode["replays"], _ms(decode["p50_us"]),
+                             _ms(decode["p95_us"]), _size(first["peak_process_bytes"]))]))
+        text.append("</section><p>¹ Generated tokens divided by time inside captured scheduler ticks, including prefill. Peak RSS covers the process lifetime.</p>")
+    else:
+        text.append("<h2>Rank comparison</h2><section>")
+        rows = []
+        for r in ranks:
+            t = r["communication"]
+            rows.append((r["rank"], _ms(r["step_p50_us"]), _ms(r["step_p95_us"]), _size(r["peak_process_bytes"]),
+                         _size(t.get("sent_bytes")), _size(t.get("received_bytes")), _ms(t.get("receive_us"))))
+        text.append(_table(["Rank","Step p50 ms","Step p95 ms","Peak RSS MiB","Sent MiB","Received MiB","Receive ms"], rows))
+        text.append("</section><p>¹ Global tokens divided by timed update durations on the slowest rank. Receive time includes waiting and copying. Peak RSS covers the process lifetime.</p>")
     text.append("<h2>Host timeline</h2><section>" + _timeline(events) + "</section>")
     text.append("<p>Hover over a bar for its duration. Each rank uses its own relative clock. The preview shows up to 1,000 spans per row. Open trace.json in Perfetto to inspect every retained event.</p>")
     text.append("<h2>Time by scope</h2><p>Nested scopes overlap. Their inclusive durations cannot be added together.</p>")
     for r in ranks:
-        text.append(f'<details{" open" if r["rank"] == 0 else ""}><summary>Rank {r["rank"]} · {r["tokens"]:,} global targets</summary>')
+        label = f'{decode["ticks"]} scheduler ticks' if decode else f'{r["tokens"]:,} global targets'
+        text.append(f'<details{" open" if r["rank"] == 0 else ""}><summary>Rank {r["rank"]} · {escape(label)}</summary>')
         text.append(_table(["Scope","Calls","Total ms","p50 ms","p95 ms","Max ms"],
                     [(x["category"]+" / "+x["name"],x["calls"],*[_ms(x[k]) for k in ("total_us","p50_us","p95_us","max_us")])
                      for x in r["timings"]]))

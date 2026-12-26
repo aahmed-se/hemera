@@ -1,0 +1,26 @@
+namespace hemera.paged_demo
+
+/// Prefill two requests, decode a token, then reuse a released slot.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.Reference, std.sys.SystemStdio } {
+        let cfg = hemera.DecoderConfig { vocab_size: 8, context_length: 8, width: 8,
+            layers: 2, heads: 2, kv_heads: 1, hidden: 16 }
+        let model = hemera.CausalLM.new(cfg, 42)?
+        let engine = hemera.PagedDecoder.new(model, 2, 4, 2)?
+        let prefill = engine.append([0, 3, 1, 1], [0, 1, 2, 3])?
+        let a = 0u64
+        let b = 0u64
+        for i in 1..8 {
+            if prefill[i] > prefill[a] { a = i }
+            if prefill[8 + i] > prefill[8 + b] { b = i }
+        }
+        std.sys.Stdio.eprintln("First tokens   $a $b")
+        let _ = engine.append([0, 1, 1, 1], [a, b])?
+        engine.release(0)?
+        let _ = engine.append([1, 1, 0, 2], [4, 5, 6])?
+        engine.release(0)?
+        engine.release(1)?
+        let free = engine.free_pages()
+        std.sys.Stdio.eprintln("Free pages   $free")
+    }
+}
