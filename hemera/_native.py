@@ -43,6 +43,7 @@ for _key, _signature in {
     "hm_stream_swiglu": _fs * 4,
     "hm_run_experts": [_i, _u] + _us + _fs * 4,
     "hm_run_webgpu": [_u] + _us * 2 + _fs * 4,
+    "hm_metal_boundary": [_i] + _us + _halves,
     "hm_pack16": [_i] + _fs + _halves,
     "hm_unpack16": [_i] + _halves + _fs,
     "hm_pack_half": _fs + [ct.POINTER(ct.c_uint16), _n],
@@ -96,7 +97,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 19:
+if _call(_lib.hm_abi) != 20:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -148,8 +149,14 @@ def bpe(data, merges):
     return ids[:size[0]].tolist()
 
 
+class PrecisionOverflow(ValueError):
+    """A finite-only native conversion rejected its input."""
+
+
 def _checked(fn, *args):
     code = _call(fn, *args)
+    if code == 10:
+        raise PrecisionOverflow(_ERRORS[code])
     if code:
         raise ValueError(_ERRORS.get(code, f"Blood error {code}"))
 
@@ -385,6 +392,12 @@ def metal_release(handle):
 
 def metal_write(handle, values, half):
     _checked(_lib.hm_metal_write, handle, half, *_slice(values))
+
+
+def metal_boundary(handle, data, *, write):
+    raw = array("Q", [handle])
+    _checked(_lib.hm_metal_boundary, int(write), *_slice(raw), ct.c_uint16.from_buffer(data), len(data))
+    return raw[0]
 
 
 def metal_read(handle, count, half):

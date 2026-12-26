@@ -30,7 +30,7 @@ def verify(root: Path):
         seed=settings["seed"],
     )
     with hm.Stream("cpu") as stream:
-        net = hm.ResidentLM(hm.nn.CausalLM(cfg), stream)
+        net = hm.ResidentLM(hm.nn.CausalLM(cfg), stream, activation_dtype=settings.get("activation_dtype", "float32"))
         net.load_state_dict(hm.load(root / "model.safetensors"))
         probe = _probe(net, valid)
         if probe != report["logits_sha256"]:

@@ -5,8 +5,10 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from . import nn, profiler
+from ._activation import activation_type, expand, receive, send
+from .dtypes import DType, float32
 from ._grouped_attention import GroupedAttention
-from ._reverse import record
+from ._reverse import embedding, record
 from .mesh import DeviceMesh
 from .quantization import QuantizedWeight
 from .resident import ResidentLM
@@ -37,6 +39,7 @@ def plan_shards(
     sequence_length=None,
     pipeline_microbatches: int | None = None,
     window_size: int | None = None,
+    activation_dtype: DType | str = float32,
 ) -> _ShardPlan:
     """Plan persistent FP32 training payloads and boundary traffic without opening devices."""
     if type(model) not in (nn.DecoderConfig, nn.CausalLM, nn.AdapterLM):
@@ -124,6 +127,7 @@ def plan_shards(
             )
         )
         start += n
+    dtype = activation_type(activation_dtype)
     hops = ranks - 1 + int(cfg.tie_embeddings)
     plan = _ShardPlan(
         layer_counts=counts,
@@ -131,7 +135,7 @@ def plan_shards(
         shards=parts,
         total_bytes=sum(r["total_bytes"] for r in parts),
         max_rank_bytes=max(r["total_bytes"] for r in parts),
-        boundary_bytes_per_microbatch=2 * hops * batch_size * time * width * 4,
+        boundary_bytes_per_microbatch=2 * hops * batch_size * time * width * dtype.itemsize,
     )
 
     if window_size is not None and (
@@ -192,6 +196,8 @@ class ShardedLM(ResidentLM):
 
     Upload IDs on input_stream and labels on output_stream. Hidden states
     and their gradients cross boundaries through explicit host staging.
+    activation_dtype controls the stored checkpoint and both transfer directions.
+    The receiver widens gradient seeds before accumulating with local gradients.
     """
 
     def __init__(
@@ -203,6 +209,7 @@ class ShardedLM(ResidentLM):
         tile_rows: int = 32,
         checkpoint_blocks: bool | None = None,
         loss_chunk_size: int | None = None,
+        activation_dtype: DType | str = float32,
     ):
         self.streams = tuple(streams)
         if any(not isinstance(s, Stream) or s.closed for s in self.streams) or len(set(self.streams)) != len(
@@ -225,8 +232,9 @@ class ShardedLM(ResidentLM):
                 model,
                 self.streams[0],
                 tile_rows,
-                False if checkpoint_blocks is None else checkpoint_blocks,
+                checkpoint_blocks,
                 loss_chunk_size,
+                activation_dtype,
             )
             self._weights = {name: self._owner(name).parameter(p.detach()) for name, p in _parameters(model)}
         else:
@@ -236,6 +244,7 @@ class ShardedLM(ResidentLM):
                 tile_rows=tile_rows,
                 checkpoint_blocks=checkpoint_blocks,
                 loss_chunk_size=loss_chunk_size,
+                activation_dtype=activation_dtype,
             )
         group = object()
         for param in self.parameters():
@@ -250,21 +259,24 @@ class ShardedLM(ResidentLM):
             return self.streams[self._ranks[int(name.split(".")[1])]]
         return self.streams[0] if name == "embedding.weight" else self.output_stream
 
-    def _move(self, x, destination, *, backward=False):
+    def _move(self, x, destination, *, backward=False, dtype=None):
         if x._stream is destination:
             return x
+        dtype = x.dtype if dtype is None else dtype
+        size = x.numel() * dtype.itemsize
         with profiler.record_function(
             "stage gradient" if backward else "stage activation",
             category="stream",
             source_rank=self.streams.index(x._stream),
             destination_rank=self.streams.index(destination),
-            payload_bytes=x.nbytes,
+            payload_bytes=size,
+            storage_dtype=str(dtype),
         ):
-            y = destination.upload(x.cpu())
+            y = receive(destination, send(x, dtype).wait(), backward=backward)
         if backward:
-            self.backward_bytes += x.nbytes
+            self.backward_bytes += size
         else:
-            self.forward_bytes += x.nbytes
+            self.forward_bytes += size
         return record(y, "stage_transfer", (x,), (self._move,))
 
     def _hidden(self, ids):
@@ -272,10 +284,10 @@ class ShardedLM(ResidentLM):
         for size in (self.config.width, self.config.hidden):
             _shape((batch, time, size))
         weights = self._frozen or self._weights
-        x = weights["embedding.weight"].gather_rows(ids)
+        x = embedding(weights["embedding.weight"], ids, self._storage_dtype())
         for rank, stream in enumerate(self.streams):
             x = self._stage_blocks(rank, self._move(x, stream))
-        return nn.rms_norm(self._move(x, self.output_stream), weights["norm.weight"])
+        return nn.rms_norm(expand(self._move(x, self.output_stream)), weights["norm.weight"])
 
     def _stage_blocks(self, rank, x):
         batch, time, _ = x.shape

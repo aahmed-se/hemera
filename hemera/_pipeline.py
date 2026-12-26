@@ -7,6 +7,7 @@ from queue import Queue
 from time import perf_counter_ns
 
 from . import _reverse, nn, profiler
+from ._activation import expand, receive, send
 from .streams import StreamTensor
 from .tensor import _record, _shape, no_grad
 
@@ -78,6 +79,7 @@ def _overlap(stages):
 class _Stage:
     def __init__(self, model, rank, batches, valid, activations, gradients):
         self.model = model
+        self.dtype = model._storage_dtype()
         self.rank = rank
         self.stream = model.streams[rank]
         self.size = len(model.streams)
@@ -100,28 +102,30 @@ class _Stage:
         }
 
     def _send(self, value, i, *, backward=False):
+        size = value.numel() * self.dtype.itemsize
         dst = (self.rank + (-1 if backward else 1)) % self.size
         with profiler.record_function(
             "stage gradient" if backward else "stage activation",
             category="stream",
             source_rank=self.rank,
             destination_rank=dst,
-            payload_bytes=value.nbytes,
+            payload_bytes=size,
+            storage_dtype=str(self.dtype),
             microbatch=i,
         ):
             # The stream leases this buffer until its download finishes.
             # Continue scheduling this stage while the receiver waits.
-            payload = value.cpu_async()
+            payload = send(value, self.dtype)
         if backward:
-            self.backward_bytes += value.nbytes
+            self.backward_bytes += size
             self.gradients[dst].put((i, payload))
         else:
-            self.forward_bytes += value.nbytes
+            self.forward_bytes += size
             self.activations[dst].put((i, payload))
 
     def _objective(self, x, i):
         targets = self.batches[i][1]
-        hidden = nn.rms_norm(x, self.weights["norm.weight"])
+        hidden = nn.rms_norm(expand(x), self.weights["norm.weight"])
         loss = self.model._loss_from_hidden(hidden, targets)
         scaled = loss * (targets._slot.valid_tokens / self.valid)
         # Retain only a detached scalar, never the accumulated forward graphs.
@@ -132,9 +136,9 @@ class _Stage:
     def _forward(self, i, payload):
         if self.rank == 0:
             boundary = None
-            x = self.weights["embedding.weight"].gather_rows(self.batches[i][0])
+            x = _reverse.embedding(self.weights["embedding.weight"], self.batches[i][0], self.dtype)
         else:
-            boundary = x = self.stream.upload(payload, requires_grad=True)
+            boundary = x = receive(self.stream, payload, requires_grad=True)
         out = self.model._stage_blocks(self.rank, x)
         if self.rank == self.size - 1 and not self.tied:
             out = self._objective(out, i)
@@ -144,13 +148,13 @@ class _Stage:
         self.peak_saved = max(self.peak_saved, len(self.saved))
 
     def _head(self, i, payload):
-        boundary = self.stream.upload(payload, requires_grad=True)
+        boundary = receive(self.stream, payload, requires_grad=True)
         _reverse.backward(self._objective(boundary, i), None, into=self.partial)
         self._send(self.partial.pop(boundary), i, backward=True)
 
     def _backward(self, i, payload):
         boundary, out = self.saved.pop(i)
-        seed = self.stream.upload(payload) if payload is not None else None
+        seed = receive(self.stream, payload, backward=True) if payload is not None else None
         _reverse.backward(out, seed, into=self.partial)
         if boundary is not None:
             self._send(self.partial.pop(boundary), i, backward=True)

@@ -1,6 +1,6 @@
-# Activation checkpointing and chunked loss in Hemera 0.56
+# Activation checkpointing and chunked loss in Hemera 0.57
 
-Resident training can trade compute time for lower memory use on CPU, WebGPU and native Metal. Both controls are optional and work with dense decoders, LoRA and QLoRA. Use Python 3.15+ and Blood ABI 19. Install the matching development wheel, or run `make inplace` from the checkout. WebGPU requires `wgpu>=0.33,<0.34` and a compatible driver.
+Resident training can trade compute time for lower memory use on CPU, WebGPU and native Metal. Both controls are optional and work with dense decoders, LoRA and QLoRA. Use Python 3.15+ and Blood ABI 20. Install the matching development wheel, or run `make inplace` from the checkout. WebGPU requires `wgpu>=0.33,<0.34` and a compatible driver.
 
 ## Choosing a setting
 
@@ -54,7 +54,7 @@ with hm.Stream("cpu", webgpu_batch_size=16) as stream:
     print(stream.stats.peak_live_bytes, loss.cpu().item())
 ```
 
-By default the resident model inherits the source decoder's `checkpoint_blocks` setting. Passing a boolean overrides it. For adapters, pass a standard tied `AdapterLM` with dropout disabled via `eval()`. Only the adapter matrices receive gradients. Replay remembers the precision and attention layout of each forward pass, even if another batch shape runs before backward. Parameters must remain unchanged until backward finishes.
+[Compact activation storage](activation-storage.md) selects FP16 or BF16 block boundaries and enables checkpointing. With FP32 storage the resident model inherits the source decoder's `checkpoint_blocks` setting. Passing a boolean overrides it. For adapters, pass a standard tied `AdapterLM` with dropout disabled via `eval()`. Only the adapter matrices receive gradients. Replay remembers the precision and attention layout of each forward pass, even if another batch shape runs before backward. Parameters must remain unchanged until backward finishes.
 
 Use `net.loss(ids, labels)` for chunking. The loss divides by the total number of valid labels across the batch. A chunk containing only ignored labels contributes zero. The whole batch must contain at least one valid target. Backward reconstructs each chunk of logits and accumulates its contribution to the vocabulary matrix and hidden gradients. A stream event limits outstanding chunk buffers without transferring tensor values to the host. Calling `net(ids)` explicitly requests all logits and still requires them to fit in one tensor.
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from time import perf_counter
 
 from . import optim, profiler
+from ._activation import _force_fp32
 from ._sharded_checkpoint import _manifest, load_sharded_checkpoint, save_sharded_checkpoint
 from .resident import ResidentLM
 from .sharded import ShardedLM
@@ -81,6 +82,9 @@ class ResidentTrainer:
             clip=max_grad_norm,
             recipe=recipe or {},
         )
+        # Keep legacy FP32 checkpoints readable without changing their digest.
+        if model.activation_dtype != "float32":
+            self._options["activation_dtype"] = str(model.activation_dtype)
         self._options = json.loads(json.dumps(self._options, allow_nan=False))
 
     @property
@@ -129,10 +133,16 @@ class ResidentTrainer:
         state = _rng.getstate()
         for attempt in range(max_retries + 1):
             self.optimizer.zero_grad()
+            fallback = attempt > 0 and (
+                self.precision != "float32" or self.model.activation_dtype != "float32"
+            )
+            precision = "float32" if fallback else self.precision
+            storage = "float32" if fallback else str(self.model.activation_dtype)
+            before = self._traffic()
             try:
-                with autocast(
-                    self.precision if self.precision != "float32" else "float16",
-                    enabled=self.precision != "float32",
+                with _force_fp32.set(fallback), autocast(
+                    precision if precision != "float32" else "float16",
+                    enabled=precision != "float32",
                 ):
                     loss, pipeline = self._backward(rows, total)
                 if not math.isfinite(loss):
@@ -165,6 +175,10 @@ class ResidentTrainer:
                 tokens=self.tokens,
                 gradient_norm=norm,
                 retries=attempt,
+                fp32_retry=fallback,
+                precision=precision,
+                activation_dtype=storage,
+                stage_bytes=self._traffic() - before,
                 next_batch=list(self.cursor),
                 order_hash=digest,
                 seconds=perf_counter() - started,
@@ -172,6 +186,11 @@ class ResidentTrainer:
                 peak_live_bytes=max(s.stats.peak_live_bytes for s in self.streams),
             )
         raise RuntimeError("No training attempt")
+
+    def _traffic(self) -> int:
+        if isinstance(self.model, ShardedLM):
+            return self.model.forward_bytes + self.model.backward_bytes
+        return 0
 
     def _metadata(self, step, tokens, order_hash):
         progress = dict(

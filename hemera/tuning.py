@@ -75,6 +75,7 @@ def _trial(cfg, devices, recipe, warmup, batch, options):
             streams,
             layer_counts=recipe["layer_counts"],
             checkpoint_blocks=options["checkpoint_blocks"],
+            activation_dtype=options["activation_dtype"],
             loss_chunk_size=options["loss_chunk_size"],
         )
         opt = optim.AdamW(model.parameters(), lr=options["lr"], betas=options["betas"])
@@ -138,7 +139,8 @@ def tune_shards(
     live_budget_bytes=None,
     window_sizes=None,
     layer_splits=None,
-    checkpoint_blocks=False,
+    checkpoint_blocks=None,
+    activation_dtype="float32",
     loss_chunk_size=None,
     lr=0.003,
     betas=(0.9, 0.999),
@@ -154,7 +156,7 @@ def tune_shards(
         raise ValueError("Supply three windows of the same size with at least two microbatches")
     if live_budget_bytes is not None and (type(live_budget_bytes) is not int or live_budget_bytes < 1):
         raise ValueError("Expected a positive byte budget per stream")
-    default = plan_shards(config, len(devices))["layer_counts"]
+    default = plan_shards(config, len(devices), activation_dtype=activation_dtype)["layer_counts"]
     windows = sorted(
         {2, min(count, len(devices) + int(config.tie_embeddings))}
         if window_sizes is None
@@ -169,12 +171,13 @@ def tune_shards(
         betas=betas,
         clip=clip,
         checkpoint_blocks=checkpoint_blocks,
+        activation_dtype=activation_dtype,
         loss_chunk_size=loss_chunk_size,
         live_budget_bytes=live_budget_bytes,
     )
     candidates = []
     for counts in splits:
-        plan = plan_shards(config, len(devices), layer_counts=counts)
+        plan = plan_shards(config, len(devices), layer_counts=counts, activation_dtype=activation_dtype)
         for size in [None, *windows]:
             recipe = dict(layer_counts=counts, pipeline=size is not None, window_size=size)
             if any(c["recipe"] == recipe for c in candidates):

@@ -40,7 +40,7 @@ def _prepare(args) -> dict:
         if plan["sources"] != sources or plan["tokenizer_sha256"] != digest(root / "tokenizer.json"):
             raise ValueError("Corpus or tokenizer differs from the saved run")
         for key in _DEFAULTS:
-            if getattr(args, key) is not None and getattr(args, key) != plan["settings"][key]:
+            if getattr(args, key) is not None and getattr(args, key) != plan["settings"].get(key, _DEFAULTS[key]):
                 raise ValueError(f"Resume cannot change {key}")
         return plan
     if root.exists() and any(root.iterdir()):
@@ -129,7 +129,8 @@ def train(args):
             stack.enter_context(hm.Stream(d, webgpu_batch_size=16, live_budget_bytes=args.live_budget_bytes))
             for d in args.devices
         ]
-        opts = dict(checkpoint_blocks=args.checkpoint_blocks, loss_chunk_size=args.loss_chunk_size)
+        opts = dict(checkpoint_blocks=args.checkpoint_blocks, loss_chunk_size=args.loss_chunk_size,
+                    activation_dtype=settings.get("activation_dtype", "float32"))
         if len(streams) > 1:
             model = hm.ShardedLM(cfg, streams, layer_counts=args.layer_counts, **opts)
         else:
@@ -204,6 +205,8 @@ def train(args):
             final=row["validation"],
             devices=[str(s.device) for s in streams],
             pipeline=args.pipeline,
+            activation_dtype=str(model.activation_dtype),
+            checkpoint_blocks=model.checkpoint_blocks,
             training_seconds=sum(timings),
             wall_seconds=perf_counter() - start,
             tokens_per_second=(trainer.tokens - start_tokens) / sum(timings),
@@ -233,6 +236,7 @@ _DEFAULTS = dict(
     pack=True,
     eval_batches=8,
     precision="float32",
+    activation_dtype="float32",
 )
 
 
@@ -248,7 +252,9 @@ def main(argv=None):
     p.add_argument("--window-size", type=int)
     p.add_argument("--live-budget-bytes", type=int)
     p.add_argument("--layer-counts", type=int, nargs="+")
-    p.add_argument("--checkpoint-blocks", action="store_true")
+    p.add_argument("--checkpoint-blocks", action="store_true", default=None)
+    p.add_argument("--activation-dtype", choices=["float32", "float16", "bfloat16"],
+                   help="Retain and transfer block boundaries in this dtype. Compact storage enables replay.")
     p.add_argument("--loss-chunk-size", type=int)
     p.add_argument("--pack", action=argparse.BooleanOptionalAction)
     p.add_argument("--preset", choices=["mini", "10m"])

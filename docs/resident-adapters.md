@@ -1,8 +1,8 @@
-# Resident LoRA and QLoRA in Hemera 0.56
+# Resident LoRA and QLoRA in Hemera 0.57
 
 Fine-tune the bundled Mini-GPT on a single CPU, WebGPU or Metal stream. The base is frozen. For each selected projection, Hemera adds a low-rank update scaled by `alpha / rank` and trains only the two matrices A and B. The activations, their gradients and the AdamW moments stay on the stream.
 
-Use Python 3.15+ and the matching Blood ABI 19 wheel. In a source checkout, run `make inplace` first. CPU needs no extra package. Native Metal uses the system frameworks on a compatible Mac. For WebGPU install `wgpu>=0.33,<0.34` and a supported driver. No CUDA runtime is required.
+Use Python 3.15+ and the matching Blood ABI 20 wheel. In a source checkout, run `make inplace` first. CPU needs no extra package. Native Metal uses the system frameworks on a compatible Mac. For WebGPU install `wgpu>=0.33,<0.34` and a supported driver. No CUDA runtime is required.
 
 ## Train, resume and export
 

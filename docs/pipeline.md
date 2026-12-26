@@ -1,4 +1,4 @@
-# Pipeline training in Hemera 0.56
+# Pipeline training in Hemera 0.57
 
 Use one local stream per stage and several microbatches per optimizer update. The caller chooses the schedule. Start with sequential sharding, measure both schedules at the same effective batch size and check the memory cost before switching.
 
@@ -53,7 +53,7 @@ After warmup, the schedule alternates one forward and one backward (1F1B) per st
 
 For M microbatches and P stages, stage r retains at most `min(M, P - r + tied)` forward graphs, using zero-based ranks and `tied = 1` for a shared embedding. All token pairs stay live for the window. A larger accumulation count does not increase that graph bound once the stages are full. The planner estimates boundary traffic and persistent storage. Live memory also depends on activations, replay, queues and temporary buffers. Individual layers must still fit on one stage.
 
-Open `runs/timeline/report.html` to see each stage on its own row. Hover for microbatch IDs. Overlap is the share of window time with at least two host workers inside a stage operation. It includes command submission and backpressure and excludes waiting for incoming payloads. It cannot establish GPU kernel concurrency. This implementation runs in one process on one host with FP32 boundary copies. It has no direct GPU peer transports or dependency on CUDA or NCCL.
+Open `runs/timeline/report.html` to see each stage on its own row. Hover for microbatch IDs. Overlap is the share of window time with at least two host workers inside a stage operation. It includes command submission and backpressure and excludes waiting for incoming payloads. It cannot establish GPU kernel concurrency. This implementation runs in one process on one host with [configurable boundary storage](activation-storage.md) and FP32 copies by default. It has no direct GPU peer transports or dependency on CUDA or NCCL.
 
 ## Paired comparison
 

@@ -1,8 +1,9 @@
 """Dense and low-rank decoder training on a single explicit execution stream."""
 
+from ._activation import _force_fp32, activation_type, expand
 from ._grouped_attention import GroupedAttention
-from ._reverse import Op, apply, checkpoint_block, token_loss
-from .dtypes import float32, int32
+from ._reverse import Op, apply, checkpoint_block, embedding, token_loss
+from .dtypes import DType, float32, int32
 from .nn import AdapterLM, CausalLM, Linear, rms_norm
 from .nn.adapters import _save_adapter, _Spec
 from .nn.decoder import _stock
@@ -18,6 +19,8 @@ class ResidentLM:
     and optimizer slots stay on that stream. state_dict() explicitly downloads
     trainable weights in the source model's parameter order. Set checkpoint_blocks
     to recompute each block in backward, or omit it to inherit the source setting.
+    A compact activation_dtype enables checkpointing and stores the residual
+    stream between blocks in that format. All adjoints accumulate in FP32.
     """
 
     def __init__(
@@ -28,16 +31,20 @@ class ResidentLM:
         tile_rows: int = 32,
         checkpoint_blocks: bool | None = None,
         loss_chunk_size: int | None = None,
+        activation_dtype: DType | str = float32,
     ):
         if not isinstance(stream, Stream) or type(model) not in (CausalLM, AdapterLM):
             raise TypeError("Expected a CausalLM or AdapterLM and a Stream")
         cfg = model.config
+        if checkpoint_blocks is None and activation_dtype == float32:
+            checkpoint_blocks = model.checkpoint_blocks
         self._configure(
             cfg,
             stream,
             tile_rows,
-            model.checkpoint_blocks if checkpoint_blocks is None else checkpoint_blocks,
+            checkpoint_blocks,
             loss_chunk_size,
+            activation_dtype,
         )
         if isinstance(model, AdapterLM):
             from ._resident_adapter import snapshot
@@ -79,7 +86,12 @@ class ResidentLM:
             raise ValueError("Expected distinct FP32 parameters with optional tied embeddings")
         self._weights = {name: self._owner(name).parameter(p.detach()) for name, p in named.items()}
 
-    def _configure(self, cfg, stream, tile_rows, checkpoint_blocks, loss_chunk_size):
+    def _configure(self, cfg, stream, tile_rows, checkpoint_blocks, loss_chunk_size, activation_dtype):
+        self._activation_dtype = activation_type(activation_dtype)
+        if checkpoint_blocks is None:
+            checkpoint_blocks = self._activation_dtype != float32
+        if self._activation_dtype != float32 and checkpoint_blocks is False:
+            raise ValueError("Compact activation storage requires block checkpointing")
         if type(tile_rows) is not int or tile_rows < 1:
             raise ValueError("Expected a positive attention tile size")
         if type(checkpoint_blocks) is not bool:
@@ -97,6 +109,14 @@ class ResidentLM:
         self._frozen: dict[str, StreamTensor] = {}
         self._weights: dict[str, StreamTensor]
         self._block_buffers: list[tuple[StreamTensor, ...]] | None = None
+
+    @property
+    def activation_dtype(self) -> DType:
+        """Storage of block boundaries and inter-stage payloads, independent of matmul precision."""
+        return self._activation_dtype
+
+    def _storage_dtype(self):
+        return float32 if _force_fp32.get() else self.activation_dtype
 
     def _owner(self, name):
         return self.stream
@@ -230,9 +250,9 @@ class ResidentLM:
             self._plan = GroupedAttention(self.stream, cfg, batch, time, self._tile_rows)
         weights = self._frozen or self._weights
         table = weights["embedding.weight"]
-        x = table.gather_rows(ids)
+        x = embedding(table, ids, self._storage_dtype())
         x = self._run_blocks(x, self._plan, range(cfg.layers))
-        return rms_norm(x, weights["norm.weight"])
+        return rms_norm(expand(x), weights["norm.weight"])
 
     def _run_blocks(self, x, plan, indices):
         for i in indices:

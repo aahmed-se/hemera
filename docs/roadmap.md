@@ -10,11 +10,12 @@ The [indexed training guide](indexed-resident.md) covers v0.53 schedule tuning, 
 
 [State-space and hybrid decoders](state-space.md) moved forward to v0.56. The host tape supports full and chunked differentiation, fixed-size recurrence and hybrid KV caching. Resident kernels and pretrained checkpoint conversion remain future work.
 
+[Compact activation storage](activation-storage.md) in v0.57 stores checkpoint boundaries and transfers both activations and gradient seeds in FP16 or BF16. The indexed trainer can retry overflow in FP32. This is separate from matmul autocast.
+
 ## Scaling after the baseline
 
 | Version | Deliverable | Evidence needed to close the phase |
 |---|---|---|
-| v0.57 | Reduced-precision storage for activations and stage transfers, with FP32 accumulation | Measure actual byte reductions and loss drift for FP16 and BF16 on supported backends. Keep an explicit FP32 fallback. Check overflow recovery after resume. |
 | v0.58 | Memory-efficient attention on resident training streams | Compare forward values and gradients with the existing tiled path. Sweep context lengths through 4,096 tokens, report peak buffers and verify that the full attention matrix is never allocated. |
 | v0.59 | Tensor-parallel training inside a layer | Shard vocabulary, attention and feed-forward projections. Compare gradients and updates with a dense reference, including tied embeddings. Train a case where an individual unsharded weight exceeds the current tensor limit. |
 | v0.60 | Combine data parallelism with local pipeline and tensor stages | Validate two physical accelerators, then two hosts over TCP. Verify global token weighting, timeouts, worker failure and restart with a different partition. Measure Linux verbs separately on an RDMA pair. |

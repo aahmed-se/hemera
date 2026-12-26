@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.57 (development) | [Compact activation storage](docs/activation-storage.md) on CPU, Metal and WebGPU. FP16 and BF16 checkpoint boundaries and stage transfers, FP32 gradient accumulation, overflow retry and benchmark. Blood ABI 20. |
 | 0.56 (development) | [Selective state-space training](docs/state-space.md), a Mamba-style mixer, hybrid language models, continuous batched generation and a CPU starter. Blood ABI 19 adds scan, time concatenation, softplus, and position offsets. |
 | 0.55 (development) | [10M decoder baseline](docs/indexed-resident.md), global clipping across resident stages, nonfinite update retry, fused CPU AdamW in Blood and clean-process export verification. |
 | 0.54 (development) | [Indexed resident training](docs/indexed-resident.md) with packed BPE samples, a warmup and cosine schedule, resumable cursors and token-order fingerprints. |

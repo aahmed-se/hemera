@@ -13,6 +13,7 @@ from .train_indexed import read, digest
 def tune(args):
     n = args.accumulation
     opts = {}
+    storage = args.activation_dtype or "float32"
     if args.indexed_run:
         root = args.indexed_run
         plan = read(root / "plan.json")
@@ -20,6 +21,9 @@ def tune(args):
         settings = plan["settings"]
         if settings["precision"] != "float32":
             raise ValueError("The tuner currently measures FP32")
+        storage = settings.get("activation_dtype", "float32")
+        if args.activation_dtype is not None and args.activation_dtype != storage:
+            raise ValueError("Activation dtype differs from the indexed plan")
         n = settings["accumulation"]
         opts = dict(lr=settings["lr"], betas=(0.9, 0.95), clip=settings["clip"], seed=settings["seed"])
         if digest(root / "tokenizer.json") != plan["tokenizer_sha256"]:
@@ -68,6 +72,7 @@ def tune(args):
         layer_splits=args.split,
         window_sizes=args.windows,
         checkpoint_blocks=args.checkpoint_blocks,
+        activation_dtype=storage,
         loss_chunk_size=args.loss_chunk_size,
         **opts,
     )
@@ -82,7 +87,8 @@ def main(argv=None):
     p.add_argument("--split", nargs="+", type=int, action="append", help="Additional layer counts to compare")
     p.add_argument("--windows", nargs="+", type=int)
     p.add_argument("--live-budget-bytes", type=int)
-    p.add_argument("--checkpoint-blocks", action="store_true")
+    p.add_argument("--checkpoint-blocks", action="store_true", default=None)
+    p.add_argument("--activation-dtype", choices=("float32", "float16", "bfloat16"))
     p.add_argument("--loss-chunk-size", type=int)
     for name, default in (
         ("repeats", 5),

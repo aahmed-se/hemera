@@ -1,6 +1,8 @@
-# Indexed resident training in Hemera 0.56
+# Indexed resident training in Hemera 0.57
 
 Use Python 3.15+ with the development wheel or run `make inplace` in the repository. The starter includes the train and validation splits. The examples run offline with the Blood CPU engine.
+
+[Compact activation storage](activation-storage.md) enables FP16 or BF16 checkpoint buffers and transfers independently of matrix input precision.
 
 ## Train, resume and verify
 

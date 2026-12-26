@@ -89,6 +89,7 @@ def _placement(args, source):
         sequence_length=args.length,
         pipeline_microbatches=args.accumulation if args.pipeline else None,
         window_size=args.window_size,
+        activation_dtype=args.activation_dtype,
     )
 
     if args.live_budget_bytes is not None and plan["max_rank_bytes"] > args.live_budget_bytes:
@@ -100,6 +101,7 @@ def _build(args, cfg, streams):
     options = dict(
         tile_rows=args.tile_rows,
         checkpoint_blocks=args.checkpoint_blocks,
+        activation_dtype=args.activation_dtype,
         loss_chunk_size=args.loss_chunk_size,
     )
     if args.devices:
@@ -189,6 +191,8 @@ def train(args):
         text_sha256=_digest(args.text),
         validation_sha256=_digest(args.validation),
     )
+    if args.activation_dtype != "float32":
+        run["activation_dtype"] = args.activation_dtype
     hm.manual_seed(args.seed)
     tokens_per_step = args.batch_size * args.length * args.accumulation
     with (
@@ -363,6 +367,7 @@ def train(args):
             adapter=adapter,
             storage=storage,
             checkpoint_blocks=net.checkpoint_blocks,
+            activation_dtype=str(net.activation_dtype),
             loss_chunk_size=net.loss_chunk_size,
             peak_live_bytes=after.peak_live_bytes,
             setup_live_bytes=before.live_bytes,
@@ -416,13 +421,14 @@ def main(argv=None):
     p.add_argument("--window-size", type=int, help="Maximum saved forward graphs per stage")
     p.add_argument("--live-budget-bytes", type=int, help="Logical live buffer limit for each stream")
     p.add_argument(
-        "--checkpoint-blocks", action="store_true", help="Recompute decoder blocks during backward"
+        "--checkpoint-blocks", action="store_true", default=None, help="Recompute decoder blocks during backward"
     )
     p.add_argument("--loss-chunk-size", type=int, help="Project at most this many tokens per loss chunk")
     p.add_argument("--tile-rows", type=int, default=32)
     p.add_argument("--webgpu-batch-size", type=int, default=16, help="Maximum compute passes per submission")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    p.add_argument("--activation-dtype", choices=("float32", "float16", "bfloat16"), default="float32")
     p.add_argument("--precision", choices=("float32", "float16", "bfloat16"), default="float32")
     p.add_argument("--lr", type=float, default=0.003)
     p.add_argument("--length", type=int, default=CONFIG.context_length)

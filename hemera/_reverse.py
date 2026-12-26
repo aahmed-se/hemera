@@ -5,6 +5,7 @@ import math
 from typing import TYPE_CHECKING
 
 from . import profiler
+from ._activation import _cast, expand
 from ._kernels import Op, dispatch
 from .devices import CPU, METAL, DeviceError, require_same_device
 from .dtypes import float32, int32
@@ -95,7 +96,7 @@ def rms_norm(x, weight, eps):
     return unit * apply(x._stream, Op.REPEAT, x.shape, (weight,))
 
 
-def embedding(table, ids):
+def embedding(table, ids, dtype=float32):
     require_same_device(table, ids)
     if table.ndim != 2 or ids.dtype != int32:
         raise ValueError("Expected a matrix and integer stream IDs")
@@ -103,7 +104,12 @@ def embedding(table, ids):
     if ids._slot.max_id >= vocab or ids._slot.valid_tokens != ids.numel():
         raise ValueError("Embedding index outside the table")
     shape = _shape((*ids.shape, width))
-    return apply(table._stream, Op.GATHER, shape, (table, ids), (vocab,))
+    if dtype == float32:
+        return apply(table._stream, Op.GATHER, shape, (table, ids), (vocab,))
+    # Gather backward uses only the ID map. Keep no FP32 alias of the output.
+    with no_grad():
+        out = _cast(apply(table._stream, Op.GATHER, shape, (table, ids), (vocab,)), dtype)
+    return record(out, Op.GATHER, (table, ids), (vocab,))
 
 
 def token_loss(logits, ids):
@@ -128,10 +134,10 @@ def _reduce_batches(x, shape):
 def checkpoint_block(block, index, plan, x, buffers):
     """Retain only the block boundary and references to its existing weights."""
     if not _record.get():
-        return block(index, plan, x)
+        return _cast(block(index, plan, expand(x)), x.dtype)
     precision = _mixed.get()
     with no_grad():
-        out = block(index, plan, x)
+        out = _cast(block(index, plan, expand(x)), x.dtype)
     return record(out, "decoder_block", (x, *buffers), (block, index, plan, precision))
 
 
@@ -141,7 +147,7 @@ def _replay(node, gradient):
     block, index, plan, precision = node.params
     with profiler.record_function("block replay", category="compute", layer=index):
         with _record.set(True), _mixed.set(precision):
-            out = block(index, plan, node.parents[0])
+            out = block(index, plan, expand(node.parents[0]))
     # Traverse just this block, stopping at the original input and parameters.
     # The outer traversal handles shared inputs and leaf accumulation once.
     boundary = set(node.parents)
@@ -157,7 +163,7 @@ def _edges(y, g):
             codes, scales = rest
             _, kind, block = node.params
             yield a, apply(s, Op.PACKED_DX, a.shape, (g, codes, scales), (g.shape[-1], kind, block))
-        case Op.ROUND16:
+        case Op.ROUND16 | "expand_activation":
             yield a, g
         case "chunked_loss":
             from ._chunked_loss import gradients as chunk_gradients
@@ -166,7 +172,7 @@ def _edges(y, g):
             yield from chunk_gradients(a, head, targets, g, limit)
         case "stage_transfer":
             move, = node.params
-            yield a, move(g, a._stream, backward=True)
+            yield a, move(g, a._stream, backward=True, dtype=a.dtype)
         case "decoder_block":
             yield from _replay(node, g)
         case "grouped_attention":

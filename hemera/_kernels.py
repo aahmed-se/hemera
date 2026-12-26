@@ -45,6 +45,8 @@ class Op(IntEnum):
     ROWS = 31
     TOKEN_ROWS = 32
     JOIN = 33
+    PACK16 = 34
+    EXPAND16 = 35
 
 
 def _reference(op, rows, cols, x, p):
@@ -68,7 +70,12 @@ def _reference(op, rows, cols, x, p):
                     data[i * cols + j] = float("-inf")
             return _leaf(x[0].shape, data)
         case Op.ROUND16:
-            return x[0].to("bfloat16" if p[0] else "float16").to("float32")
+            try:
+                return x[0].to("bfloat16" if p[0] else "float16").to("float32")
+            except _native.PrecisionOverflow:
+                # Match GPU arithmetic. The trainer checks the objective and
+                # gradients before committing, and can retry in FP32.
+                return _leaf(x[0].shape, array("f", [float("nan")]) * x[0].numel())
         case Op.UNIT:
             data = x[0]._read()
             denom = max(sqrt(_native.norm2(data)), p[0])
@@ -156,16 +163,17 @@ def gpu_op(device, op, shape, data=(), params=(), *, dest=None, layout=None):
         from .metal import MetalTensor
         handle = _native.metal_graph(op, rows, cols, [t._handle() for t in data], params,
                                      dest._handle() if dest is not None else 0)
-        return dest if dest is not None else MetalTensor._owned(handle, shape, False)
+        return dest if dest is not None else MetalTensor._owned(handle, shape, op == Op.PACK16)
 
     from .webgpu import _get_engine, GPUTensor
     engine = _get_engine(device.backend, device.adapter_index)
     with engine.lock:
+        size = ((prod(shape) + 1) // 2 if op == Op.PACK16 else prod(shape)) * 4
         buf = (dest._live() if dest is not None else
-               engine.device.create_buffer(size=prod(shape) * 4, usage=engine.usage.STORAGE |
+               engine.device.create_buffer(size=size, usage=engine.usage.STORAGE |
                                            engine.usage.COPY_SRC | engine.usage.COPY_DST))
         _webgpu(engine, op, rows, cols, [t._live() for t in data], params, buf)
-        return dest if dest is not None else GPUTensor._owned(engine, buf, shape, False)
+        return dest if dest is not None else GPUTensor._owned(engine, buf, shape, op == Op.PACK16)
 
 
 # Generate one WebGPU program per operation. No shape, step number, or user
@@ -194,6 +202,32 @@ def _body(op):
         return f"dst[i] = {expressions[op]};"
     if op == Op.CAUSAL:
         return "dst[i] = select(-3.40282346e38, x[i], i % p.cols <= u32(p.a) + i / p.cols);"
+    if op == Op.PACK16:
+        # One invocation owns both lanes. Missing high lanes are zero padded.
+        return """
+        let j = 2u * i;
+        var pair = vec2<f32>(x[j], 0.0);
+        if (j + 1u < p.rows * p.cols) { pair.y = x[j + 1u]; }
+        if (p.a == 0.0) {
+            dst[i] = pack2x16float(pair);
+        } else {
+            let bits = bitcast<vec2<u32>>(pair);
+            let hi = bits >> vec2<u32>(16u);
+            let rounded = (bits + vec2<u32>(32767u) + (hi & vec2<u32>(1u))) >> vec2<u32>(16u);
+            let words = select(rounded, hi | vec2<u32>(0x40u),
+                               (bits & vec2<u32>(0x7f800000u)) == vec2<u32>(0x7f800000u));
+            dst[i] = words.x | (words.y << 16u);
+        }
+        """
+    if op == Op.EXPAND16:
+        return """
+        let word = x[i / 2u];
+        if (p.a == 0.0) {
+            dst[i] = unpack2x16float(word)[i % 2u];
+        } else {
+            dst[i] = bitcast<f32>((word >> (16u * (i % 2u))) << 16u);
+        }
+        """
     if op == Op.ROUND16:
         return """
         if (p.a == 0.0) {
@@ -365,6 +399,8 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
 @lru_cache(maxsize=64)
 def _pipeline(engine, op, count):
     def element(name):
+        if (op == Op.PACK16 and name == "dst") or (op == Op.EXPAND16 and name == "x"):
+            return "u32"
         if op == Op.TOKEN_ROWS:
             return "i32"
         if name == "w" or (name == "y" and op in (Op.PACKED, Op.PACKED_DX)):
@@ -403,6 +439,8 @@ def _webgpu(engine, op, rows, cols, buffers, params, dst):
         count = cols
     else:
         count = rows * cols
+    if op == Op.PACK16:
+        count = (count + 1) // 2
     groups = 1 if op == Op.UNIT else (count + 63) // 64
     if op == Op.PAGED_ATTENTION:
         groups = rows * (cols // int(params[0]))

@@ -96,3 +96,41 @@ pub fn gpu_product(a: u64, ad: [u64], b: u64, bd: [u64], flags: i32, alpha: f32,
         } catch { err => status(err) }
     }
 }
+
+// Copy opaque FP16 or BF16 payloads without host expansion or conversion.
+// A zero handle requests allocation on upload. Ownership goes to the caller.
+@export("hm_metal_boundary")
+pub fn gpu_boundary(write: i32, mut handle: [u64], mut words: [u16]) -> i32 {
+    if handle.len() != 1 || words.len() == 0 || words.len() > MAX_ITEMS || (write != 0 && write != 1) {
+        return 1
+    }
+    if write == 0 && handle[0] == 0 { return 1 }
+    provide { MetalSys } {
+        try {
+            if std.os.target() is .MacOs {
+                let pool = MetalSys.pool()
+                defer MetalSys.drain(pool)
+                let bytes = words.len() * 2
+                let buf = Object { raw: handle[0] }
+                if buf.raw == 0 && write == 1 {
+                    let dev = require_object(MetalSys.device())?
+                    defer MetalSys.release(dev)
+                    buf = require_object(MetalSys.output(dev, bytes, 0))?
+                }
+                errdefer release_temporary(buf, handle[0])
+                if buf.raw == 0 || MetalSys.length(buf) != bytes { fail Error.Shape }
+                if write == 1 {
+                    let ptr = MetalSys.mutable_contents(buf)
+                    if ptr.is_null() { fail Error.BackendUnavailable }
+                    let _ = MetalSys.write_half(ptr, words, bytes)
+                    handle[0] = buf.raw
+                } else {
+                    let ptr = MetalSys.contents(buf)
+                    if ptr.is_null() { fail Error.BackendUnavailable }
+                    let _ = MetalSys.copy_half(mut words, ptr, bytes)
+                }
+            } else { fail Error.BackendUnavailable }
+            0
+        } catch { err => status(err) }
+    }
+}
