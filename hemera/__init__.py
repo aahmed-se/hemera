@@ -21,6 +21,8 @@ from .inference import BatchStats, DecodeChunk, DecodeState, ContinuousBatcher, 
 from .speculative import SpeculativeDecoder, SpeculativeStats
 from .resident import ResidentLM
 from .sharded import ShardedLM, plan_shards
+from .tensor_parallel_lm import TensorParallelLM
+from ._tensor_layout import plan_tensor_parallel
 from ._pipeline import PipelineResult
 from .tuning import tune_shards
 from .storage import profile_storage, clear_workspace
@@ -44,9 +46,9 @@ from .streams import Stream, StreamTensor, StreamStats, Event, PackedProjection
 from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.58.0.dev0"
+__version__ = "0.59.0.dev0"
 int4, int8 = "int4", "int8"
-__all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "plan_pretrained", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel", "SpeculativeDecoder", "SpeculativeStats", "ResidentLM", "ShardedLM", "plan_shards", "tune_shards", "PipelineResult",
+__all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "plan_pretrained", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel", "SpeculativeDecoder", "SpeculativeStats", "ResidentLM", "ShardedLM", "plan_shards", "TensorParallelLM", "plan_tensor_parallel", "tune_shards", "PipelineResult",
            "compile", "GraphCompiler", "CompileStats", "CompiledFunction",
            "ExpertParallel", "ExpertStats", "BatchStats", "DecodeChunk", "DecodeState", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
            "quantize", "QuantizedWeight", "profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",

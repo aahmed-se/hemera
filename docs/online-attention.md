@@ -1,10 +1,10 @@
-# Online attention for resident training in Hemera 0.58
+# Online attention for resident training in Hemera 0.59
 
 Use `--attention online` when score storage limits your context length. It caps the number of keys in each score tile at 128. It also adds dispatches, so choose the default when the query-tiled implementation already fits and runs faster. Both compute full causal attention over each visible prefix.
 
 ## Run it
 
-Use Python 3.15+ and the ABI 21 wheel, or run `make inplace PYTHON=python3.15` in the source checkout. CPU execution needs no extra package. WebGPU uses the optional `wgpu` package. Native Metal uses macOS system frameworks.
+Use Python 3.15+ and the ABI 22 wheel, or run `make inplace PYTHON=python3.15` in the source checkout. CPU execution needs no extra package. WebGPU uses the optional `wgpu` package. Native Metal uses macOS system frameworks.
 
 ```sh
 python3.15 -m mini_gpt.benchmark_attention --lengths 256 512

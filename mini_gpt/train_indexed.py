@@ -67,13 +67,16 @@ def _prepare(args) -> dict:
     )
     cfg = replace(decoder(tok.vocab_size, settings["preset"]), dropout=0.0,
                   context_length=settings["length"], attention=settings["attention"])
+    if args.tensor_parallel:
+        hm.plan_tensor_parallel(cfg, len(args.devices), batch_size=settings["batch_size"],
+                                loss_chunk_size=args.loss_chunk_size)
     root.mkdir(parents=True, exist_ok=True)
     tok.save(root / "tokenizer.json")
     for split, path in files.items():
         hm.prepare_tokens(
             root / (split + ".hmt"), documents(path, None, None), tokenizer=tok, workers=args.workers
         )
-    plan = dict(
+    plan: dict = dict(
         sources=sources,
         settings=settings,
         config=cfg.to_dict(),
@@ -81,6 +84,8 @@ def _prepare(args) -> dict:
         tokenizer_sha256=digest(root / "tokenizer.json"),
         cache={k: digest(root / (k + ".hmt")) for k in files},
     )
+    if args.tensor_parallel:
+        plan["tensor_ranks"] = len(args.devices)
     write(root / "plan.json", plan)
     return plan
 
@@ -93,6 +98,8 @@ def _probe(model, data):
 
 
 def train(args):
+    if args.tensor_parallel and (args.layer_counts or args.pipeline or len(args.devices) < 2):
+        raise ValueError("Tensor parallelism requires multiple devices without layer splits or pipeline")
     if args.window_size is not None and (not args.pipeline or args.window_size < 2):
         raise ValueError("A window of two or more requires --pipeline")
     if (
@@ -103,6 +110,12 @@ def train(args):
         raise ValueError("Expected positive step intervals and 0..64 workers")
     root = args.out
     plan = _prepare(args)
+    ranks = plan.get("tensor_ranks")
+    if ranks is not None:
+        if len(args.devices) != ranks or args.pipeline or args.layer_counts:
+            raise ValueError("Resume tensor-parallel runs with the same rank count and no pipeline")
+    elif args.tensor_parallel:
+        raise ValueError("Cannot switch an existing checkpoint to tensor parallelism")
     settings = plan["settings"]
     cfg = hm.nn.DecoderConfig(**plan["config"])
     if hm.BPETokenizer.load(root / "tokenizer.json").vocab_size != cfg.vocab_size:
@@ -132,7 +145,9 @@ def train(args):
         ]
         opts = dict(checkpoint_blocks=args.checkpoint_blocks, loss_chunk_size=args.loss_chunk_size,
                     activation_dtype=settings.get("activation_dtype", "float32"))
-        if len(streams) > 1:
+        if ranks is not None:
+            model = hm.TensorParallelLM(cfg, streams, **opts)
+        elif len(streams) > 1:
             model = hm.ShardedLM(cfg, streams, layer_counts=args.layer_counts, **opts)
         else:
             if args.layer_counts:
@@ -215,9 +230,12 @@ def train(args):
             peak_live_bytes=peak,
             logits_sha256=_probe(model, validation),
         )
+        if isinstance(model, hm.TensorParallelLM):
+            report["tensor_parallel"] = model.shard_report(opt)
         if args.export:
             target = root / "model.safetensors"
-            hm.save(model.state_dict(), target)
+            state = model.dense_state_dict() if isinstance(model, hm.TensorParallelLM) else model.state_dict()
+            hm.save(state, target)
             report["export_sha256"] = digest(target)
         write(root / "result.json", report)
         return report
@@ -251,6 +269,8 @@ def main(argv=None):
     p.add_argument("--export", action="store_true")
     p.add_argument("--devices", nargs="+", default=["cpu"])
     p.add_argument("--pipeline", action="store_true")
+    p.add_argument("--tensor-parallel", action="store_true",
+                   help="Split projections and vocabulary within each layer across --devices")
     p.add_argument("--window-size", type=int)
     p.add_argument("--live-budget-bytes", type=int)
     p.add_argument("--layer-counts", type=int, nargs="+")

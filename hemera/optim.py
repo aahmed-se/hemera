@@ -193,6 +193,9 @@ class MuonWithAdamW:
         """Route hidden projection matrices to Muon, including experts. Keep token routers on AdamW."""
         from .nn.decoder import CausalLM
         from .resident import ResidentLM
+        from .tensor_parallel_lm import TensorParallelLM
+        if isinstance(model, TensorParallelLM):
+            raise ValueError("Muon requires whole projection matrices. Use AdamW for tensor-parallel training")
         if not isinstance(model, (CausalLM, ResidentLM)):
             raise TypeError("Expected a CausalLM or ResidentLM. Supply explicit groups for other models")
         if isinstance(model, ResidentLM) and model.adapter_metadata() is not None:

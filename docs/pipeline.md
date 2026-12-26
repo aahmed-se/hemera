@@ -1,4 +1,4 @@
-# Pipeline training in Hemera 0.58
+# Pipeline training in Hemera 0.59
 
 Use one local stream per stage and several microbatches per optimizer update. The caller chooses the schedule. Start with sequential sharding, measure both schedules at the same effective batch size and check the memory cost before switching.
 

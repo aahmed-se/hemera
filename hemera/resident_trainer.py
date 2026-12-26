@@ -11,7 +11,7 @@ from . import optim, profiler
 from ._activation import _force_fp32
 from ._sharded_checkpoint import _manifest, load_sharded_checkpoint, save_sharded_checkpoint
 from .resident import ResidentLM
-from .sharded import ShardedLM
+from .sharded import ShardedLM, _MultiStreamLM
 from .tensor import _rng, autocast, no_grad
 from .tokens import TokenDataset
 from .trainer import LRSchedule
@@ -71,7 +71,7 @@ class ResidentTrainer:
         self.max_grad_norm, self.schedule, self.precision = max_grad_norm, schedule, precision
         self.step_index = self.tokens = 0
         self.order_hash = hashlib.sha256(b"").hexdigest()
-        self.streams = model.streams if isinstance(model, ShardedLM) else (model.stream,)
+        self.streams = model.streams if isinstance(model, _MultiStreamLM) else (model.stream,)
         self._options = dict(
             format="hemera.indexed.v1",
             dataset=data.signature(),
@@ -188,7 +188,7 @@ class ResidentTrainer:
         raise RuntimeError("No training attempt")
 
     def _traffic(self) -> int:
-        if isinstance(self.model, ShardedLM):
+        if isinstance(self.model, _MultiStreamLM):
             return self.model.forward_bytes + self.model.backward_bytes
         return 0
 

@@ -52,6 +52,8 @@ class Op(IntEnum):
     ROW_MUL = 38
     RECIPROCAL = 39
     CAUSAL_TILE = 40
+    VOCAB_TARGET = 41
+    VOCAB_GRAD = 42
 
 
 def _reference(op, rows, cols, x, p):
@@ -78,6 +80,17 @@ def _reference(op, rows, cols, x, p):
             return y.reshape(x[0].shape)
         case Op.RECIPROCAL:
             return 1.0 / x[0]
+        case Op.VOCAB_TARGET:
+            data, ids = x[0]._read(), x[1]._read()
+            return _leaf((rows, 1), array("f", (data[i*cols+j] if j >= 0 else 0.
+                                                 for i, j in enumerate(ids))))
+        case Op.VOCAB_GRAD:
+            logits, targets, peak, inverse = x
+            probs = ((logits - peak).exp() * inverse)._read()
+            for i, target in enumerate(targets._read()):
+                if target >= 0:
+                    probs[i*cols+target] -= 1.
+            return _leaf((rows, cols), probs)
         case Op.CAUSAL_TILE:
             offset, period = int(p[0]), int(p[1])
             data = (x[0] * p[2])._read()
@@ -231,6 +244,17 @@ def _body(op):
         var peak = y[i];
         for (var j=0u; j<p.cols; j++) { peak = max(peak, x[i*p.cols+j]); }
         dst[i] = peak;
+        """
+    if op == Op.VOCAB_TARGET:
+        return """
+        if (y[i] < 0) { dst[i] = 0.0; return; }
+        dst[i] = x[i*p.cols+u32(y[i])];
+        """
+    if op == Op.VOCAB_GRAD:
+        return """
+        let r = i / p.cols;
+        let prob = exp(x[i] - z[r]) * w[r];
+        dst[i] = prob - select(0.0, 1.0, i32(i % p.cols) == y[r]);
         """
     if op == Op.CAUSAL_TILE:
         return """
@@ -440,9 +464,9 @@ def _pipeline(engine, op, count):
             return "u32"
         if op == Op.TOKEN_ROWS:
             return "i32"
-        if name == "w" or (name == "y" and op in (Op.PACKED, Op.PACKED_DX)):
+        if (name == "w" and op != Op.VOCAB_GRAD) or (name == "y" and op in (Op.PACKED, Op.PACKED_DX)):
             return "u32"
-        return "i32" if name == "y" and op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK) else "f32"
+        return "i32" if name == "y" and op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK, Op.VOCAB_TARGET, Op.VOCAB_GRAD) else "f32"
 
     buffers = [f"@group(0) @binding({i+1}) var<storage,read> {name}: array<{element(name)}>;"
                for i, name in enumerate("xyzw"[:count])]
@@ -470,7 +494,7 @@ def _pipeline(engine, op, count):
 
 def _webgpu(engine, op, rows, cols, buffers, params, dst):
     pipeline = _pipeline(engine, op, len(buffers))
-    if op in (Op.ROW_PEAK, Op.ROW_SUM, Op.LOGSM, Op.RMS, Op.RMS_BACK, Op.NLL, Op.NLL_BACK):
+    if op in (Op.VOCAB_TARGET, Op.ROW_PEAK, Op.ROW_SUM, Op.LOGSM, Op.RMS, Op.RMS_BACK, Op.NLL, Op.NLL_BACK):
         count = rows
     elif op in (Op.COL_SUM, Op.SCATTER):
         count = cols

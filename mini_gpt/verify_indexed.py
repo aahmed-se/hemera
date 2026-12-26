@@ -1,6 +1,7 @@
 """Reload a CPU export and reproduce the saved validation probe without optimizer state."""
 
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 
@@ -29,9 +30,22 @@ def verify(root: Path):
         pack=settings["pack"],
         seed=settings["seed"],
     )
-    with hm.Stream("cpu") as stream:
-        net = hm.ResidentLM(hm.nn.CausalLM(cfg), stream, activation_dtype=settings.get("activation_dtype", "float32"))
-        net.load_state_dict(hm.load(root / "model.safetensors"))
+    with ExitStack() as stack:
+        storage = settings.get("activation_dtype", "float32")
+        state = hm.load(root / "model.safetensors")
+        if "tensor_ranks" in plan:
+            ranks = plan["tensor_ranks"]
+            if type(ranks) is not int or ranks != len(report["devices"]):
+                raise ValueError("Inconsistent tensor-parallel rank count")
+            hm.plan_tensor_parallel(cfg, ranks)
+            streams = [stack.enter_context(hm.Stream("cpu")) for _ in range(ranks)]
+            base = hm.nn.CausalLM(cfg)
+            base.load_state_dict(state)
+            net = hm.TensorParallelLM(base, streams, activation_dtype=storage)
+        else:
+            stream = stack.enter_context(hm.Stream("cpu"))
+            net = hm.ResidentLM(hm.nn.CausalLM(cfg), stream, activation_dtype=storage)
+            net.load_state_dict(state)
         probe = _probe(net, valid)
         if probe != report["logits_sha256"]:
             raise ValueError("Validation logits differ from training export")

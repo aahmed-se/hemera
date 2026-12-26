@@ -33,7 +33,8 @@ def record(result, op, parents, params):
 def apply(stream, op, shape, inputs=(), params=(), *, layout=None):
     if inputs:
         require_same_device(*inputs)
-        indexed = op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK, Op.PACKED, Op.PACKED_DX)
+        indexed = op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK, Op.PACKED, Op.PACKED_DX,
+                         Op.VOCAB_TARGET, Op.VOCAB_GRAD)
         for i, t in enumerate(inputs):
             dtype = int32 if op == Op.TOKEN_ROWS or (indexed and i == 1) else float32
             if t._stream is not stream or t.dtype != dtype:
@@ -191,6 +192,12 @@ def _edges(y, g):
             yield a, apply(s, Op.PACKED_DX, a.shape, (g, codes, scales), (g.shape[-1], kind, block))
         case Op.ROUND16 | "expand_activation":
             yield a, g
+        case "gather_logits":
+            from ._vocab_parallel import split_logits
+            yield from split_logits(node.parents, g)
+        case "vocab_loss":
+            from ._vocab_parallel import gradients as vocab_gradients
+            yield from vocab_gradients(node.parents, node.params[0], g)
         case "chunked_loss":
             from ._chunked_loss import gradients as chunk_gradients
             head, targets = rest

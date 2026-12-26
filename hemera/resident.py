@@ -12,6 +12,36 @@ from .streams import PackedProjection, Stream, StreamTensor
 from .tensor import Tensor, _shape
 
 
+def _dense_parameters(model):
+    cfg = model.config
+    params = model._stock_parameters()
+    head = model.head
+    if (
+        params is None
+        or "forward" in vars(model)
+        or cfg.tie_embeddings != (head is None)
+        or (
+            head is not None
+            and (
+                not _stock(head, Linear)
+                or head.bias is not None
+                or head.weight.shape != (cfg.vocab_size, cfg.width)
+            )
+        )
+    ):
+        raise ValueError("Expected standard CausalLM layers")
+    if head is not None:
+        params.append(head.weight)
+    named = dict(model.named_parameters())
+    if (
+        len(named) != len(params)
+        or set(named.values()) != set(params)
+        or any(p.dtype != float32 for p in params)
+    ):
+        raise ValueError("Expected distinct FP32 parameters with optional tied embeddings")
+    return named
+
+
 class ResidentLM:
     """Train a dense CausalLM or only an AdapterLM's A/B matrices on a caller-owned stream.
 
@@ -59,31 +89,7 @@ class ResidentLM:
             return
         if cfg.moe is not None or cfg.dropout:
             raise ValueError("Resident training requires a dense decoder with dropout=0")
-        params = model._stock_parameters()
-        head = model.head
-        if (
-            params is None
-            or "forward" in vars(model)
-            or cfg.tie_embeddings != (head is None)
-            or (
-                head is not None
-                and (
-                    not _stock(head, Linear)
-                    or head.bias is not None
-                    or head.weight.shape != (cfg.vocab_size, cfg.width)
-                )
-            )
-        ):
-            raise ValueError("Expected standard CausalLM layers")
-        if head is not None:
-            params.append(head.weight)
-        named = dict(model.named_parameters())
-        if (
-            len(named) != len(params)
-            or set(named.values()) != set(params)
-            or any(p.dtype != float32 for p in params)
-        ):
-            raise ValueError("Expected distinct FP32 parameters with optional tied embeddings")
+        named = _dense_parameters(model)
         self._weights = {name: self._owner(name).parameter(p.detach()) for name, p in named.items()}
 
     def _configure(self, cfg, stream, tile_rows, checkpoint_blocks, loss_chunk_size, activation_dtype):

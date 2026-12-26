@@ -1,6 +1,6 @@
-# Inference memory in Hemera 0.58
+# Inference memory in Hemera 0.59
 
-Use Python 3.15+ and the matching Blood ABI 21 wheel or run `make inplace` in the checkout. The CPU path needs no optional packages. Install `wgpu>=0.33,<0.34` for WebGPU. The commands below use a local [Qwen3 1.7B Q4_K_M checkpoint](https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/blob/dcb19155b962dbb6389f4691a982043a8e651022/Qwen_Qwen3-1.7B-Q4_K_M.gguf) saved as `model.gguf`. A supported SafeTensors directory also works.
+Use Python 3.15+ and the matching Blood ABI 22 wheel or run `make inplace` in the checkout. The CPU path needs no optional packages. Install `wgpu>=0.33,<0.34` for WebGPU. The commands below use a local [Qwen3 1.7B Q4_K_M checkpoint](https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/blob/dcb19155b962dbb6389f4691a982043a8e651022/Qwen_Qwen3-1.7B-Q4_K_M.gguf) saved as `model.gguf`. A supported SafeTensors directory also works.
 
 ## Plan before loading
 

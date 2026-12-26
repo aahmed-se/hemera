@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.59 (development) | [Tensor-parallel training](docs/tensor-training.md) with vocabulary-parallel cross entropy, grouped attention and feed-forward splits, tied weights, a memory planner and rank-local checkpoints. Blood ABI 22. |
 | 0.58 (development) | [Online attention on resident streams](docs/online-attention.md) with bounded score tiles, FP32 row statistics, grouped-query reverse replay and a 4,096-token memory audit. Blood ABI 21. |
 | 0.57 (development) | [Compact activation storage](docs/activation-storage.md) on CPU, Metal and WebGPU. FP16 and BF16 checkpoint boundaries and stage transfers, FP32 gradient accumulation, overflow retry and benchmark. Blood ABI 20. |
 | 0.56 (development) | [Selective state-space training](docs/state-space.md), a Mamba-style mixer, hybrid language models, continuous batched generation and a CPU starter. Blood ABI 19 adds scan, time concatenation, softplus, and position offsets. |

@@ -1,8 +1,8 @@
-# Speculative decoding in Hemera 0.58
+# Speculative decoding in Hemera 0.59
 
 A draft predicts a few tokens ahead. The target evaluates those predictions together and returns only verified tokens. Try this on a single request when a large model dominates latency. Measure it with your prompts first. Loading a second model and running it for every proposal can cost more than it saves.
 
-Use Python 3.15+ with the 0.58 development wheel or run `make inplace` in the source checkout. Supply a local [GGUF](gguf.md) file or supported [SafeTensors checkpoint](huggingface.md). The examples default to CPU. WebGPU needs the optional `wgpu` package. No CUDA runtime is required.
+Use Python 3.15+ with the 0.59 development wheel or run `make inplace` in the source checkout. Supply a local [GGUF](gguf.md) file or supported [SafeTensors checkpoint](huggingface.md). The examples default to CPU. WebGPU needs the optional `wgpu` package. No CUDA runtime is required.
 
 ## Compare both paths
 

@@ -82,17 +82,24 @@ class _Streams:
 
 
 def _placement(args, source):
-    plan = hm.plan_shards(
-        source,
-        len(args.devices),
-        layer_counts=args.layer_counts,
-        optimizer=args.optimizer,
-        batch_size=args.batch_size,
-        sequence_length=args.length,
-        pipeline_microbatches=args.accumulation if args.pipeline else None,
-        window_size=args.window_size,
-        activation_dtype=args.activation_dtype,
-    )
+    if args.tensor_parallel:
+        plan = hm.plan_tensor_parallel(
+            source, len(args.devices), batch_size=args.batch_size, sequence_length=args.length,
+            loss_chunk_size=args.loss_chunk_size,
+            checkpoint_blocks=bool(args.checkpoint_blocks or args.activation_dtype != "float32"),
+        )
+    else:
+        plan = hm.plan_shards(
+            source,
+            len(args.devices),
+            layer_counts=args.layer_counts,
+            optimizer=args.optimizer,
+            batch_size=args.batch_size,
+            sequence_length=args.length,
+            pipeline_microbatches=args.accumulation if args.pipeline else None,
+            window_size=args.window_size,
+            activation_dtype=args.activation_dtype,
+        )
 
     if args.live_budget_bytes is not None and plan["max_rank_bytes"] > args.live_budget_bytes:
         raise MemoryError("Persistent training buffers exceed the per-stream budget")
@@ -109,11 +116,16 @@ def _build(args, cfg, streams):
     if args.devices:
         source = _source(args, cfg) if args.adapter else cfg
         placement = _placement(args, source)
+        if args.tensor_parallel:
+            return hm.TensorParallelLM(source, streams, **options), placement
         return hm.ShardedLM(source, streams, layer_counts=placement["layer_counts"], **options), placement
     return hm.ResidentLM(_source(args, cfg), streams[0], **options), None
 
 
 def train(args):
+    if args.tensor_parallel and (not args.devices or args.layer_counts or args.pipeline or args.adapter
+                                 or args.optimizer != "adamw"):
+        raise ValueError("Use tensor parallelism with --devices, dense AdamW and no layer or pipeline split")
     if min(args.batch_size, args.accumulation, args.steps, args.tile_rows) < 1:
         raise ValueError("Expected positive batch size, accumulation, steps and tile size")
     if not math.isfinite(args.lr) or args.lr <= 0:
@@ -183,7 +195,7 @@ def train(args):
     validation = hm.ByteCorpus(
         args.validation, context_length=args.length, batch_size=args.batch_size, seed=args.seed
     )
-    run = dict(
+    run: dict = dict(
         recipe="resident-byte-v1",
         batch_size=args.batch_size,
         accumulation=args.accumulation,
@@ -194,6 +206,8 @@ def train(args):
         text_sha256=_digest(args.text),
         validation_sha256=_digest(args.validation),
     )
+    if args.tensor_parallel:
+        run["tensor_ranks"] = len(args.devices)
     if args.activation_dtype != "float32":
         run["activation_dtype"] = args.activation_dtype
     hm.manual_seed(args.seed)
@@ -236,7 +250,7 @@ def train(args):
         stream.synchronize()
         stream.reset_peak_memory_stats()
         before = stream.stats
-        forward_start = net.forward_bytes if isinstance(net, hm.ShardedLM) else 0
+        forward_start = net.forward_bytes if isinstance(net, (hm.ShardedLM, hm.TensorParallelLM)) else 0
         pipeline = None
         with hm.profiler.profile() if args.profile else nullcontext() as trace:
             start = perf_counter()
@@ -323,18 +337,27 @@ def train(args):
             elapsed = perf_counter() - start
         after = stream.stats
         shards = None
-        forward = backward = expected = 0
-        if isinstance(net, hm.ShardedLM) and placement is not None:
+        forward = backward = down = 0
+        up = 8 * tokens_per_step * args.steps
+        micros = args.accumulation * args.steps
+        if isinstance(net, (hm.ShardedLM, hm.TensorParallelLM)) and placement is not None:
             shards = net.shard_report(optimizer)
             forward = net.forward_bytes - forward_start
             backward = net.backward_bytes
-            expected = placement["boundary_bytes_per_microbatch"] * args.accumulation * args.steps
-        if (
-            forward + backward != expected
-            or forward != backward
-            or after.download_bytes - before.download_bytes != expected
-            or after.upload_bytes - before.upload_bytes != 8 * tokens_per_step * args.steps + expected
-        ):
+            if isinstance(net, hm.TensorParallelLM):
+                traffic = dict(placement)["transfers_per_microbatch"]
+                assert isinstance(traffic, dict)
+                up, down = traffic["upload_bytes"] * micros, traffic["download_bytes"] * micros
+                if (forward != traffic["activation_forward_bytes"] * micros
+                        or backward != traffic["activation_backward_bytes"] * micros):
+                    raise RuntimeError("Unexpected tensor-parallel activation transfer")
+            else:
+                down = placement["boundary_bytes_per_microbatch"] * micros
+                up += down
+                if forward + backward != down or forward != backward:
+                    raise RuntimeError("Unexpected pipeline transfer")
+        if (after.download_bytes - before.download_bytes != down
+                or after.upload_bytes - before.upload_bytes != up):
             raise RuntimeError("Unexpected data transfer in resident updates")
         with hm.no_grad():
             final = net.loss(*probe)
@@ -353,6 +376,8 @@ def train(args):
             args.export.parent.mkdir(parents=True, exist_ok=True)
             if adapter:
                 net.save_adapter(args.export)
+            elif isinstance(net, hm.TensorParallelLM):
+                hm.save(net.dense_state_dict(), args.export)
             else:
                 hm.save(net.state_dict(), args.export)
         if trace is not None:
@@ -403,6 +428,7 @@ def main(argv=None):
     devices = p.add_mutually_exclusive_group()
     devices.add_argument("--device", default="cpu", help="cpu, metal, webgpu, vulkan:0 or nvidia:0")
     devices.add_argument("--devices", nargs="+", help="Ordered layer stages, e.g. cpu webgpu")
+    p.add_argument("--tensor-parallel", action="store_true", help="Split each layer across --devices")
     p.add_argument("--layer-counts", nargs="+", type=int, help="Decoder blocks per stage")
     p.add_argument("--plan-only", action="store_true", help="Estimate stage payloads without opening devices")
     p.add_argument(

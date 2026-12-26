@@ -1,4 +1,4 @@
-# Hemera training roadmap after v0.58
+# Hemera training roadmap after v0.59
 
 Use the 10M-parameter decoder baseline to prepare for a 100M-parameter run across devices. These are engineering milestones. A short run cannot establish model quality.
 
@@ -14,11 +14,12 @@ The [indexed training guide](indexed-resident.md) covers v0.53 schedule tuning, 
 
 [Online resident attention](online-attention.md) in v0.58 bounds both score axes during training. The benchmark compares forward values, all three input gradients and live stream storage against the query-tiled path through 4,096 tokens.
 
+[Tensor-parallel training](tensor-training.md) in v0.59 partitions decoder projections and vocabulary rows within each layer. Two CPU ranks trained a 16,777,472-element tied table. Dense parity checks also covered three CPU ranks and CPU paired with Metal or WebGPU. The current reductions use host staging.
+
 ## Scaling after the baseline
 
 | Version | Deliverable | Evidence needed to close the phase |
 |---|---|---|
-| v0.59 | Tensor-parallel training inside a layer | Shard vocabulary, attention and feed-forward projections. Compare gradients and updates with a dense reference, including tied embeddings. Train a case where an individual unsharded weight exceeds the current tensor limit. |
 | v0.60 | Combine data parallelism with local pipeline and tensor stages | Validate two physical accelerators, then two hosts over TCP. Verify global token weighting, timeouts, worker failure and restart with a different partition. Measure Linux verbs separately on an RDMA pair. |
 | v0.61 | Reproducible 100M-parameter training demonstration | Run the same evaluation and restart checks as the 10M baseline. Report the actual hardware, data license, token budget, validation curve, cost per million tokens and single-device comparison where the model fits. |
 

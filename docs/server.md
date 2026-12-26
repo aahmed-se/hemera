@@ -1,4 +1,4 @@
-# Hemera 0.58 · Local inference server
+# Hemera 0.59 · Local inference server
 
 For imported decoders, see [planning inference memory](inference-memory.md) for CPU layer placement, compressed KV, streaming and sliding windows. The default uses full attention and FP32 KV.
 
@@ -8,7 +8,7 @@ For a [GGUF checkpoint](gguf.md), run `python3.15 -m mini_gpt.serve --gguf ./mod
 
 ## First request
 
-In a source checkout, run `make inplace` for native ABI 21. With the extracted starter, install the local wheel as shown in its README. Start the server in the first terminal.
+In a source checkout, run `make inplace` for native ABI 22. With the extracted starter, install the local wheel as shown in its README. Start the server in the first terminal.
 
 ```sh
 python3.15 -m mini_gpt.serve --port 8000 --profile profiles/server

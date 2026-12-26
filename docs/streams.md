@@ -1,4 +1,4 @@
-# Asynchronous execution in Hemera 0.58
+# Asynchronous execution in Hemera 0.59
 
 Use a stream when you can prepare the next input or process a previous result while a matrix product runs. This example reads two versions of the same output. Each read sees the value at its position in the queue.
 

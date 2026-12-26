@@ -191,7 +191,38 @@ def _slot_bytes(optimizer, p):
     return sum(t.nbytes for t in slots)
 
 
-class ShardedLM(ResidentLM):
+class _MultiStreamLM(ResidentLM):
+    """Shared placement and differentiable, host-staged activation transfers."""
+    streams: tuple[Stream, ...]
+    forward_bytes: int
+    backward_bytes: int
+
+    def _move(self, x, destination, *, backward=False, dtype=None):
+        if x._stream is destination:
+            return x
+        dtype = x.dtype if dtype is None else dtype
+        size = x.numel() * dtype.itemsize
+        with profiler.record_function(
+            "stage gradient" if backward else "stage activation",
+            category="stream",
+            source_rank=self.streams.index(x._stream),
+            destination_rank=self.streams.index(destination),
+            payload_bytes=size,
+            storage_dtype=str(dtype),
+        ):
+            y = receive(destination, send(x, dtype).wait(), backward=backward)
+        if backward:
+            self.backward_bytes += size
+        else:
+            self.forward_bytes += size
+        return record(y, "stage_transfer", (x,), (self._move,))
+
+    def synchronize(self):
+        for stream in self.streams:
+            stream.synchronize()
+
+
+class ShardedLM(_MultiStreamLM):
     """Split decoder layers across caller-owned streams in one process.
 
     Upload IDs on input_stream and labels on output_stream. Hidden states
@@ -259,26 +290,6 @@ class ShardedLM(ResidentLM):
             return self.streams[self._ranks[int(name.split(".")[1])]]
         return self.streams[0] if name == "embedding.weight" else self.output_stream
 
-    def _move(self, x, destination, *, backward=False, dtype=None):
-        if x._stream is destination:
-            return x
-        dtype = x.dtype if dtype is None else dtype
-        size = x.numel() * dtype.itemsize
-        with profiler.record_function(
-            "stage gradient" if backward else "stage activation",
-            category="stream",
-            source_rank=self.streams.index(x._stream),
-            destination_rank=self.streams.index(destination),
-            payload_bytes=size,
-            storage_dtype=str(dtype),
-        ):
-            y = receive(destination, send(x, dtype).wait(), backward=backward)
-        if backward:
-            self.backward_bytes += size
-        else:
-            self.forward_bytes += size
-        return record(y, "stage_transfer", (x,), (self._move,))
-
     def _hidden(self, ids):
         batch, time = ids.shape
         for size in (self.config.width, self.config.hidden):
@@ -313,10 +324,6 @@ class ShardedLM(ResidentLM):
         from ._pipeline import pipeline_backward
 
         return pipeline_backward(self, microbatches, window_size)
-
-    def synchronize(self):
-        for stream in self.streams:
-            stream.synchronize()
 
     def shard_report(self, optimizer=None):
         """Actual persistent payload and stream high-water mark for each rank."""

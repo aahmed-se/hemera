@@ -1,4 +1,6 @@
-# Resident training in Hemera 0.58
+# Resident training in Hemera 0.59
+
+See [tensor-parallel training](tensor-training.md) to split individual weights within a layer on local streams.
 
 A stream can hold FP32 weights, activations, gradients and optimizer buffers on one device for an entire training loop. Python records the graph and schedules its reverse pass. The tensor values stay on the selected device until you explicitly request a host copy.
 
