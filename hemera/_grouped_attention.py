@@ -121,13 +121,21 @@ class GroupedAttention:
         dq = dk = dv = None
         for qt, probs, indices, size in self._tiles(q, k):
             gt = self._slice(g, indices, size)
-            dv = _sum(dv, probs.matmul(gt, transpose_left=True))
+            if value.requires_grad:
+                dv = _sum(dv, probs.matmul(gt, transpose_left=True))
+            if not (query.requires_grad or key.requires_grad):
+                continue
             dp = gt.matmul(v, transpose_right=True)
             rows = self.batch * self.heads * size
             dot = apply(q._stream, Op.ROW_SUM, (rows, 1), (dp * probs,), layout=(rows, self.time))
             ds = probs * (dp - apply(q._stream, Op.EXPAND, probs.shape, (dot,))) * (1.0 / sqrt(self.width))
-            dq = _sum(dq, self._place(ds @ k, indices))
-            dk = _sum(dk, ds.matmul(qt, transpose_left=True))
-        yield query, _map(self._rotate(dq, -1), self.merge_q, self.output, self.width)
-        yield key, _map(self._rotate(dk, -1), self.merge_k, self.kv_output, self.width)
-        yield value, _map(dv, self.merge_k, self.kv_output, self.width)
+            if query.requires_grad:
+                dq = _sum(dq, self._place(ds @ k, indices))
+            if key.requires_grad:
+                dk = _sum(dk, ds.matmul(qt, transpose_left=True))
+        if dq is not None:
+            yield query, _map(self._rotate(dq, -1), self.merge_q, self.output, self.width)
+        if dk is not None:
+            yield key, _map(self._rotate(dk, -1), self.merge_k, self.kv_output, self.width)
+        if dv is not None:
+            yield value, _map(dv, self.merge_k, self.kv_output, self.width)

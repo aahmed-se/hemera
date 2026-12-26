@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.49 (development) | [Resident LoRA and QLoRA](docs/resident-adapters.md) on CPU, WebGPU and Metal. Adds packed projection gradients, adapter-only exports, resumable AdamW state and storage counters. Requires Blood ABI 17. |
 | 0.48 (development) | [Resident decoder training](docs/resident-training.md) with batched grouped-query attention, bounded query tiles, grouped WebGPU commands, host-compatible optimizer checkpoints and transfer counters. |
 | 0.47 (development) | [Speculative decoding](docs/speculative.md) with a smaller model or prompt lookup, batched verification, adaptive width, seeded sampling, stream cleanup and profile counters. |
 | 0.46 (development) | [Compressed KV pages and sliding attention](docs/inference-memory.md) on CPU and WebGPU, absolute rotary positions, rollback during eviction and CPU placement of KV with its layer. |

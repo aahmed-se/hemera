@@ -1,6 +1,8 @@
 # Fine-tune mini-GPT with LoRA and QLoRA
 
-Hemera 0.48 uses Python 3.15+ and native ABI 16. From a source checkout, run `make inplace` once. With the extracted starter, install the matching wheel using the command in its README. CPU execution uses Python and Blood. The weights and byte-level training data are local.
+For Metal, WebGPU or a CPU stream, see [resident adapter training](resident-adapters.md). The examples here use the ordinary host trainer.
+
+Hemera 0.49 uses Python 3.15+ and native ABI 17. From a source checkout, run `make inplace` once. With the extracted starter, install the matching wheel using the command in its README. CPU execution uses Python and Blood. The weights and byte-level training data are local.
 
 ## Run a comparison
 
@@ -101,5 +103,5 @@ The four-bit models used 56.4% fewer model payload bytes than FP32 LoRA. The NF4
 
 * Each row starts a new block sequence. A final short block is valid. Each block stores an FP32 absolute maximum. All-zero blocks decode to zero. INT8 and INT4 use symmetric ranges of −127 to 127 and −7 to 7, stored with offsets of 127 and 7. NF4 chooses the nearest of the 16 [normalized levels](https://github.com/bitsandbytes-foundation/bitsandbytes/blob/main/bitsandbytes/functional.py). Hemera uses its own SafeTensors schema.
 * Four-bit weights pack the even logical index in the low nibble, across row boundaries. Only the last byte can have an unused high nibble. A matrix with R rows, C columns and block size B uses R × ceil(C/B) scales plus R × C bytes for INT8 or ceil(R × C / 2) bytes for INT4 and NF4.
-* These are weight-only CPU projections. The packed kernel uses FP32 arithmetic, without double quantization or paged optimizers. Select reference, parallel or Apple Accelerate for the surrounding graph. GPU-resident training, MoE, untied heads and block replay are outside this decoder path.
+* These are weight-only CPU projections. The packed kernel uses FP32 arithmetic, without double quantization or paged optimizers. Select reference, parallel or Apple Accelerate for the surrounding graph. MoE, untied heads and block replay are outside this decoder path.
 * Storage reports include codes, scales, frozen FP32 tensors and trainable parameters. They exclude gradients, optimizer slots, activations, headers, transient packed graph copies and native scratch. The full-model memory planner is for stock decoders. The existing limit of 16,777,216 elements per dense tensor or logical weight applies.

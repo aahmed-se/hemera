@@ -10,7 +10,7 @@ from typing import Literal
 import hemera as hm
 from hemera._files import atomic_write
 from .compare_optimizers import evaluate, validation_batches
-from .model import CONFIG, DEMO, TRAIN, VALIDATION, new_model
+from .model import CONFIG, DEMO, TRAIN, VALIDATION, read_base
 
 
 @dataclass(frozen=True)
@@ -24,20 +24,6 @@ class Recipe:
     seed: int = 7
     lr: float = 0.003
     batch_size: int = 4
-
-
-def read_base(path):
-    if path.suffix == ".safetensors" and "hemera.packed_decoder" in hm.safetensors_metadata(path):
-        packed = hm.nn.QuantizedLM.load(path)
-        if packed.config != CONFIG:
-            raise ValueError("Expected the bundled mini-GPT architecture")
-        return packed
-    base = new_model()
-    if path.suffix == ".safetensors":
-        base.load_state_dict(hm.load_safetensors(path))
-    else:
-        hm.load_checkpoint(path, base)
-    return base
 
 
 def run(args):

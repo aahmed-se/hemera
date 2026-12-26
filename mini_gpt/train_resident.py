@@ -1,4 +1,4 @@
-"""Train a dense byte-level decoder on changing batches on one CPU, Metal or WebGPU stream."""
+"""Train a byte decoder or fine-tune its adapters on one CPU, Metal or WebGPU stream."""
 
 import argparse
 from contextlib import nullcontext
@@ -9,12 +9,36 @@ from pathlib import Path
 from time import perf_counter
 
 import hemera as hm
-from .model import CONFIG, TRAIN, VALIDATION
+from .model import CONFIG, DEMO, TRAIN, VALIDATION, read_base
 
 
 def _digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _source(args, cfg):
+    if not args.adapter:
+        return hm.nn.CausalLM(cfg)
+    if args.optimizer != "adamw":
+        raise ValueError("Use AdamW when training adapters")
+    if args.length > CONFIG.context_length or any(
+        getattr(cfg, name) != getattr(CONFIG, name)
+        for name in ("width", "hidden", "heads", "kv_heads", "layers")
+    ):
+        raise ValueError("Adapter mode expects the bundled mini-GPT architecture")
+    base = read_base(args.base or DEMO)
+    if args.adapter == "float32" and (isinstance(base, hm.nn.QuantizedLM) or args.block_size is not None):
+        raise ValueError("FP32 LoRA requires a dense base without a block size")
+    hm.manual_seed(args.seed)
+    return hm.nn.AdapterLM(
+        base,
+        rank=4 if args.rank is None else args.rank,
+        alpha=8.0 if args.alpha is None else args.alpha,
+        targets=tuple(args.targets or ("q", "v")),
+        format=None if args.adapter == "float32" else args.adapter,
+        block_size=args.block_size,
+    ).eval()
 
 
 def train(args):
@@ -28,11 +52,17 @@ def train(args):
         raise ValueError("Use a JSON checkpoint for training and --export for weights")
     if args.export and args.export.suffix.lower() != ".safetensors":
         raise ValueError("Use .safetensors for weight export")
-    destinations = [p.resolve() for p in (args.export, args.checkpoint) if p]
-    if set(destinations) & {args.text.resolve(), args.validation.resolve()} or len(set(destinations)) != len(
-        destinations
+    if not args.adapter and any(
+        v is not None for v in (args.base, args.rank, args.alpha, args.targets, args.block_size)
     ):
-        raise ValueError("Training data, checkpoint and weight destinations must be distinct")
+        raise ValueError("Base and low-rank options require --adapter")
+    destinations = [p.resolve() for p in (args.export, args.checkpoint) if p]
+    inputs = {args.text.resolve(), args.validation.resolve(), (args.base or DEMO).resolve()}
+    if any(
+        p in inputs or any(p.exists() and p.samefile(src) for src in inputs if src.exists())
+        for p in destinations
+    ) or len(set(destinations)) != len(destinations):
+        raise ValueError("Training data, base, checkpoint and weight destinations must be distinct")
     cfg = hm.nn.DecoderConfig(
         width=args.width,
         hidden=args.hidden,
@@ -67,7 +97,19 @@ def train(args):
             args.precision if args.precision != "float32" else "float16", enabled=args.precision != "float32"
         ),
     ):
-        net = hm.ResidentLM(hm.nn.CausalLM(cfg), stream, tile_rows=args.tile_rows)
+        net = hm.ResidentLM(_source(args, cfg), stream, tile_rows=args.tile_rows)
+        adapter = net.adapter_metadata()
+        storage = net.storage_report()
+        details = {}
+        if adapter:
+            run.update(recipe="resident-adapter-v1", length=args.length)
+            details = dict(
+                adapter_format=args.adapter,
+                adapter_rank=adapter["rank"],
+                trainable_parameters=storage["trainable_parameters"],
+                adapter_bytes=storage["trainable_bytes"],
+                base_bytes=storage["base_bytes"],
+            )
         optimizer = (
             hm.optim.MuonWithAdamW.for_decoder(net, lr=args.lr)
             if args.optimizer == "muon"
@@ -94,6 +136,7 @@ def train(args):
                     device=str(stream.device),
                     resident=True,
                     microbatches=args.accumulation,
+                    **details,
                 ) as fields:
                     optimizer.zero_grad()
                     for micro in range(args.accumulation):
@@ -135,14 +178,19 @@ def train(args):
             hm.save_checkpoint(args.checkpoint, net, optimizer, epoch=first + args.steps, metadata=run)
         if args.export:
             args.export.parent.mkdir(parents=True, exist_ok=True)
-            hm.save(net.state_dict(), args.export)
+            if adapter:
+                net.save_adapter(args.export)
+            else:
+                hm.save(net.state_dict(), args.export)
         if trace is not None:
             trace.save(args.profile)
             hm.profiler.merge(args.profile, 1)
         return dict(
             version=hm.__version__,
             device=stream.device,
-            config=cfg.to_dict(),
+            config=net.config.to_dict(),
+            adapter=adapter,
+            storage=storage,
             parameters=sum(p.numel() for p in net.parameters()),
             optimizer=args.optimizer,
             run=run,
@@ -155,7 +203,7 @@ def train(args):
             validation_before=losses[0],
             validation_after=losses[1],
             webgpu_batch_size=args.webgpu_batch_size if stream.device.backend == "webgpu" else None,
-            webgpu_submissions=after.webgpu_submissions-before.webgpu_submissions,
+            webgpu_submissions=after.webgpu_submissions - before.webgpu_submissions,
             setup_upload_bytes=before.upload_bytes,
             training_upload_bytes=after.upload_bytes - before.upload_bytes,
             training_download_bytes=after.download_bytes - before.download_bytes,
@@ -168,6 +216,16 @@ def train(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--device", default="cpu", help="cpu, metal, webgpu, vulkan:0 or nvidia:0")
+    p.add_argument(
+        "--adapter", choices=("nf4", "int4", "int8", "float32"), help="Fine-tune only LoRA matrices"
+    )
+    p.add_argument(
+        "--base", type=Path, help="Base JSON or SafeTensors model (defaults to bundled checkpoint)"
+    )
+    p.add_argument("--rank", type=int, help="Low-rank dimension (default 4)")
+    p.add_argument("--alpha", type=float, help="LoRA alpha (default 8)")
+    p.add_argument("--targets", nargs="+", help="Projection names (default q v)")
+    p.add_argument("--block-size", type=int, help="Elements per quantization block (default 64 or from base)")
     p.add_argument("--text", type=Path, default=TRAIN)
     p.add_argument("--validation", type=Path, default=VALIDATION)
     p.add_argument("--steps", type=int, default=8, help="Additional optimizer updates")

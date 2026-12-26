@@ -40,10 +40,17 @@ class Op(IntEnum):
     SWIGLU_UP = 26
     PAGED_ROPE = 27
     PAGED_ATTENTION = 28
+    PACKED = 29
+    PACKED_DX = 30
 
 
 def _reference(op, rows, cols, x, p):
     match op:
+        case Op.PACKED | Op.PACKED_DX:
+            source, kind, block = map(int, p)
+            data = _native.packed_product(rows, cols, source, kind, block, op == Op.PACKED_DX,
+                                          x[0]._read(), x[1]._packed(), x[2]._read())
+            return _leaf((rows, cols), data)
         case Op.SWIGLU | Op.SWIGLU_GATE | Op.SWIGLU_UP:
             return _leaf(x[0].shape, _native.stream_swiglu(*(t._read() for t in x)))
         case Op.CAUSAL:
@@ -343,7 +350,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
 @lru_cache(maxsize=64)
 def _pipeline(engine, op, count):
     def element(name):
-        if name == "w":
+        if name == "w" or (name == "y" and op in (Op.PACKED, Op.PACKED_DX)):
             return "u32"
         return "i32" if name == "y" and op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK) else "f32"
 
@@ -355,7 +362,11 @@ def _pipeline(engine, op, count):
     {' '.join(buffers)}
     @group(0) @binding({count+1}) var<storage,read_write> dst: array<f32>;
     """
-    source += _UNIT if op == Op.UNIT else _PAGED if op == Op.PAGED_ATTENTION else f"""
+    if op in (Op.PACKED, Op.PACKED_DX):
+        from ._web_packed import projection
+        source += projection(op == Op.PACKED_DX)
+    else:
+        source += _UNIT if op == Op.UNIT else _PAGED if op == Op.PAGED_ATTENTION else f"""
     @compute @workgroup_size(64)
     fn main(@builtin(global_invocation_id) pos: vec3<u32>) {{
         let i = pos.y * p.width + pos.x;
@@ -378,6 +389,8 @@ def _webgpu(engine, op, rows, cols, buffers, params, dst):
     groups = 1 if op == Op.UNIT else (count + 63) // 64
     if op == Op.PAGED_ATTENTION:
         groups = rows * (cols // int(params[0]))
+    elif op in (Op.PACKED, Op.PACKED_DX):
+        groups = ((rows + 15) // 16) * ((cols + 15) // 16)
     width = min(groups, engine.limit)
     header = engine.upload(struct.pack("4I4f", rows, cols, count, width * 64, *params, *([0.] * (4-len(params)))))
     engine.dispatch(pipeline, (header, *buffers, dst), width, (groups + width - 1) // width)

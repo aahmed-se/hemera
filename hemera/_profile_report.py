@@ -152,6 +152,11 @@ def render(path, ranks, events, skew):
                              sum(s["microbatches"] for s in resident),
                              f'{sum(s["upload_bytes"] for s in resident):,}',
                              f'{sum(s["download_bytes"] for s in resident):,}')]))
+        keys = ("adapter_format", "adapter_rank", "trainable_parameters", "adapter_bytes", "base_bytes")
+        adapters = {tuple(s[k] for k in keys) for s in resident if all(k in s for k in keys)}
+        if adapters:
+            text.append(_table(["Frozen projections", "LoRA rank", "Trainable parameters", "Adapter bytes",
+                                "Frozen base bytes"], sorted(adapters)))
         text.append("</section><p>Logical stream transfers during updates. Excludes setup, evaluation and checkpoints.</p>")
     text.append("<h2>Host timeline</h2><section>" + _timeline(events) + "</section>")
     text.append("<p>Hover over a bar for its duration. Each rank uses its own relative clock. The preview shows up to 1,000 spans per row. Open trace.json in Perfetto to inspect every retained event.</p>")

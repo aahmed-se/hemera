@@ -31,7 +31,7 @@ def record(result, op, parents, params):
 def apply(stream, op, shape, inputs=(), params=(), *, layout=None):
     if inputs:
         require_same_device(*inputs)
-        indexed = op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK)
+        indexed = op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK, Op.PACKED, Op.PACKED_DX)
         for i, t in enumerate(inputs):
             dtype = int32 if indexed and i == 1 else float32
             if t._stream is not stream or t.dtype != dtype:
@@ -129,6 +129,10 @@ def _edges(y, g):
     a, *rest = node.parents
     s = y._stream
     match node.op:
+        case Op.PACKED:
+            codes, scales = rest
+            _, kind, block = node.params
+            yield a, apply(s, Op.PACKED_DX, a.shape, (g, codes, scales), (g.shape[-1], kind, block))
         case Op.ROUND16:
             yield a, g
         case "grouped_attention":
@@ -242,6 +246,8 @@ def backward(root, gradient):
                 y._grad = g if y.grad is None else y.grad + g
             else:
                 for parent, delta in _edges(y, g):
+                    if not parent.requires_grad:
+                        continue
                     grads[parent] = delta if parent not in grads else grads[parent] + delta
 
 

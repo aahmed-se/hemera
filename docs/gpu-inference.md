@@ -1,4 +1,4 @@
-# GPU inference in Hemera 0.48
+# GPU inference in Hemera 0.49
 
 For imported decoders, see [planning inference memory](inference-memory.md) for CPU layer placement, compressed KV, streaming and sliding windows. The default uses full attention and FP32 KV.
 
@@ -8,7 +8,7 @@ For [packed GGUF files](gguf.md), use `mini_gpt.pretrained` or `mini_gpt.serve -
 
 ## Quick start
 
-Install the matching Python 3.15+ wheel or build native ABI 16 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
+Install the matching Python 3.15+ wheel or build native ABI 17 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
 
 ```sh
 python3.15 -m mini_gpt.generate --device metal --format int4 --kv-dtype float16 --prompt "The model " --tokens 6 --profile profiles/gpu

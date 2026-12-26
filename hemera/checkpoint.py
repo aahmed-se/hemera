@@ -128,7 +128,7 @@ def save_checkpoint(path, model, optimizer=None, *, epoch=0, metadata=None):
     record = {"version": 1, "tensors": _records(model.state_dict()), "epoch": epoch}
     if isinstance(model, (CausalLM, ResidentLM)):
         record["decoder_config"] = model.config.to_dict()
-    if isinstance(model, AdapterLM):
+    if isinstance(model, (AdapterLM, ResidentLM)) and model.adapter_metadata() is not None:
         record["adapter"] = model.adapter_metadata()
     if metadata is not None:
         if not isinstance(metadata, dict):
@@ -201,7 +201,7 @@ def load_checkpoint(path, model, optimizer=None, *, expected_metadata=None):
     if "decoder_config" in record and (
             not isinstance(model, (CausalLM, ResidentLM)) or model.config.to_dict() != record["decoder_config"]):
         raise ValueError("Decoder configuration does not match the training checkpoint")
-    if record.get("adapter") != (model.adapter_metadata() if isinstance(model, AdapterLM) else None):
+    if record.get("adapter") != (model.adapter_metadata() if isinstance(model, (AdapterLM, ResidentLM)) else None):
         raise ValueError("Adapter configuration or base weights differ")
     epoch = record.get("epoch", 0)
     if type(epoch) is not int or epoch < 0:

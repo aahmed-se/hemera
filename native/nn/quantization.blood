@@ -139,36 +139,43 @@ pub fn QuantizedWeight.dequantize(w: QuantizedWeight) -> Vec<f32> {
     move data
 }
 
-// Reuse a single decoded row for every token, including in the adjoint.
+// Share one decoded row over all tokens. The resident path borrows codes
+// and scales directly and writes into an existing stream allocation.
+priv fn packed_product(rows: u64, cols: u64, format: QuantFormat, block: u64,
+        codes: [u8], scales: [f32], x: [f32], adjoint: bool, mut dst: [f32]) {
+    let tokens = x.len() / (if adjoint { rows } else { cols })
+    let row = Vec.filled(cols, 0.0f32)
+    if adjoint {
+        for v in mut dst { v = 0.0f32 }
+    }
+    for i in 0..rows {
+        decode_blocks(cols, block, format, codes, scales, i, mut row.view_of_mut())
+        for token in 0..tokens {
+            if adjoint {
+                let g = x[token * rows + i]
+                for j in 0..cols { dst[token * cols + j] += g * row[j] }
+            } else {
+                let total = 0.0f32
+                for j in 0..cols { total += x[token * cols + j] * row[j] }
+                dst[token * rows + i] = total
+            }
+        }
+    }
+}
+
 priv fn packed_forward(x: Matrix, w: QuantizedWeight) -> Matrix fails { Error } {
     let rank = x.dims.len()
     if rank == 0 || x.dims[rank - 1] != w.cols { fail Error.Shape }
     let dims = x.dims.clone()
     dims[rank - 1] = w.rows
     let out = zeros(move dims)?
-    let row = Vec.filled(w.cols, 0.0f32)
-    for i in 0..w.rows {
-        decode_row(w, i, mut row.view_of_mut())
-        for token in 0..(x.data.len() / w.cols) {
-            let total = 0.0f32
-            for j in 0..w.cols { total += x.data[token * w.cols + j] * row[j] }
-            out.data[token * w.rows + i] = total
-        }
-    }
+    packed_product(w.rows, w.cols, w.format, w.block, w.codes(), w.scales(), x.data, false, mut out.data.view_of_mut())
     move out
 }
 
 priv fn packed_backward(w: QuantizedWeight, grad: [f32]) -> Vec<f32> {
-    let tokens = grad.len() / w.rows
-    let dx = Vec.filled(tokens * w.cols, 0.0f32)
-    let row = Vec.filled(w.cols, 0.0f32)
-    for i in 0..w.rows {
-        decode_row(w, i, mut row.view_of_mut())
-        for token in 0..tokens {
-            let g = grad[token * w.rows + i]
-            for j in 0..w.cols { dx[token * w.cols + j] += g * row[j] }
-        }
-    }
+    let dx = Vec.filled((grad.len() / w.rows) * w.cols, 0.0f32)
+    packed_product(w.rows, w.cols, w.format, w.block, w.codes(), w.scales(), grad, true, mut dx.view_of_mut())
     move dx
 }
 

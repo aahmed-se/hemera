@@ -13,7 +13,8 @@ from time import perf_counter_ns
 from ._kernels import Op
 from .devices import CPU, METAL, Device, DeviceError, DeviceTensor, _BufferTensor, require_same_device, upload
 from .dtypes import DType, float16, float32, int32, int64, uint8, encode
-from .tensor import Tensor, _backend, _leaf, _mixed, _record, no_grad
+from .tensor import Tensor, _backend, _leaf, _mixed, _record, _shape, no_grad
+from .quantization import QuantizedWeight, _layout
 
 
 class Event[T]:
@@ -313,6 +314,42 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
         return dest
 
 
+class PackedProjection:
+    """Immutable row-block matrix on one stream, with an input derivative only."""
+
+    __slots__ = ("_shape", "_kind", "_block", "_codes", "_scales")
+
+    def __init__(self, stream, weight: QuantizedWeight):
+        if not isinstance(weight, QuantizedWeight):
+            raise TypeError("Expected a packed QuantizedWeight")
+        self._shape = weight.shape
+        self._kind = _layout(weight.format, weight.block_size)
+        self._block = weight.block_size
+        # Transport raw bytes in four-byte words. Row boundaries are never
+        # padded. Preserve every bit pattern, including FP32 NaN payloads.
+        raw = array("i")
+        raw.frombytes(weight.codes + bytes(-len(weight.codes) % 4))
+        self._codes = stream._new((len(raw),), int32)
+        slot = self._codes._slot
+        stream._submit("upload", _copy, (slot, stream.device, raw), write=slot)
+        self._scales = stream.upload(_leaf((len(weight.scales),), array("f", weight.scales)))
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self._shape
+
+    @property
+    def nbytes(self) -> int:
+        return self._codes.nbytes + self._scales.nbytes
+
+    def linear[*Batch](self, x: StreamTensor[*Batch, int]) -> StreamTensor[*Batch, int]:
+        if not isinstance(x, StreamTensor) or not x.ndim or x.shape[-1] != self.shape[1]:
+            raise ValueError(f"Expected a stream activation with final dimension {self.shape[1]}")
+        shape = _shape((*x.shape[:-1], self.shape[0]))
+        return _reverse.apply(x._stream, Op.PACKED, shape, (x, self._codes, self._scales),
+                              (self.shape[1], self._kind, self._block))
+
+
 class Stream:
     """Host submission with independent upload, compute and download workers."""
     def __init__(self, device: str, *, max_pending: int = 32, pool_bytes: int = 64 << 20,
@@ -380,6 +417,10 @@ class Stream:
     def parameter[*Dims](self, x: Tensor[*Dims]) -> StreamTensor[*Dims]:
         """Create a trainable FP32 leaf from an untracked CPU snapshot."""
         return self.upload(x, dtype=float32, requires_grad=True)
+
+    def packed(self, weight: QuantizedWeight) -> PackedProjection:
+        """Upload the packed codes and scales of a frozen projection once."""
+        return PackedProjection(self, weight)
 
     def tokens[*Dims](self, ids: Tensor[*Dims]) -> StreamTensor[*Dims]:
         """Snapshot integer token IDs and validate bounds before device submission."""

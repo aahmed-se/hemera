@@ -57,3 +57,21 @@ pub fn unpack_weight(rows: u64, words: [u64], mut result: [f32]) -> i32 {
         0
     } catch { err => status(err) }
 }
+
+// Row-major [out, in], symmetrically coded INT8/INT4 or NF4.
+// The reverse product differentiates the activation alone.
+@export("hm_packed_product")
+pub fn stream_packed_product(rows: u64, cols: u64, kind: u64, block: u64, adjoint: i32,
+        codes: [u8], scales: [f32], x: [f32], mut dst: [f32]) -> i32 {
+    try {
+        let format = quant_format(kind)?
+        let (bytes, groups) = packed_sizes(rows, cols, format, block)?
+        if codes.len() != bytes || scales.len() != groups || (adjoint != 0 && adjoint != 1) { return 1 }
+        let source = if adjoint == 1 { rows } else { cols }
+        let dest = if adjoint == 1 { cols } else { rows }
+        let tokens = x.len() / source
+        if x.len() != size(tokens, source)? || dst.len() != size(tokens, dest)? { return 1 }
+        packed_product(rows, cols, format, block, codes, scales, x, adjoint == 1, mut dst)
+        0
+    } catch { err => status(err) }
+}

@@ -1,29 +1,47 @@
-"""Dense decoder training on a single explicit execution stream."""
+"""Dense and low-rank decoder training on a single explicit execution stream."""
 
 from ._grouped_attention import GroupedAttention
 from ._reverse import Op, apply, token_loss
 from .dtypes import float32, int32
-from .nn import CausalLM, Linear, rms_norm
+from .nn import AdapterLM, CausalLM, Linear, rms_norm
+from .nn.adapters import _save_adapter, _Spec
 from .nn.decoder import _stock
 from .shapes import ShapeError
-from .streams import Stream, StreamTensor
+from .streams import PackedProjection, Stream, StreamTensor
 from .tensor import Tensor, _shape
 
 
 class ResidentLM:
-    """Independent FP32 snapshot of a dense CausalLM on a caller-owned stream.
+    """Train a dense CausalLM or only an AdapterLM's A/B matrices on a caller-owned stream.
 
     Pass integer handles made with stream.tokens(). The logits, loss, gradients
     and optimizer slots stay on that stream. state_dict() explicitly downloads
-    weights in ordinary CausalLM order.
+    trainable weights in the source model's parameter order.
     """
 
     def __init__(self, model: CausalLM, stream: Stream, *, tile_rows: int = 32):
-        if not isinstance(stream, Stream) or type(model) is not CausalLM:
-            raise TypeError("Expected a CausalLM and a Stream")
+        if not isinstance(stream, Stream) or type(model) not in (CausalLM, AdapterLM):
+            raise TypeError("Expected a CausalLM or AdapterLM and a Stream")
         if type(tile_rows) is not int or tile_rows < 1:
             raise ValueError("Expected a positive attention tile size")
         cfg = model.config
+        self.config = cfg
+        self.stream = stream
+        self._tile_rows = tile_rows
+        self._plan: GroupedAttention | None = None
+        self._spec: _Spec | None = None
+        self._packed: dict[str, PackedProjection] = {}
+        self._frozen: dict[str, StreamTensor] = {}
+        self._weights: dict[str, StreamTensor]
+        if isinstance(model, AdapterLM):
+            from ._resident_adapter import snapshot
+
+            if cfg.attention == "online":
+                raise ValueError("Resident adapters require tiled attention")
+            self._frozen, self._packed = snapshot(model, stream)
+            self._spec = model._spec
+            self._weights = {name: stream.parameter(p.detach()) for name, p in model.named_parameters()}
+            return
         if cfg.moe is not None or cfg.dropout or model.checkpoint_blocks or cfg.attention == "online":
             raise ValueError(
                 "Resident training requires a dense decoder with dropout=0, tiled attention and no block checkpointing"
@@ -53,11 +71,43 @@ class ResidentLM:
             or any(p.dtype != float32 for p in params)
         ):
             raise ValueError("Expected distinct FP32 parameters with optional tied embeddings")
-        self.config = cfg
-        self.stream = stream
-        self._tile_rows = tile_rows
-        self._plan: GroupedAttention | None = None
         self._weights = {name: stream.parameter(p.detach()) for name, p in named.items()}
+
+    def adapter_metadata(self):
+        return self._spec.metadata() if self._spec is not None else None
+
+    def save_adapter(self, path):
+        """Export only A and B, using the same base fingerprint as AdapterLM."""
+        if self._spec is None:
+            raise ValueError("Expected a resident AdapterLM")
+        _save_adapter(path, self.state_dict(), self.adapter_metadata())
+
+    def storage_report(self):
+        """Persistent model buffers, excluding optimizer slots and temporary allocations."""
+        dense = sum(t.nbytes for t in self._frozen.values())
+        packed = sum(t.nbytes for t in self._packed.values())
+        trainable = sum(t.nbytes for t in self.parameters())
+        return dict(
+            frozen_fp32_bytes=dense,
+            packed_bytes=packed,
+            base_bytes=dense + packed,
+            trainable_bytes=trainable,
+            trainable_parameters=trainable // 4,
+            total_bytes=dense + packed + trainable,
+        )
+
+    def _project(self, x, path):
+        weights = self._frozen or self._weights
+        packed = self._packed.get(path)
+        if packed is not None:
+            base = packed.linear(x)
+        else:
+            base = x.matmul(weights[path + ".weight"], transpose_right=True)
+        if self._spec is None or path + ".lora_a" not in self._weights:
+            return base
+        low = x.matmul(self._weights[path + ".lora_a"], transpose_right=True)
+        delta = low.matmul(self._weights[path + ".lora_b"], transpose_right=True)
+        return base + delta * (self._spec.alpha / self._spec.rank)
 
     def named_parameters(self):
         return iter(self._weights.items())
@@ -110,14 +160,14 @@ class ResidentLM:
             _shape((batch, time, size))
         if self._plan is None or (self._plan.batch, self._plan.time) != (batch, time):
             self._plan = GroupedAttention(self.stream, cfg, batch, time, self._tile_rows)
-        weights = self._weights
+        weights = self._frozen or self._weights
         table = weights["embedding.weight"]
         x = table.gather_rows(ids)
         for i in range(cfg.layers):
             prefix = f"blocks.{i}."
 
             def project(value, layer):
-                return value.matmul(weights[prefix + layer + ".weight"], transpose_right=True)
+                return self._project(value, prefix + layer)
 
             norm = rms_norm(x, weights[prefix + "attn_norm.weight"])
             attention = self._plan(

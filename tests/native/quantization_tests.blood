@@ -41,3 +41,16 @@ test "LoRA derivatives through packed and residual branches" {
         assert t.gradcheck(loss, b)?
     }
 }
+
+test "stream packed products overwrite reused buffers and reject mismatched layouts" {
+    let w = quantize(2, 3, [1.0f32, -1.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32], .NF4, 2)?
+    let y = Vec.filled(4, 11.0f32)
+    let dx = Vec.filled(6, 9.0f32)
+    let x = [1.0f32, 2.0f32, 3.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert stream_packed_product(2, 3, 2, 2, 0, w.codes(), w.scales(), x, mut y.view_of_mut()) == 0
+    assert y[0] == -1.0f32 && y[1] == 8.0f32 && y[2] == 0.0f32 && y[3] == 2.0f32
+    assert stream_packed_product(2, 3, 2, 2, 1, w.codes(), w.scales(), y, mut dx.view_of_mut()) == 0
+    assert dx[0] == -1.0f32 && dx[1] == 9.0f32 && dx[2] == 16.0f32 && dx[5] == 4.0f32
+    assert stream_packed_product(2, 3, 2, 2, 1, w.codes(), w.scales(), x, mut dx.view_of_mut()) != 0
+    assert stream_packed_product(2, 3, 2, 3, 0, w.codes(), w.scales(), x, mut y.view_of_mut()) != 0
+}

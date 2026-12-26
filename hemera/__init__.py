@@ -34,12 +34,12 @@ from .checkpoint import save, load, save_checkpoint, load_checkpoint
 from .amp import GradScaler
 from .trainer import Trainer, LRSchedule
 from .planning import Hardware, TrainingPlan, plan
-from .streams import Stream, StreamTensor, StreamStats, Event
+from .streams import Stream, StreamTensor, StreamStats, Event, PackedProjection
 
 from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.48.0.dev0"
+__version__ = "0.49.0.dev0"
 int4, int8 = "int4", "int8"
 __all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "plan_pretrained", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel", "SpeculativeDecoder", "SpeculativeStats", "ResidentLM",
            "compile", "GraphCompiler", "CompileStats", "CompiledFunction",
@@ -51,4 +51,4 @@ __all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "pla
            "BPETokenizer", "arrow", "StreamingDataset", "TokenDataset", "prepare_tokens", "ByteTokenizer", "ByteCorpus", "TensorDataset", "DataLoader", "save", "load", "save_checkpoint", "load_checkpoint",
            "GradScaler", "Trainer", "LRSchedule", "Hardware", "TrainingPlan", "plan",
            "Device", "DeviceError", "DeviceTensor", "require_same_device", "upload",
-           "Stream", "StreamTensor", "StreamStats", "Event"]
+           "Stream", "StreamTensor", "StreamStats", "Event", "PackedProjection"]

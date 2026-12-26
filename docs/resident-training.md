@@ -1,8 +1,10 @@
-# Resident training in Hemera 0.48
+# Resident training in Hemera 0.49
 
 A stream can hold FP32 weights, activations, gradients and optimizer buffers on one device for an entire training loop. Python records the graph and schedules its reverse pass. The tensor values stay on the selected device until you explicitly request a host copy.
 
 Use Python 3.15 or newer with the matching wheel. In a source checkout, run `make inplace` first.
+
+For [resident LoRA and QLoRA](resident-adapters.md), pass a standard tied `AdapterLM` with dropout disabled. Only its low-rank matrices become trainable parameters. The rest of this guide covers dense training.
 
 ## Train a decoder on changing batches
 

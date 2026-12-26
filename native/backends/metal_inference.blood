@@ -50,7 +50,6 @@ priv fn decode_linear(plan: DecodeGraph, x: Object, h: [u64], rows: u64, cols: u
     if h.len() != 4 || (h[2] > 2 && h[2] < 100) { fail Error.Shape }
     if std.os.target() is .MacOs {
         let g = plan.g
-        let fp = 0x10000020u32
         if h[2] >= 100 {
             let w = ggml_metal(plan, h, rows, cols, Object { raw: 0 }, rows)?
             return MetalGraphSys.mm(g, x, MetalGraphSys.transpose(g, w, 0, 1, 0), 0)
@@ -63,27 +62,55 @@ priv fn decode_linear(plan: DecodeGraph, x: Object, h: [u64], rows: u64, cols: u
         let four = h[2] == 2
         let count = if four { elements / 2 } else { elements }
         let codes = decode_bind(plan, h[0], count, 1, 8)?
+        let scales = decode_bind(plan, h[1], rows, 1 + (cols - 1) / h[3])?
+        let w = graph_packed_weight(g, codes, scales, rows, cols, h[2] - 1, h[3])?
+        return MetalGraphSys.mm(g, x, MetalGraphSys.transpose(g, w, 0, 1, 0), 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn graph_packed_weight(g: Object, codes: Object, gains: Object, rows: u64, cols: u64,
+        kind: u64, stride: u64) -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let fp = 0x10000020u32
+        let four = kind != 0
         let raw = MetalGraphSys.cast_type(g, codes, fp, 0)
         if four {
             let sixteen = MetalGraphSys.scalar(g, 16.0f64, fp)
             let hi = MetalGraphSys.floor(g, MetalGraphSys.div(g, raw, sixteen, 0), 0)
             let lo = MetalGraphSys.sub(g, raw, MetalGraphSys.mul(g, hi, sixteen, 0), 0)
             raw = MetalGraphSys.concat(g, lo, hi, 1, 0)
+            if rows * cols % 2 != 0 {
+                let flat = MetalGraphSys.reshape(g, raw, graph_shape(1, rows * cols + 1)?, 0)
+                raw = MetalGraphSys.column_span(g, flat, 1, 0, (rows * cols).to_i64(), 0)
+            }
         }
         let code = MetalGraphSys.reshape(g, raw, graph_shape(rows, cols)?, 0)
         let z = MetalGraphSys.scalar(g, if four { 7.0f64 } else { 127.0f64 }, fp)
         let levels = MetalGraphSys.div(g, MetalGraphSys.sub(g, code, z, 0), z, 0)
-        let groups = 1 + (cols - 1) / h[3]
-        let scales = decode_bind(plan, h[1], rows, groups)?
+        if kind == 2 {
+            // The codebook is a graph constant, shared with the CPU definition.
+            let scalar = graph_shape(1, 1)?
+            let table = MetalGraphSys.fill(g, nf4(0).to_f64(), scalar, fp)
+            for i in 1..16 {
+                let level = MetalGraphSys.fill(g, nf4(i.to_u8()).to_f64(), scalar, fp)
+                table = MetalGraphSys.concat(g, table, level, 0, 0)
+            }
+            let idx = MetalGraphSys.cast_type(g, code, 0x20000020, 0)
+            let flat = MetalGraphSys.reshape(g, idx, graph_vector(rows * cols)?, 0)
+            let values = MetalGraphSys.gather(g, table, flat, 0, 0, 0)
+            levels = MetalGraphSys.reshape(g, values, graph_shape(rows, cols)?, 0)
+        }
+        let groups = 1 + (cols - 1) / stride
+        let scales = gains
         if groups > 1 {
             let j = MetalGraphSys.coord(g, 0, graph_vector(cols)?, 0)
-            let block = MetalGraphSys.scalar(g, h[3].to_f64(), fp)
+            let block = MetalGraphSys.scalar(g, stride.to_f64(), fp)
             let index = MetalGraphSys.div(g, MetalGraphSys.cast_type(g, j, fp, 0), block, 0)
             let ids = MetalGraphSys.cast_type(g, MetalGraphSys.floor(g, index, 0), 0x20000020, 0)
             scales = MetalGraphSys.gather(g, scales, ids, 1, 0, 0)
         }
-        let w = MetalGraphSys.mul(g, levels, scales, 0)
-        return MetalGraphSys.mm(g, x, MetalGraphSys.transpose(g, w, 0, 1, 0), 0)
+        return MetalGraphSys.mul(g, levels, scales, 0)
     }
     fail Error.BackendUnavailable
 }

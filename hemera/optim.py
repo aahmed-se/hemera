@@ -185,6 +185,8 @@ class MuonWithAdamW:
         from .resident import ResidentLM
         if not isinstance(model, (CausalLM, ResidentLM)):
             raise TypeError("Expected a CausalLM or ResidentLM. Supply explicit groups for other models")
+        if isinstance(model, ResidentLM) and model.adapter_metadata() is not None:
+            raise ValueError("Use AdamW or explicit parameter groups for resident adapters")
         matrices, other = [], []
         for name, p in model.named_parameters():
             hidden = p.ndim == 2 and name.startswith("blocks.") and not name.endswith(".router.weight")

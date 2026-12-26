@@ -109,8 +109,12 @@ def _validate_base(model):
 
 
 def _fingerprint(model):
-    digest = hashlib.sha256(json.dumps(model.config.to_dict(), sort_keys=True).encode())
     entries = model.state_dict().items() if isinstance(model, QuantizedLM) else model.named_parameters()
+    return _fingerprint_items(model.config, entries)
+
+
+def _fingerprint_items(config, entries):
+    digest = hashlib.sha256(json.dumps(config.to_dict(), sort_keys=True).encode())
     for name, param in entries:
         digest.update(json.dumps([name, param.shape]).encode())
         digest.update(param._packed())
@@ -330,8 +334,7 @@ class AdapterLM(_FrozenDecoder):
 
     def save_adapter(self, path: str | Path):
         state: dict[str, Tensor] = dict(self.named_parameters())
-        _finite(state)
-        save_safetensors(state, path, metadata={"hemera.adapter": json.dumps(self.adapter_metadata())})
+        _save_adapter(path, state, self.adapter_metadata())
 
     @classmethod
     def load_adapter(cls, base: CausalLM, path: str | Path) -> AdapterLM:
@@ -352,6 +355,11 @@ class AdapterLM(_FrozenDecoder):
             return result
         finally:
             _rng.setstate(rng)
+
+
+def _save_adapter(path, state, metadata):
+    _finite(state)
+    save_safetensors(state, path, metadata={"hemera.adapter": json.dumps(metadata)})
 
 
 def _finite(state):

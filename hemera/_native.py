@@ -33,6 +33,7 @@ for _key, _signature in {
     "hm_paged_release": _us + [_u, _u],
     "hm_quantize": [_u] * 4 + _fs + _bytes + _fs,
     "hm_dequantize": [_u] + _us + _fs,
+    "hm_packed_product": [_u] * 4 + [_i] + _bytes + _fs * 3,
     "hm_arrow_column": _bytes + [_u, _i] + _bytes + _us,
     "hm_arrow_text": _bytes * 2 + _us + _bytes + _us,
     "hm_bpe": _bytes + _us * 3,
@@ -95,7 +96,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 16:
+if _call(_lib.hm_abi) != 17:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -244,6 +245,16 @@ def quantize(rows, cols, kind, block, values):
     scales = zeros(rows * ((cols + block - 1) // block))
     _checked(_lib.hm_quantize, rows, cols, kind, block, *_slice(values), *_octets(codes), *_slice(scales))
     return bytes(codes), scales.tobytes()
+
+
+def packed_product(tokens, width, source, kind, block, adjoint, values, words, scales):
+    rows, cols = (source, width) if adjoint else (width, source)
+    length = rows * cols if kind == 0 else (rows * cols + 1) // 2
+    codes = memoryview(words).cast("B")[:length]
+    result = zeros(tokens * width)
+    _checked(_lib.hm_packed_product, rows, cols, kind, block, int(adjoint),
+             *_octets(codes), *_slice(scales), *_slice(values), *_slice(result))
+    return result
 
 
 def dequantize(rows, cols, program):
