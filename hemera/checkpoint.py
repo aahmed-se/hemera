@@ -180,13 +180,13 @@ def _restore_optimizer(record, model, optimizer, *, read=_floats):
                 raise ValueError("Negative Adam second moment")
             first = read(slot[0], n)
             if isinstance(model, ResidentLM):
-                first = model.stream.upload(_leaf(p.shape, first))
-                second = model.stream.upload(_leaf(p.shape, second))
+                first = p._stream.upload(_leaf(p.shape, first))
+                second = p._stream.upload(_leaf(p.shape, second))
             fresh.moments[p] = [first, second, slot[2]]
         elif isinstance(fresh, (SGD, Muon)):
             velocity = read(slot, n)
             if isinstance(model, ResidentLM):
-                velocity = model.stream.upload(_leaf(p.shape, velocity))
+                velocity = p._stream.upload(_leaf(p.shape, velocity))
             fresh.velocity[p] = velocity
     return fresh
 
@@ -196,6 +196,10 @@ def load_checkpoint(path, model, optimizer=None, *, expected_metadata=None):
     if Path(path).suffix.lower() == ".safetensors":
         raise ValueError("Use load() for Safetensors weights. Training checkpoints require JSON")
     state, record = _read(path)
+    return _install(state, record, model, optimizer, expected_metadata)
+
+
+def _install(state, record, model, optimizer, expected_metadata, *, read=_floats):
     if expected_metadata is not None and record.get("metadata") != expected_metadata:
         raise ValueError("Checkpoint metadata does not match the requested training run")
     if "decoder_config" in record and (
@@ -208,7 +212,7 @@ def load_checkpoint(path, model, optimizer=None, *, expected_metadata=None):
         raise ValueError("Invalid checkpoint epoch")
     fresh = None
     if optimizer is not None:
-        fresh = _restore_optimizer(record.get("optimizer"), model, optimizer)
+        fresh = _restore_optimizer(record.get("optimizer"), model, optimizer, read=read)
     rng = None
     if "rng_state" in record:
         try:

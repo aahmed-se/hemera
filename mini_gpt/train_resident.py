@@ -1,7 +1,7 @@
-"""Train a byte decoder or fine-tune its adapters on one CPU, Metal or WebGPU stream."""
+"""Train a byte decoder or fine-tune its adapters on one or more CPU, Metal or WebGPU streams."""
 
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 import math
@@ -41,13 +41,78 @@ def _source(args, cfg):
     ).eval()
 
 
+class _Streams:
+    """Aggregate transfers while keeping the peak specific to the busiest rank."""
+
+    def __init__(self, stack, args):
+        self.ranks = tuple(
+            stack.enter_context(hm.Stream(device, webgpu_batch_size=args.webgpu_batch_size))
+            for device in (args.devices or [args.device])
+        )
+        self.device = " / ".join(str(s.device) for s in self.ranks)
+
+    def synchronize(self):
+        for s in self.ranks:
+            s.synchronize()
+
+    def reset_peak_memory_stats(self):
+        for s in self.ranks:
+            s.reset_peak_memory_stats()
+
+    @property
+    def stats(self):
+        rows = [s.stats for s in self.ranks]
+        if len(rows) == 1:
+            return rows[0]
+        return hm.StreamStats(
+            **{
+                field: (max if field.startswith("peak_") else sum)(getattr(row, field) for row in rows)
+                for field in hm.StreamStats.__dataclass_fields__
+            }
+        )
+
+
+def _placement(args, source):
+    return hm.plan_shards(
+        source,
+        len(args.devices),
+        layer_counts=args.layer_counts,
+        optimizer=args.optimizer,
+        batch_size=args.batch_size,
+        sequence_length=args.length,
+    )
+
+
+def _build(args, cfg, streams):
+    options = dict(
+        tile_rows=args.tile_rows,
+        checkpoint_blocks=args.checkpoint_blocks,
+        loss_chunk_size=args.loss_chunk_size,
+    )
+    if args.devices:
+        source = _source(args, cfg) if args.adapter else cfg
+        placement = _placement(args, source)
+        return hm.ShardedLM(source, streams, layer_counts=placement["layer_counts"], **options), placement
+    return hm.ResidentLM(_source(args, cfg), streams[0], **options), None
+
+
 def train(args):
     if min(args.batch_size, args.accumulation, args.steps, args.tile_rows) < 1:
         raise ValueError("Expected positive batch size, accumulation, steps and tile size")
     if not math.isfinite(args.lr) or args.lr <= 0:
         raise ValueError("Expected a positive finite learning rate")
-    if args.resume and not args.checkpoint:
-        raise ValueError("--resume requires --checkpoint")
+    if args.resume and not (args.checkpoint or args.checkpoint_dir):
+        raise ValueError("--resume requires --checkpoint or --checkpoint-dir")
+    if (args.layer_counts or args.plan_only) and not args.devices:
+        raise ValueError("Use --devices for layer placement and sharding plans")
+    if args.devices:
+        if not 2 <= len(args.devices) <= 64:
+            raise ValueError("Expected 2 to 64 devices")
+        gpus = [hm.Device(d) for d in args.devices if d != "cpu"]
+        if len(set(gpus)) != len(gpus):
+            raise ValueError("A GPU may appear only once")
+        if args.tile_rows < 1 or (args.loss_chunk_size is not None and args.loss_chunk_size < 1):
+            raise ValueError("Expected positive tile and loss chunk sizes")
     if args.checkpoint and args.checkpoint.suffix.lower() == ".safetensors":
         raise ValueError("Use a JSON checkpoint for training and --export for weights")
     if args.export and args.export.suffix.lower() != ".safetensors":
@@ -63,6 +128,13 @@ def train(args):
         for p in destinations
     ) or len(set(destinations)) != len(destinations):
         raise ValueError("Training data, base, checkpoint and weight destinations must be distinct")
+    if args.checkpoint_dir:
+        directory = args.checkpoint_dir.resolve()
+        for path in inputs.union(destinations):
+            if path.parent == directory and (
+                path.name == "index.json" or path.match("resident-*-*.safetensors")
+            ):
+                raise ValueError("Keep input and export files distinct from the shard files")
     cfg = hm.nn.DecoderConfig(
         width=args.width,
         hidden=args.hidden,
@@ -72,6 +144,15 @@ def train(args):
         context_length=args.length,
         dropout=0.0,
     )
+    if args.plan_only:
+        source = _source(args, cfg) if args.adapter else cfg
+        return dict(
+            version=hm.__version__,
+            devices=args.devices,
+            optimizer=args.optimizer,
+            config=source.config.to_dict() if isinstance(source, hm.nn.CausalLM) else cfg.to_dict(),
+            placement=_placement(args, source),
+        )
     train_data = hm.ByteCorpus(
         args.text, context_length=args.length, batch_size=args.batch_size, seed=args.seed
     )
@@ -92,18 +173,13 @@ def train(args):
     hm.manual_seed(args.seed)
     tokens_per_step = args.batch_size * args.length * args.accumulation
     with (
-        hm.Stream(args.device, webgpu_batch_size=args.webgpu_batch_size) as stream,
+        ExitStack() as stack,
         hm.autocast(
             args.precision if args.precision != "float32" else "float16", enabled=args.precision != "float32"
         ),
     ):
-        net = hm.ResidentLM(
-            _source(args, cfg),
-            stream,
-            tile_rows=args.tile_rows,
-            checkpoint_blocks=args.checkpoint_blocks,
-            loss_chunk_size=args.loss_chunk_size,
-        )
+        stream = _Streams(stack, args)
+        net, placement = _build(args, cfg, stream.ranks)
         adapter = net.adapter_metadata()
         storage = net.storage_report()
         details = {}
@@ -123,13 +199,18 @@ def train(args):
         )
         first = 0
         if args.resume:
-            first = hm.load_checkpoint(args.checkpoint, net, optimizer, expected_metadata=run)
-        probe = tuple(stream.tokens(t) for t in validation.batch(0))
+            if args.checkpoint_dir:
+                first = hm.load_sharded_checkpoint(args.checkpoint_dir, net, optimizer, expected_metadata=run)
+            else:
+                first = hm.load_checkpoint(args.checkpoint, net, optimizer, expected_metadata=run)
+        x0, y0 = validation.batch(0)
+        probe = net.input_stream.tokens(x0), net.output_stream.tokens(y0)
         with hm.no_grad():
             initial = net.loss(*probe)
         stream.synchronize()
         stream.reset_peak_memory_stats()
         before = stream.stats
+        forward_start = net.forward_bytes if isinstance(net, hm.ShardedLM) else 0
         with hm.profiler.profile() if args.profile else nullcontext() as trace:
             start = perf_counter()
             for step in range(first, first + args.steps):
@@ -152,7 +233,7 @@ def train(args):
                     for micro in range(args.accumulation):
                         with hm.profiler.record_function("batch", category="data"):
                             x, y = train_data.batch(step * args.accumulation + micro)
-                            ids, targets = stream.tokens(x), stream.tokens(y)
+                            ids, targets = net.input_stream.tokens(x), net.output_stream.tokens(y)
                         # Isolate live forward buffers only in profiling mode.
                         baseline = 0
                         if fields is not None:
@@ -173,6 +254,7 @@ def train(args):
                         current = stream.stats
                         fields.update(
                             retained_forward_bytes=retained,
+                            shards=net.shard_report(optimizer) if isinstance(net, hm.ShardedLM) else None,
                             peak_live_bytes=current.peak_live_bytes,
                             upload_bytes=current.upload_bytes - prev.upload_bytes,
                             download_bytes=current.download_bytes - prev.download_bytes,
@@ -182,9 +264,18 @@ def train(args):
             stream.synchronize()
             elapsed = perf_counter() - start
         after = stream.stats
+        shards = None
+        forward = backward = expected = 0
+        if isinstance(net, hm.ShardedLM) and placement is not None:
+            shards = net.shard_report(optimizer)
+            forward = net.forward_bytes - forward_start
+            backward = net.backward_bytes
+            expected = placement["boundary_bytes_per_microbatch"] * args.accumulation * args.steps
         if (
-            after.downloads != before.downloads
-            or after.upload_bytes - before.upload_bytes != 8 * tokens_per_step * args.steps
+            forward + backward != expected
+            or forward != backward
+            or after.download_bytes - before.download_bytes != expected
+            or after.upload_bytes - before.upload_bytes != 8 * tokens_per_step * args.steps + expected
         ):
             raise RuntimeError("Unexpected data transfer in resident updates")
         with hm.no_grad():
@@ -193,6 +284,10 @@ def train(args):
         if not all(map(math.isfinite, losses)):
             raise ValueError("Nonfinite validation loss")
         evaluated = stream.stats
+        if args.checkpoint_dir:
+            hm.save_sharded_checkpoint(
+                args.checkpoint_dir, net, optimizer, epoch=first + args.steps, metadata=run
+            )
         if args.checkpoint:
             args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
             hm.save_checkpoint(args.checkpoint, net, optimizer, epoch=first + args.steps, metadata=run)
@@ -208,6 +303,10 @@ def train(args):
         return dict(
             version=hm.__version__,
             device=stream.device,
+            shards=shards,
+            placement=placement,
+            stage_forward_bytes=forward,
+            stage_backward_bytes=backward,
             config=net.config.to_dict(),
             adapter=adapter,
             storage=storage,
@@ -226,7 +325,9 @@ def train(args):
             profiled=bool(args.profile),
             validation_before=losses[0],
             validation_after=losses[1],
-            webgpu_batch_size=args.webgpu_batch_size if stream.device.backend == "webgpu" else None,
+            webgpu_batch_size=args.webgpu_batch_size
+            if any(s.device.backend == "webgpu" for s in stream.ranks)
+            else None,
             webgpu_submissions=after.webgpu_submissions - before.webgpu_submissions,
             setup_upload_bytes=before.upload_bytes,
             training_upload_bytes=after.upload_bytes - before.upload_bytes,
@@ -239,7 +340,11 @@ def train(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--device", default="cpu", help="cpu, metal, webgpu, vulkan:0 or nvidia:0")
+    devices = p.add_mutually_exclusive_group()
+    devices.add_argument("--device", default="cpu", help="cpu, metal, webgpu, vulkan:0 or nvidia:0")
+    devices.add_argument("--devices", nargs="+", help="Ordered layer stages, e.g. cpu webgpu")
+    p.add_argument("--layer-counts", nargs="+", type=int, help="Decoder blocks per stage")
+    p.add_argument("--plan-only", action="store_true", help="Estimate stage payloads without opening devices")
     p.add_argument(
         "--adapter", choices=("nf4", "int4", "int8", "float32"), help="Fine-tune only LoRA matrices"
     )
@@ -269,7 +374,11 @@ def main(argv=None):
     for name in ("width", "hidden", "heads", "kv_heads", "layers"):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(CONFIG, name))
     p.add_argument("--profile", type=Path)
-    p.add_argument("--checkpoint", type=Path)
+    saves = p.add_mutually_exclusive_group()
+    saves.add_argument("--checkpoint", type=Path)
+    saves.add_argument(
+        "--checkpoint-dir", type=Path, help="Write rank-local SafeTensors and a shared manifest"
+    )
     p.add_argument("--resume", action="store_true")
     p.add_argument("--export", type=Path)
     args = p.parse_args(argv)

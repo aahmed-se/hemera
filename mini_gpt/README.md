@@ -2,6 +2,10 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## Split the model across local devices
+
+Run `python3.15 -m mini_gpt.train_resident --devices cpu cpu --layers 4 --steps 4 --checkpoint-dir runs/shards`. Replace the two CPU stages with distinct devices on supported hardware. Use `--plan-only` to inspect the layout or `--resume` to continue the run. See [sharded training](../docs/sharded-training.md) for hardware limits and checkpoint portability.
+
 ## Reduce training memory
 
 Use `--checkpoint-blocks` to replay each decoder block and `--loss-chunk-size 16` to compute cross entropy in groups of 16 tokens. These options work independently in `mini_gpt.train_resident`. Run `python3.15 -m mini_gpt.benchmark_checkpointing --device cpu` to measure the tradeoff. See the [activation checkpointing guide](../docs/activation-checkpointing.md).
@@ -62,7 +66,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.50 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.51 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

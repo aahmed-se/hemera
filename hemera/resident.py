@@ -31,34 +31,24 @@ class ResidentLM:
     ):
         if not isinstance(stream, Stream) or type(model) not in (CausalLM, AdapterLM):
             raise TypeError("Expected a CausalLM or AdapterLM and a Stream")
-        if type(tile_rows) is not int or tile_rows < 1:
-            raise ValueError("Expected a positive attention tile size")
-        if checkpoint_blocks is None:
-            checkpoint_blocks = model.checkpoint_blocks
-        if type(checkpoint_blocks) is not bool:
-            raise TypeError("checkpoint_blocks must be a bool")
-        if loss_chunk_size is not None and (type(loss_chunk_size) is not int or loss_chunk_size < 1):
-            raise ValueError("Expected a positive loss chunk size in tokens")
-        self.loss_chunk_size = loss_chunk_size
-        self.checkpoint_blocks = checkpoint_blocks
         cfg = model.config
-        self.config = cfg
-        self.stream = stream
-        self._tile_rows = tile_rows
-        self._plan: GroupedAttention | None = None
-        self._spec: _Spec | None = None
-        self._packed: dict[str, PackedProjection] = {}
-        self._frozen: dict[str, StreamTensor] = {}
-        self._weights: dict[str, StreamTensor]
-        self._block_buffers: list[tuple[StreamTensor, ...]] | None = None
+        self._configure(
+            cfg,
+            stream,
+            tile_rows,
+            model.checkpoint_blocks if checkpoint_blocks is None else checkpoint_blocks,
+            loss_chunk_size,
+        )
         if isinstance(model, AdapterLM):
             from ._resident_adapter import snapshot
 
             if cfg.attention == "online":
                 raise ValueError("Resident adapters require tiled attention")
-            self._frozen, self._packed = snapshot(model, stream)
+            self._frozen, self._packed = snapshot(model, self._owner)
             self._spec = model._spec
-            self._weights = {name: stream.parameter(p.detach()) for name, p in model.named_parameters()}
+            self._weights = {
+                name: self._owner(name).parameter(p.detach()) for name, p in model.named_parameters()
+            }
             return
         if cfg.moe is not None or cfg.dropout or cfg.attention == "online":
             raise ValueError("Resident training requires a dense decoder with dropout=0 and tiled attention")
@@ -87,7 +77,37 @@ class ResidentLM:
             or any(p.dtype != float32 for p in params)
         ):
             raise ValueError("Expected distinct FP32 parameters with optional tied embeddings")
-        self._weights = {name: stream.parameter(p.detach()) for name, p in named.items()}
+        self._weights = {name: self._owner(name).parameter(p.detach()) for name, p in named.items()}
+
+    def _configure(self, cfg, stream, tile_rows, checkpoint_blocks, loss_chunk_size):
+        if type(tile_rows) is not int or tile_rows < 1:
+            raise ValueError("Expected a positive attention tile size")
+        if type(checkpoint_blocks) is not bool:
+            raise TypeError("checkpoint_blocks must be a bool")
+        if loss_chunk_size is not None and (type(loss_chunk_size) is not int or loss_chunk_size < 1):
+            raise ValueError("Expected a positive loss chunk size in tokens")
+        self.loss_chunk_size = loss_chunk_size
+        self.checkpoint_blocks = checkpoint_blocks
+        self.config = cfg
+        self.stream = stream
+        self._tile_rows = tile_rows
+        self._plan: GroupedAttention | None = None
+        self._spec: _Spec | None = None
+        self._packed: dict[str, PackedProjection] = {}
+        self._frozen: dict[str, StreamTensor] = {}
+        self._weights: dict[str, StreamTensor]
+        self._block_buffers: list[tuple[StreamTensor, ...]] | None = None
+
+    def _owner(self, name):
+        return self.stream
+
+    @property
+    def input_stream(self):
+        return self.stream
+
+    @property
+    def output_stream(self):
+        return self.stream
 
     def adapter_metadata(self):
         return self._spec.metadata() if self._spec is not None else None
@@ -149,15 +169,17 @@ class ResidentLM:
             t = state[name]
             if not isinstance(t, Tensor) or t.shape != p.shape or t.dtype != float32:
                 raise ValueError(f"Expected an FP32 host tensor of shape {p.shape} for {name}")
-        pending = [(p, self.stream.upload(state[name].detach())) for name, p in self.named_parameters()]
-        self.stream.synchronize()
+        pending = [(p, p._stream.upload(state[name].detach())) for name, p in self.named_parameters()]
+        for stream in {p._stream for p, _ in pending}:
+            stream.synchronize()
         for p, new in pending:
             p._adopt(new)
             p.zero_grad()
 
     def _validate(self, x, labels=False):
-        if not isinstance(x, StreamTensor) or x._stream is not self.stream or x.dtype != int32:
-            raise ValueError("Use stream.tokens() on the model's stream")
+        stream = self.output_stream if labels else self.input_stream
+        if not isinstance(x, StreamTensor) or x._stream is not stream or x.dtype != int32:
+            raise ValueError("Use tokens() on the model's output stream for labels and input stream for IDs")
         x._check_live()
         if x.ndim != 2 or x.shape[1] > self.config.context_length:
             raise ShapeError("Expected [batch, time] IDs within context length")
@@ -196,7 +218,7 @@ class ResidentLM:
         x = x + project(attention, "attention.out")
         norm = rms_norm(x, weights[prefix + "ffn_norm.weight"])
         gate, up = project(norm, "ffn.gate"), project(norm, "ffn.up")
-        fused = apply(self.stream, Op.SWIGLU, gate.shape, (gate, up))
+        fused = apply(gate._stream, Op.SWIGLU, gate.shape, (gate, up))
         return x + project(fused, "ffn.down")
 
     def _hidden(self, ids):
@@ -209,12 +231,16 @@ class ResidentLM:
         weights = self._frozen or self._weights
         table = weights["embedding.weight"]
         x = table.gather_rows(ids)
-        for i in range(cfg.layers):
-            if self.checkpoint_blocks:
-                x = checkpoint_block(self._block, i, self._plan, x, self._buffers(i))
-            else:
-                x = self._block(i, self._plan, x)
+        x = self._run_blocks(x, self._plan, range(cfg.layers))
         return rms_norm(x, weights["norm.weight"])
+
+    def _run_blocks(self, x, plan, indices):
+        for i in indices:
+            if self.checkpoint_blocks:
+                x = checkpoint_block(self._block, i, plan, x, self._buffers(i))
+            else:
+                x = self._block(i, plan, x)
+        return x
 
     def _head(self):
         weights = self._frozen or self._weights

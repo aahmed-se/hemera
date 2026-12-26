@@ -171,6 +171,17 @@ def render(path, ranks, events, skew):
                                 "Retained after forward (bytes)", "Peak live bytes"], rows))
             text.append("<p>Largest retained forward payload and peak logical stream buffers during training. "
                         "The peak includes queued uses and excludes cached buffers and driver workspace.</p>")
+        stages = [s["shards"] for s in resident if s.get("shards")]
+        if stages:
+            text.append("<h3>Layer placement after the last update</h3>")
+            text.append(_table(["Rank", "Device", "Block range", "Weights (B)", "Gradients (B)",
+                                "Optimizer (B)", "Peak live (B)"],
+                               [(part["rank"],part["device"],f'[{part["start_layer"]}, {part["end_layer"]})',
+                                 *(f'{part[k]:,}' for k in ("model_bytes","gradient_bytes","optimizer_bytes",
+                                                            "peak_live_bytes")))
+                                for part in stages[-1]]))
+            text.append("<p>Stage transfers use host memory. Downloads include activations and their gradients. "
+                        "Uploads also include token IDs and labels. Peaks are per stream.</p>")
         text.append("</section><p>Logical stream transfers during updates. Excludes setup, evaluation and checkpoints.</p>")
     text.append("<h2>Host timeline</h2><section>" + _timeline(events) + "</section>")
     text.append("<p>Hover over a bar for its duration. Each rank uses its own relative clock. The preview shows up to 1,000 spans per row. Open trace.json in Perfetto to inspect every retained event.</p>")

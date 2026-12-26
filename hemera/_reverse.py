@@ -164,6 +164,9 @@ def _edges(y, g):
             head, targets = rest
             limit, = node.params
             yield from chunk_gradients(a, head, targets, g, limit)
+        case "stage_transfer":
+            move, = node.params
+            yield a, move(g, a._stream, backward=True)
         case "decoder_block":
             yield from _replay(node, g)
         case "grouped_attention":
@@ -347,6 +350,10 @@ def step(*optimizers):
     """Build all groups' replacements before publishing any new parameter version."""
     from .optim import SGD, Muon
     groups = [(opt, _updates(opt)) for opt in optimizers]
+    if any(opt.params[0]._shard_group is not None for opt in optimizers):
+        # A failure on a later rank must not publish an earlier rank's slots.
+        for stream in {p._stream for opt in optimizers for p in opt.params}:
+            stream.synchronize()
     for optimizer, updates in groups:
         for t, value, state in updates:
             t._adopt(value)

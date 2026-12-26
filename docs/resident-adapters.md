@@ -1,4 +1,4 @@
-# Resident LoRA and QLoRA in Hemera 0.50
+# Resident LoRA and QLoRA in Hemera 0.51
 
 Fine-tune the bundled Mini-GPT on a single CPU, WebGPU or Metal stream. The base is frozen. For each selected projection, Hemera adds a low-rank update scaled by `alpha / rank` and trains only the two matrices A and B. The activations, their gradients and the AdamW moments stay on the stream.
 
@@ -80,4 +80,4 @@ The eight NF4 updates uploaded 3,072 bytes and downloaded zero tensor bytes. Rea
 
 ## Limits
 
-Use a standard tied decoder with tiled attention, dropout disabled and no MoE. Both [activation checkpointing and chunked loss](activation-checkpointing.md) are available on the resident model. The starter uses AdamW for adapters. Packed products decode into FP32 even under autocast. WebGPU decodes 16 × 16 tiles on demand. The Blood CPU path decodes a row at a time. Native Metal keeps packed buffers and can allocate temporary decoded matrices inside MPSGraph. Each logical weight or tensor is limited to 16,777,216 elements. This path supports one device and Hemera's own adapter format. It has no double quantization, paged optimizer or multi-GPU adapter sharding.
+Use a standard tied decoder with tiled attention, dropout disabled and no MoE. Both [activation checkpointing and chunked loss](activation-checkpointing.md) are available on the resident model. The starter uses AdamW for adapters. Packed products decode into FP32 even under autocast. WebGPU decodes 16 × 16 tiles on demand. The Blood CPU path decodes a row at a time. Native Metal keeps packed buffers and can allocate temporary decoded matrices inside MPSGraph. Each logical weight or tensor is limited to 16,777,216 elements. Use [layer-wise sharding](sharded-training.md) to place frozen projections and their adapters together across local devices. Hemera uses its own adapter format. Double quantization and paged optimizers remain unsupported.

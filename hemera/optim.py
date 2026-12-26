@@ -7,10 +7,20 @@ from . import _native, dtypes
 from .tensor import Tensor, _Node
 
 
+def _validate_placement(params):
+    from .devices import require_same_device
+    from .streams import StreamTensor
+    # An explicit sharded decoder owns a disjoint set of parameters. Its
+    # updates are local to each parameter, with no cross-stream arithmetic.
+    group = getattr(params[0], "_shard_group", None)
+    if group is not None and all(isinstance(p, StreamTensor) and p._shard_group is group for p in params):
+        return
+    require_same_device(*params)
+
+
 class _Optimizer:
     def __init__(self, params, lr=0.01):
         from .streams import StreamTensor
-        from .devices import require_same_device
         self.params = tuple(dict.fromkeys(params))
         self._resident = bool(self.params) and isinstance(self.params[0], StreamTensor)
         expected = StreamTensor if self._resident else Tensor
@@ -18,7 +28,7 @@ class _Optimizer:
                                   not p.requires_grad for p in self.params):
             raise ValueError("Expected gradient-tracked leaf tensors on the host or a single stream")
         if self._resident:
-            require_same_device(*self.params)
+            _validate_placement(self.params)
         self.lr = float(lr)
         self._validate()
 
@@ -207,14 +217,13 @@ class MuonWithAdamW:
         self.muon.lr = self.adamw.lr * self._ratio
 
     def _validate(self):
-        from .devices import require_same_device
         self.muon._validate()
         self.adamw._validate()
         if not 0 <= self._ratio < math.inf or not math.isclose(self.muon.lr, self.lr * self._ratio):
             raise ValueError("Invalid Muon learning rate ratio")
         if set(self.muon.params).intersection(self.adamw.params):
             raise ValueError("Muon and AdamW parameter groups overlap")
-        require_same_device(*self.params)
+        _validate_placement(self.params)
 
     def zero_grad(self):
         self.muon.zero_grad()

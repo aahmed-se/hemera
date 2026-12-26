@@ -19,7 +19,7 @@ from .quantization import QuantizedWeight
 from .tensor import Tensor, from_buffer
 
 
-def snapshot(model: AdapterLM, stream):
+def snapshot(model: AdapterLM, owner):
     cfg, spec = model.config, model._spec
     if (
         not _stock(model, AdapterLM)
@@ -128,6 +128,6 @@ def snapshot(model: AdapterLM, stream):
         raise ValueError("Expected trainable FP32 adapter matrices only")
     if _fingerprint_items(cfg, state.items()) != spec.base_sha256:
         raise ValueError("Frozen adapter base weights changed")
-    frozen = {k: stream.upload(t) for k, t in dense.items()}
-    projections = {k: stream.packed(w) for k, w in packed.items()}
+    frozen = {k: owner(k).upload(t) for k, t in dense.items()}
+    projections = {k: owner(k).packed(w) for k, w in packed.items()}
     return frozen, projections

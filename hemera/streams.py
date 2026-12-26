@@ -136,12 +136,13 @@ def _download(slot) -> Tensor:
 class StreamTensor[*Dims](_BufferTensor[*Dims]):
     """A stream-owned buffer. Enqueue operations directly without waiting for its producer."""
     __slots__ = ("_shape", "_half", "_stream", "_slot", "_release", "__weakref__",
-                 "_node", "_tracked", "_grad", "_version")
+                 "_node", "_tracked", "_grad", "_version", "_shard_group")
     _stream: Stream
     _node: _reverse.Node | None
     _tracked: bool
     _grad: StreamTensor[*Dims] | None
     _version: int
+    _shard_group: object | None
 
     def __new__(cls):
         raise TypeError("Use Stream.upload() to create a stream tensor")
@@ -151,7 +152,7 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
         obj = object.__new__(cls)
         obj._shape, obj._half = slot.shape, slot.dtype == float16
         obj._stream, obj._slot = stream, slot
-        obj._node = obj._grad = None
+        obj._node = obj._grad = obj._shard_group = None
         obj._tracked, obj._version = False, 0
         obj._release = finalize(obj, stream._release, slot)
         return obj
