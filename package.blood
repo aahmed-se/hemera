@@ -1,6 +1,6 @@
 Package {
     name: "hemera"
-    version: "0.20.0-dev.0"
+    version: "0.21.0-dev.0"
     entry: "hemera.demo.main"
     toolchain: "0.0.22"
     deps: [Dep { name: "arrow", source: .Blood, caps: [] }]
@@ -56,6 +56,22 @@ Package {
             "squareRootWithTensor:name:",
             "reductionSumWithTensor:axis:name:",
             "reductionMaximumWithTensor:axis:name:",
+            "sinWithTensor:name:",
+            "cosWithTensor:name:",
+            "floorWithTensor:name:",
+            "reciprocalSquareRootWithTensor:name:",
+            "powerWithPrimaryTensor:secondaryTensor:name:",
+            "moduloWithPrimaryTensor:secondaryTensor:name:",
+            "greaterThanOrEqualToWithPrimaryTensor:secondaryTensor:name:",
+            "coordinateAlongAxis:withShape:name:",
+            "castTensor:toType:name:",
+            "reshapeTensor:withShape:name:",
+            "reverseTensor:axes:name:",
+            "selectWithPredicateTensor:truePredicateTensor:falsePredicateTensor:name:",
+            "gatherWithUpdatesTensor:indicesTensor:axis:batchDimensions:name:",
+            "scatterWithUpdatesTensor:indicesTensor:shape:axis:mode:name:",
+            "gatherAlongAxis:withUpdatesTensor:indicesTensor:name:",
+            "scatterAlongAxis:withDataTensor:updatesTensor:indicesTensor:mode:name:",
             "runWithMTLCommandQueue:feeds:targetOperations:resultsDictionary:"]
         macos: Link { frameworks: ["Accelerate", "Metal", "MetalPerformanceShaders", "MetalPerformanceShadersGraph", "Foundation"] }
     }

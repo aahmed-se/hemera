@@ -1,4 +1,4 @@
-# Resident training in Hemera 0.20
+# Resident training in Hemera 0.21
 
 A stream can hold FP32 weights, activations, gradients and optimizer buffers on one device for an entire training loop. Python records the graph and schedules its reverse pass. The tensor values stay on the selected device until you explicitly request a host copy.
 
@@ -17,36 +17,52 @@ python3.15 -m mini_gpt.resident --device nvidia:0 --steps 12
 
 Metal uses the system frameworks on a compatible Mac. For WebGPU, install `wgpu>=0.33,<0.34` and a supported driver. The `nvidia:0` selector requires an NVIDIA Vulkan adapter. The example needs no CUDA toolkit.
 
-The example takes the first 24 characters and their next-character targets from the bundled training text. It uses a learned position table, one causal attention head, a SiLU feed-forward layer, two residual connections and a shared input and output embedding table. It runs 12 AdamW updates and checks the number of downloads before reading the initial and final losses.
+The example fits the next-character targets for the first 24 characters in the bundled text. A single attention head uses rotary position embeddings (RoPE). RMSNorm precedes both the attention and SwiGLU blocks. The same table maps input IDs to embeddings and projects the final hidden states back to vocabulary logits.
 
-On the development Mac, the CPU, Metal and WebGPU runs all went from 2.710747 to 0.249676 nats per token. Each run read back two scalar tensors after training. Fitting one repeated window checks that the update works. It gives no estimate of validation quality, large-model throughput or memory savings.
+On the development Mac, 12 AdamW updates reduced loss from 2.87585 to 0.36356 nats per token on CPU, Metal and WebGPU. Each run read back two scalar tensors after training. Fitting one window checks the update. It gives no estimate of validation quality or large-model throughput.
 
-## Write a training step
+## Train with integer tokens
+
+This small next-token example updates the same table through lookup and projection. The fourth label is ignored, so the mean loss covers three tokens.
 
 ```python
 import hemera as hm
 
 with hm.Stream("cpu") as stream:
-    x = stream.upload(hm.tensor([[1., 0.], [0., 1.]]))
-    labels = stream.upload(hm.tensor([[0., 1.], [1., 0.]]))
-    weight = stream.parameter(hm.zeros(2, 2))
-    bias = stream.parameter(hm.zeros(2))
-    optimizer = hm.optim.AdamW([weight, bias], lr=0.05)
+    ids = stream.tokens(hm.tensor([0, 1, 0, 2], dtype=hm.int32))
+    targets = stream.tokens(hm.tensor([1, 0, 1, -100], dtype=hm.int32))
+    table = stream.parameter(hm.tensor([[0.3, 0.1], [0.1, 0.3], [-0.2, 0.1]]))
+    gain = stream.parameter(hm.ones(2))
+    optimizer = hm.optim.AdamW([table, gain], lr=0.05)
+
+    def objective():
+        hidden = hm.nn.rms_norm(table.gather_rows(ids), gain)
+        logits = hidden.matmul(table, transpose_right=True)
+        return hm.nn.token_cross_entropy(logits, targets)
 
     for _ in range(10):
         optimizer.zero_grad()
-        loss = hm.nn.cross_entropy(x @ weight + bias, labels)
-        loss.backward()
+        objective().backward()
         optimizer.step()
 
     stream.synchronize()
     assert stream.stats.downloads == 0
     with hm.no_grad():
-        final = hm.nn.cross_entropy(x @ weight + bias, labels)
-    print(final.cpu().item())
+        print(objective().cpu().item())
 ```
 
-Change the stream device to run the same code on a GPU. Inputs are untracked host tensors. Upload makes a host snapshot before queuing the transfer. To start from a tracked host weight, call `stream.parameter(weight.detach())`. This creates an independent leaf.
+Change the stream device to run the same code on a GPU. A host upload snapshots logical values, including strided views. Use `stream.parameter(weight.detach())` to create an independent leaf from a tracked host weight.
+
+## Shapes and token validation
+
+- `stream.tokens(ids)` snapshots a host int32, int64 or uint8 tensor into an immutable int32 stream buffer. The valid range is 0 through 16,777,215. Only labels may use the extra value `-100`. Submit a new handle for a new batch. The pool can recycle the previous storage after its final use.
+- `table.gather_rows(ids)` maps a table of shape `[V, D]` and IDs of shape `[*batch, T]` to `[*batch, T, D]`. Every ID must be less than V. Repeated IDs add their gradients to the same table row. IDs have no derivative.
+- `hm.nn.rms_norm(x, weight, eps=1e-6)` normalizes the last dimension. The optional weight is a vector of that width.
+- `hm.nn.rotary_embedding(x, base=10000)` rotates adjacent pairs on the final axis of `[..., time, even_width]`. Positions restart at zero for each sequence or head.
+- `hm.nn.swiglu(gate, up)` multiplies the SiLU of the gate by the up projection. The shapes must match exactly. The decoder applies its down projection afterward.
+- `hm.nn.token_cross_entropy(logits, targets)` accepts logits shaped `[..., V]` and integer targets matching all leading axes. At least one target must be valid. Ignored rows have zero gradient. ID bounds and the valid count are recorded at upload, so checks need no GPU readback.
+
+The model keeps integer inputs and labels instead of expanding both to one-hot matrices. Vocabulary logits and the embedding gradient are still dense. On WebGPU, each feature column accumulates repeated IDs in token order.
 
 ## Gradients and updates
 
@@ -64,14 +80,18 @@ Change the stream device to run the same code on a GPU. Inputs are untracked hos
 | Matrix products | Rank two or higher with equal batch axes or a shared rank-two matrix. Either input may be transposed. |
 | Addition and subtraction | Matching shapes or a final-axis bias vector. |
 | Multiplication | Matching shapes or a finite scalar. |
-| Activation and normalization | Sigmoid, SiLU, exponential and last-axis softmax or log-softmax. |
+| Decoder | Indexed lookup, weighted RMSNorm, RoPE, SwiGLU, sigmoid, SiLU, exponential and last-axis softmax or log-softmax. |
 | Reduction | Sum or mean over the entire tensor. |
-| Loss | Equal-shaped MSE or cross entropy with dense FP32 targets shaped like the two-dimensional logits. |
+| Loss | Masked token cross entropy, equal-shaped MSE and two-dimensional cross entropy with dense FP32 targets. |
 
-Manual FP16 matrix products still work. The training tape requires FP32, supports first derivatives and uses the [stream scheduler](streams.md) to order reads and writes. Metal uses Blood bindings to MPS and MPSGraph. Python generates WebGPU compute programs for stream operations. Queue metadata, scalar coefficients and graph scheduling remain on the host.
+Manual FP16 matrix products still work. Differentiable storage uses FP32. The tape supports first derivatives and uses the [stream scheduler](streams.md) to order reads and writes. Metal uses Blood bindings to MPS and MPSGraph. Python generates WebGPU compute programs for stream operations. Queue metadata, scalar coefficients and graph scheduling remain on the host.
 
-The regular `mini_gpt.pretrain` command continues to use the host tape, with checkpointing, gradient clipping, token IDs and resumable training. The resident example uses dense one-hot inputs and targets, materializes attention scores and has no checkpoint support. It is intended for small experiments.
+The regular `mini_gpt.pretrain` command continues to use the host tape, with checkpointing, gradient clipping, token IDs and resumable training. The resident example materializes attention scores and has no checkpoint support. It is intended for small experiments.
 
 ## Native Blood on Metal
+
+Run `blood run hemera.token_demo.main --release` in the Hemera checkout. The [token example](../examples/native/tokens.blood) uploads immutable `MetalTokens`, calls `gather_rows` and `token_loss`, then computes explicit derivatives with `token_loss_backward` and `gather_backward`. It performs ten AdamW updates and reads two scalars. Use `defer MetalTokens.release(move ids)` for each ID allocation.
+
+Run `blood run hemera.feature_demo.main --release` to see [weighted normalization, rotary attention scores and SwiGLU](../examples/native/features.blood). Use `rope(base, true)` for the inverse rotation in a reverse pass.
 
 Run `blood run hemera.adamw_demo.main --release` in a source checkout. The [native example](../examples/native/adamw.blood) fits a linear map with explicit derivatives. Provide `MetalSys` and `MetalGraphSys` at the entry point. `MetalTensor.difference` forms the residual for half the squared error sum. `MetalTensor.matmul_backward` returns both rank-two gradients. Create a separate `MetalAdamW` for each weight and release it with `defer MetalAdamW.release(move opt)`. The Python stream layer automates the graph traversal.

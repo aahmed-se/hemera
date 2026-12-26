@@ -1,0 +1,87 @@
+namespace hemera
+
+priv fn graph_vector(n: u64) -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let values = MetalGraphSys.array(MetalGraphSys.array_class())
+        MetalGraphSys.push(values, MetalGraphSys.number(MetalGraphSys.number_class(), n))
+        return values
+    }
+    fail Error.BackendUnavailable
+}
+
+// Rows flatten all leading dimensions. Reset the rotary position at every sequence boundary.
+priv fn graph_rope(g: Object, x: Object, p: [f32], rows: u64, cols: u64, shape: Object)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let dtype = 0x10000020u32
+        let time = MetalGraphSys.scalar(g, p[0].to_f64(), dtype)
+        let base = MetalGraphSys.scalar(g, p[1].to_f64(), dtype)
+        let direction = MetalGraphSys.scalar(g, p[2].to_f64(), dtype)
+        let i = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 0, shape, 0), dtype, 0)
+        let j = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 1, shape, 0), dtype, 0)
+        let pos = MetalGraphSys.modulo(g, i, time, 0)
+        let two = MetalGraphSys.scalar(g, 2.0f64, dtype)
+        let one = MetalGraphSys.scalar(g, 1.0f64, dtype)
+        let odd = MetalGraphSys.modulo(g, j, two, 0)
+        let exponent = MetalGraphSys.div(g, MetalGraphSys.sub(g, j, odd, 0),
+            MetalGraphSys.scalar(g, cols.to_f64(), dtype), 0)
+        let angle = MetalGraphSys.div(g, pos, MetalGraphSys.power(g, base, exponent, 0), 0)
+        let sign = MetalGraphSys.mul(g, direction, MetalGraphSys.sub(g, MetalGraphSys.mul(g, two, odd, 0), one, 0), 0)
+        let pairs = MetalGraphSys.reshape(g, x, graph_shape(rows * cols / 2, 2)?, 0)
+        let swapped = MetalGraphSys.reshape(g, MetalGraphSys.flip(g, pairs, graph_vector(1)?, 0), shape, 0)
+        let a = MetalGraphSys.mul(g, x, MetalGraphSys.cos(g, angle, 0), 0)
+        let b = MetalGraphSys.mul(g, swapped, MetalGraphSys.sin(g, angle, 0), 0)
+        return MetalGraphSys.add(g, a, MetalGraphSys.mul(g, sign, b, 0), 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+// Use a safe index for the ignored label and mask the entire row before normalization.
+priv fn graph_token_loss(g: Object, x: [Object], reverse: bool)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let zero = MetalGraphSys.scalar(g, 0.0f64, 0x10000020)
+        let idx_zero = MetalGraphSys.scalar(g, 0.0f64, 0x20000020)
+        let valid = MetalGraphSys.ge(g, x[1], idx_zero, 0)
+        let ids = MetalGraphSys.select_value(g, valid, x[1], idx_zero, 0)
+        let logits = MetalGraphSys.select_value(g, valid, x[0], zero, 0)
+        let shifted = MetalGraphSys.sub(g, logits, MetalGraphSys.maximum(g, logits, 1, 0), 0)
+        let exp = MetalGraphSys.exp(g, shifted, 0)
+        let total = MetalGraphSys.sum(g, exp, 1, 0)
+        if reverse {
+            let seed = MetalGraphSys.select_value(g, valid, x[2], zero, 0)
+            let dx = MetalGraphSys.mul(g, MetalGraphSys.div(g, exp, total, 0), seed, 0)
+            return MetalGraphSys.scatter_axis(g, 1, dx, seed, ids, 1, 0)
+        }
+        let selected = MetalGraphSys.take(g, 1, shifted, ids, 0)
+        let loss = MetalGraphSys.sub(g, MetalGraphSys.log(g, total, 0), selected, 0)
+        return MetalGraphSys.select_value(g, valid, loss, zero, 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn decoder_expr(g: Object, op: i32, x: [Object], p: [f32], rows: u64, cols: u64, shape: Object)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        if op == 13 || op == 14 {
+            let width = MetalGraphSys.scalar(g, cols.to_f64(), 0x10000020)
+            let eps = MetalGraphSys.scalar(g, p[0].to_f64(), 0x10000020)
+            let squares = MetalGraphSys.mul(g, x[0], x[0], 0)
+            let avg = MetalGraphSys.div(g, MetalGraphSys.sum(g, squares, 1, 0), width, 0)
+            let inv = MetalGraphSys.rsqrt(g, MetalGraphSys.add(g, avg, eps, 0), 0)
+            let norm = MetalGraphSys.mul(g, x[0], inv, 0)
+            if op == 13 { return norm }
+            let dot = MetalGraphSys.sum(g, MetalGraphSys.mul(g, norm, x[1], 0), 1, 0)
+            let along = MetalGraphSys.mul(g, norm, MetalGraphSys.div(g, dot, width, 0), 0)
+            return MetalGraphSys.mul(g, MetalGraphSys.sub(g, x[1], along, 0), inv, 0)
+        }
+        if op == 15 { return graph_rope(g, x[0], p, rows, cols, shape)? }
+        if op == 16 || op == 17 {
+            let ids = MetalGraphSys.reshape(g, x[1], graph_vector(rows)?, 0)
+            if op == 16 { return MetalGraphSys.gather(g, x[0], ids, 0, 0, 0) }
+            return MetalGraphSys.scatter(g, x[0], ids, shape, 0, 0, 0)
+        }
+        return graph_token_loss(g, x, op == 19)?
+    }
+    fail Error.BackendUnavailable
+}

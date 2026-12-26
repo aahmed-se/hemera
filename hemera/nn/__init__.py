@@ -8,12 +8,12 @@ from .attention import (Embedding, LayerNorm, MultiheadAttention, TransformerEnc
                         layer_norm, scaled_dot_product_attention)
 
 from .decoder import (DecoderConfig, CausalLM, GroupedQueryAttention, DecoderBlock, RMSNorm,
-                      SwiGLU, rotary_embedding)
+                      SwiGLU, rotary_embedding, rms_norm, swiglu)
 from ..optim import clip_grad_norm_
 
 __all__ = [
     "DecoderConfig", "CausalLM", "GroupedQueryAttention", "DecoderBlock", "RMSNorm", "SwiGLU",
-    "rotary_embedding", "Dropout", "SiLU", "token_cross_entropy", "clip_grad_norm_",
+    "rotary_embedding", "rms_norm", "swiglu", "Dropout", "SiLU", "token_cross_entropy", "clip_grad_norm_",
     "Module", "Parameter", "Linear", "ReLU", "Tanh", "Sigmoid", "Softmax",
     "LogSoftmax", "Flatten", "Sequential", "mse_loss", "cross_entropy",
     "binary_cross_entropy_with_logits", "MSELoss", "CrossEntropyLoss", "BCEWithLogitsLoss",

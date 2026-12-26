@@ -24,6 +24,13 @@ class Op(IntEnum):
     ADAM = 10
     REPEAT = 11
     COL_SUM = 12
+    RMS = 13
+    RMS_BACK = 14
+    ROPE = 15
+    GATHER = 16
+    SCATTER = 17
+    NLL = 18
+    NLL_BACK = 19
 
 
 def _reference(op, rows, cols, x, p):
@@ -51,6 +58,41 @@ def _reference(op, rows, cols, x, p):
             w, m, v = (t._read() for t in x)
             return _leaf(x[0].shape, array("f", (p[0]*a - p[1]*b/(sqrt(p[2]*c) + p[3])
                                                   for a, b, c in zip(w, m, v, strict=True))))
+        case Op.RMS | Op.RMS_BACK:
+            inv = (x[0].square().mean(-1, keepdim=True) + p[0]).rsqrt()
+            unit = x[0] * inv
+            if op == Op.RMS:
+                return unit
+            return (x[1] - unit * (unit * x[1]).mean(-1, keepdim=True)) * inv
+        case Op.ROPE:
+            from .nn import rotary_embedding
+            base = min(int(p[1]), 2**64-1)
+            if p[2] == 1:
+                return rotary_embedding(x[0], base)
+            # Reflect odd lanes on both sides to apply the transpose rotation.
+            sign = _leaf((cols,), array("f", [1., -1.]) * (cols // 2))
+            return rotary_embedding(x[0] * sign, base) * sign
+        case Op.GATHER:
+            return x[0].gather_rows(x[1])
+        case Op.SCATTER:
+            out = array("f", [0.]) * (int(p[0]) * cols)
+            values = x[0]._read()
+            for row, token in enumerate(x[1]._read()):
+                for j in range(cols):
+                    out[token * cols + j] += values[row * cols + j]
+            return _leaf((int(p[0]), cols), out)
+        case Op.NLL | Op.NLL_BACK:
+            logits, ids = x[0], x[1]._read()
+            if op == Op.NLL:
+                logp = logits.log_softmax()._read()
+                return _leaf((rows,), array("f", (0. if t == -100 else -logp[i*cols+t]
+                                                  for i, t in enumerate(ids))))
+            probs, seed = logits.softmax()._read(), x[2]._read()
+            for i, token in enumerate(ids):
+                for j in range(cols):
+                    k = i * cols + j
+                    probs[k] = 0. if token == -100 else (probs[k] - (j == token)) * seed[i]
+            return _leaf(logits.shape, probs)
     raise ValueError("Unknown stream operation")
 
 
@@ -97,13 +139,61 @@ def _body(op):
     }
     if op in expressions:
         return f"dst[i] = {expressions[op]};"
-    if op == Op.LOGSM:
+    if op == Op.GATHER:
+        return "dst[i] = x[u32(y[i / p.cols]) * p.cols + i % p.cols];"
+    if op == Op.SCATTER:
+        # Each invocation owns one feature column, including all repeated IDs.
         return """
+        for (var t=0u; t<u32(p.a); t++) { dst[t*p.cols+i] = 0.0; }
+        for (var r=0u; r<p.rows; r++) { dst[u32(y[r])*p.cols+i] += x[r*p.cols+i]; }
+        """
+    if op == Op.ROPE:
+        return """
+        let j = i % p.cols;
+        let step_index = (i / p.cols) % u32(p.a);
+        let angle = f32(step_index) / pow(p.b, f32(j - j%2u) / f32(p.cols));
+        let sign = select(-p.c, p.c, j%2u == 1u);
+        dst[i] = x[i] * cos(angle) + sign * x[i ^ 1u] * sin(angle);
+        """
+    if op in (Op.RMS, Op.RMS_BACK):
+        body = """
         let offset = i * p.cols;
+        var sum2 = 0.0;
+        for (var j=0u; j<p.cols; j++) { sum2 += x[offset+j] * x[offset+j]; }
+        let inv = inverseSqrt(sum2 / f32(p.cols) + p.a);
+        """
+        if op == Op.RMS:
+            return body + "for (var j=0u; j<p.cols; j++) { dst[offset+j] = x[offset+j] * inv; }"
+        return body + """
+        var dot_sum = 0.0;
+        for (var j=0u; j<p.cols; j++) { dot_sum += (x[offset+j] * inv) * y[offset+j]; }
+        let mean = dot_sum / f32(p.cols);
+        for (var j=0u; j<p.cols; j++) {
+            dst[offset+j] = (y[offset+j] - (x[offset+j] * inv) * mean) * inv;
+        }
+        """
+    if op in (Op.LOGSM, Op.NLL, Op.NLL_BACK):
+        body = "let offset = i * p.cols;"
+        if op == Op.NLL:
+            body += "if (y[i] < 0) { dst[i] = 0.0; return; }"
+        if op == Op.NLL_BACK:
+            body += "if (y[i] < 0) { for (var j=0u; j<p.cols; j++) { dst[offset+j]=0.0; } return; }"
+        body += """
         var top = x[offset];
         for (var j=1u; j<p.cols; j++) { top = max(top, x[offset+j]); }
         var total = 0.0;
         for (var j=0u; j<p.cols; j++) { total += exp(x[offset+j] - top); }
+        """
+        if op == Op.NLL:
+            return body + "dst[i] = log(total) - (x[offset+u32(y[i])] - top);"
+        if op == Op.NLL_BACK:
+            return body + """
+            for (var j=0u; j<p.cols; j++) {
+                let prob = exp(x[offset+j] - top) / total;
+                dst[offset+j] = (prob - select(0.0, 1.0, j == u32(y[i]))) * z[i];
+            }
+            """
+        return body + """
         let norm = log(total);
         for (var j=0u; j<p.cols; j++) { dst[offset+j] = (x[offset+j] - top) - norm; }
         """
@@ -117,7 +207,10 @@ def _body(op):
 
 @lru_cache(maxsize=64)
 def _pipeline(engine, op, count):
-    buffers = [f"@group(0) @binding({i+1}) var<storage,read> {name}: array<f32>;"
+    def element(name):
+        return "i32" if name == "y" and op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK) else "f32"
+
+    buffers = [f"@group(0) @binding({i+1}) var<storage,read> {name}: array<{element(name)}>;"
                for i, name in enumerate("xyz"[:count])]
     source = f"""
     struct Params {{ rows:u32, cols:u32, n:u32, width:u32, a:f32, b:f32, c:f32, d:f32 }}
@@ -137,7 +230,12 @@ def _pipeline(engine, op, count):
 
 def _webgpu(engine, op, rows, cols, buffers, params, dst):
     pipeline = _pipeline(engine, op, len(buffers))
-    count = rows if op in (Op.ROW_SUM, Op.LOGSM) else cols if op == Op.COL_SUM else rows * cols
+    if op in (Op.ROW_SUM, Op.LOGSM, Op.RMS, Op.RMS_BACK, Op.NLL, Op.NLL_BACK):
+        count = rows
+    elif op in (Op.COL_SUM, Op.SCATTER):
+        count = cols
+    else:
+        count = rows * cols
     groups = (count + 63) // 64
     width = min(groups, engine.limit)
     header = engine.upload(struct.pack("4I4f", rows, cols, count, width * 64, *params, *([0.] * (4-len(params)))))

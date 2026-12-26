@@ -179,7 +179,7 @@ class _BufferTensor[*Dims](ABC):
         require_same_device(self, other)
         if type(ta) is not bool or type(tb) is not bool:
             raise TypeError("Transpose flags must be boolean")
-        if self.dtype != other.dtype or min(self.ndim, other.ndim) < 2:
+        if not self.dtype.is_floating_point or self.dtype != other.dtype or min(self.ndim, other.ndim) < 2:
             raise ValueError("Expected matrices with matching dtypes")
         m, k = self.shape[-2:][::-1] if ta else self.shape[-2:]
         inner, n = other.shape[-2:][::-1] if tb else other.shape[-2:]

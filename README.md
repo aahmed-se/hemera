@@ -6,7 +6,7 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-The 0.20 checkout adds [resident training](docs/resident-training.md) to [asynchronous streams](docs/streams.md). On Metal and WebGPU, a small causal decoder can keep the forward pass, gradients, parameters and AdamW moments on the GPU. [Run the example](mini_gpt/resident.py) with `--device metal` on a compatible Mac or `--device nvidia:0` with the WebGPU extra and an NVIDIA Vulkan driver.
+The 0.21 [resident decoder](mini_gpt/resident.py) takes integer token IDs and trains with tied embeddings, RMSNorm, rotary attention, SwiGLU and masked token loss. [Training on a stream](docs/resident-training.md) keeps the forward pass, gradients, parameters and AdamW moments on the selected device. Try `--device metal` on a compatible Mac or `--device nvidia:0` with the WebGPU extra and an NVIDIA Vulkan driver.
 
 Build with Python 3.15+ and Blood 0.0.22. Try the [double-buffered pipeline](examples/pipeline.py) and the resident training example on CPU first. The remaining commands [estimate training memory](docs/planning.md), then [train and resume mini-GPT](docs/pretraining.md) on the bundled corpus. That general trainer still uses the synchronous host tape.
 

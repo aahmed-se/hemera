@@ -56,6 +56,9 @@ pub extern service MetalSys {
     @objc("newBufferWithBytes:length:options:")
     priv fn input_half(device: Object, @ptr data: [u16], bytes: u64, options: u64) -> Option<Object>;
     @target(os = "macos")
+    @objc("newBufferWithBytes:length:options:")
+    priv fn input_ids(device: Object, @ptr data: [i32], bytes: u64, options: u64) -> Option<Object>;
+    @target(os = "macos")
     @objc("newBufferWithLength:options:")
     priv fn output(device: Object, bytes: u64, options: u64) -> Option<Object>;
     @target(os = "macos")

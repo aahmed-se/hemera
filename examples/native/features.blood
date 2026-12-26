@@ -1,0 +1,30 @@
+namespace hemera.feature_demo
+
+/// Form rotary attention scores and a gated projection from two normalized tokens.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.MetalSys, hemera.MetalGraphSys, std.sys.SystemStdio } {
+        let x = hemera.MetalTensor.upload([2, 2], [1.0f32, 0.5f32, -0.5f32, 1.0f32])?
+        defer hemera.MetalTensor.release(move x)
+        let gain = hemera.MetalTensor.upload([2], [1.0f32, 1.0f32])?
+        defer hemera.MetalTensor.release(move gain)
+        let norm = x.rms_norm(gain)?
+        defer hemera.MetalTensor.release(move norm)
+        let w = hemera.MetalTensor.upload([2, 2], [1.0f32, 0.0f32, 0.5f32, -1.0f32])?
+        defer hemera.MetalTensor.release(move w)
+        let projected = norm.matmul(w)?
+        defer hemera.MetalTensor.release(move projected)
+        let query = projected.rope()?
+        defer hemera.MetalTensor.release(move query)
+        let key = norm.rope()?
+        defer hemera.MetalTensor.release(move key)
+        let scores = query.matmul(key, .Right)?
+        defer hemera.MetalTensor.release(move scores)
+        let hidden = projected.swiglu(norm)?
+        defer hemera.MetalTensor.release(move hidden)
+        let values = Vec.filled(4, 0.0f32)
+        scores.read(mut values.view_of_mut())?
+        std.sys.Stdio.eprintln("Raw attention scores for the second query   ${values[2]}, ${values[3]}")
+        hidden.read(mut values.view_of_mut())?
+        std.sys.Stdio.eprintln("First gated token   ${values[0]}, ${values[1]}")
+    }
+}

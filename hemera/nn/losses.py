@@ -70,6 +70,12 @@ class BCEWithLogitsLoss(Module):
 
 def token_cross_entropy(logits, targets):
     """Mean cross entropy over valid tokens on the last axis. -100 skips a position."""
+    from ..streams import StreamTensor
+    if isinstance(logits, StreamTensor):
+        from .._reverse import token_loss
+        if not isinstance(targets, StreamTensor) or logits.ndim < 2 or targets.shape != logits.shape[:-1]:
+            raise ShapeError(f"Expected stream targets matching the leading axes of {logits.shape}")
+        return token_loss(logits, targets)
     targets = _as_tensor(targets)
     if targets.requires_grad or logits.ndim < 2 or targets.shape != logits.shape[:-1]:
         raise ShapeError(f"Expected discrete target IDs with shape {logits.shape[:-1]}, got {targets.shape}")

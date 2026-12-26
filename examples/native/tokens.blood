@@ -1,0 +1,38 @@
+namespace hemera.token_demo
+
+/// Fit a next-token lookup table. Only the before and after loss scalars are read back.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.MetalSys, hemera.MetalGraphSys, std.sys.SystemStdio } {
+        let ids = hemera.MetalTokens.upload([4], [0, 1, 0, 2])?
+        defer hemera.MetalTokens.release(move ids)
+        let targets = hemera.MetalTokens.upload([4], [1, 0, 1, -100])?
+        defer hemera.MetalTokens.release(move targets)
+        let data = Vec.filled(9, 0.0f32)
+        let table = hemera.MetalTensor.upload([3, 3], data)?
+        defer hemera.MetalTensor.release(move table)
+        let opt = hemera.MetalAdamW.init(table)?
+        defer hemera.MetalAdamW.release(move opt)
+        let start = table.gather_rows(ids)?
+        defer hemera.MetalTensor.release(move start)
+        let before = start.token_loss(targets)?
+        defer hemera.MetalTensor.release(move before)
+        for _step in 0..10 {
+            let logits = table.gather_rows(ids)?
+            defer hemera.MetalTensor.release(move logits)
+            let delta = logits.token_loss_backward(targets)?
+            defer hemera.MetalTensor.release(move delta)
+            let grad = table.gather_backward(ids, delta)?
+            defer hemera.MetalTensor.release(move grad)
+            opt.step(mut table, grad, 0.1f32)?
+        }
+        let final_logits = table.gather_rows(ids)?
+        defer hemera.MetalTensor.release(move final_logits)
+        let after = final_logits.token_loss(targets)?
+        defer hemera.MetalTensor.release(move after)
+        let a = Vec.filled(1, 0.0f32)
+        let b = Vec.filled(1, 0.0f32)
+        before.read(mut a.view_of_mut())?
+        after.read(mut b.view_of_mut())?
+        std.sys.Stdio.eprintln("Mean token loss   ${a[0]} -> ${b[0]}")
+    }
+}

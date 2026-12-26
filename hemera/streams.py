@@ -1,4 +1,5 @@
 """Bounded asynchronous execution for explicit buffers, with one owner per stream."""
+from array import array
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 import math
@@ -10,7 +11,7 @@ from weakref import finalize
 from . import _native, _reverse
 from ._kernels import Op
 from .devices import CPU, METAL, Device, DeviceError, DeviceTensor, _BufferTensor, require_same_device, upload
-from .dtypes import DType, float16, float32, encode
+from .dtypes import DType, float16, float32, int32, int64, uint8, encode
 from .tensor import Tensor, _backend, _leaf, _mixed, _record, no_grad
 
 
@@ -60,6 +61,8 @@ class _Slot:
     readers: set[Future] = field(default_factory=set)
     uses: int = 0
     closed: bool = False
+    max_id: int = -1
+    valid_tokens: int = 0
 
 
 def _snapshot(x: Tensor):
@@ -76,6 +79,15 @@ def _copy(slot, device, values):
             slot.data = _leaf(slot.shape, data, dtype=slot.dtype)
         else:
             slot.data._packed()[:] = data
+    elif slot.dtype == int32:
+        # Both GPU transports copy bytes through their four-byte buffer ABI.
+        # Keep the integer bit patterns intact, including the -100 sentinel.
+        raw = array("f")
+        raw.frombytes(memoryview(values).cast("B"))
+        if slot.data is None:
+            slot.data = upload(_leaf(slot.shape, raw), device)
+        else:
+            slot.data._overwrite(raw)
     elif slot.data is None:
         slot.data = upload(_leaf(slot.shape, values), device, dtype=slot.dtype)
     else:
@@ -103,7 +115,13 @@ def _multiply(left, right, dest, flags, alpha, beta):
 
 def _download(slot) -> Tensor:
     if isinstance(slot.data, Tensor):
+        if slot.dtype == int32:
+            return _leaf(slot.shape, slot.data._packed()[:], dtype=int32)
         return _leaf(slot.shape, slot.data._read()[:])
+    if slot.dtype == int32:
+        ids = array("i")
+        ids.frombytes(memoryview(slot.data.cpu()._packed()).cast("B"))
+        return _leaf(slot.shape, ids, dtype=int32)
     return slot.data.cpu()
 
 
@@ -133,6 +151,10 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
     @property
     def device(self) -> Device:
         return self._stream.device
+
+    @property
+    def dtype(self) -> DType:
+        return self._slot.dtype
 
     @property
     def _owner(self):
@@ -210,6 +232,10 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
     def silu(self):
         return self * self.sigmoid()
 
+    def gather_rows(self, indices):
+        """Look up a resident FP32 embedding table using integer stream IDs."""
+        return _reverse.embedding(self, indices)
+
     def exp(self):
         return _reverse.apply(self._stream, Op.EXP, self.shape, (self,))
 
@@ -230,6 +256,8 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
     def copy_(self, x: Tensor[*Dims]) -> Self:
         """Queue an upload after all prior uses of this allocation."""
         self._check_live()
+        if self.dtype == int32:
+            raise DeviceError("Token buffers are immutable. Submit a fresh batch with stream.tokens()")
         if self.requires_grad and (not self.is_leaf or _record.get()):
             raise RuntimeError("Use no_grad() to replace a stream parameter")
         if not isinstance(x, Tensor) or x.shape != self.shape:
@@ -331,14 +359,32 @@ class Stream:
         """Create a trainable FP32 leaf from an untracked CPU snapshot."""
         return self.upload(x, dtype=float32, requires_grad=True)
 
+    def tokens[*Dims](self, ids: Tensor[*Dims]) -> StreamTensor[*Dims]:
+        """Snapshot integer token IDs and validate bounds before device submission."""
+        self._check()
+        if not isinstance(ids, Tensor) or ids.dtype not in (int32, int64, uint8) or ids.requires_grad:
+            raise DeviceError("Expected untracked int32, int64 or uint8 host token IDs")
+        values = ids._packed()[:]
+        largest = max(values)
+        if largest >= 1 << 24 or any(t < 0 and t != -100 for t in values):
+            raise ValueError("Expected token IDs in [0, 2**24) or the ignore label -100")
+        result = self._new(ids.shape, int32)
+        slot = result._slot
+        slot.max_id = largest
+        slot.valid_tokens = len(values) - values.count(-100)
+        self._submit("upload", _copy, (slot, self.device, array("i", values)), write=slot)
+        return cast(StreamTensor[*Dims], result)
+
     def upload[*Dims](self, x: Tensor[*Dims], *, dtype: DType | str | None = None,
                       requires_grad: bool = False) -> StreamTensor[*Dims]:
         self._check()
         if not isinstance(x, Tensor):
             raise TypeError("Expected a host tensor")
         precision = x.dtype if dtype is None else DType(dtype)
+        if requires_grad is False and (precision == int32 or (dtype is None and precision in (int64, uint8))):
+            return self.tokens(x)
         if precision not in (float16, float32):
-            raise DeviceError("Stream storage requires float16 or float32")
+            raise DeviceError("Expected FP16 or FP32 data, or integer IDs for stream.tokens()")
         if type(requires_grad) is not bool or (requires_grad and precision != float32):
             raise DeviceError("Stream gradients require FP32 storage and a boolean requires_grad flag")
         values = _snapshot(x)

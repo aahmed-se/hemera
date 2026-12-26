@@ -199,6 +199,34 @@ def resident_cases(lib, functional, stream=None):
             yield from opt.moments[w][:2]
 
 
+    # Shared token table, ignored positions and two independent rotary sequences.
+    def parameter(shape):
+        t = lib.tensor([rng.uniform(-.8, .8) for _ in range(math.prod(shape))]).reshape(shape)
+        return t.requires_grad_() if stream is None else stream.parameter(t)
+
+    ids = lib.tensor([[0, 1, 2, 1], [1, 2, 0, 0]], dtype=lib.int64)
+    targets = lib.tensor([[1, 2, -100, 0], [3, -100, 2, 1]], dtype=lib.int64)
+    table, gain, up = parameter((5, 6)), parameter((6,)), parameter((2, 4, 6))
+    if stream is None:
+        hidden = functional.embedding(ids, table)
+        norm = hidden * (hidden.square().mean(-1, keepdim=True) + 1e-6).rsqrt() * gain
+        phase = lib.arange(4).float()[:, None] / 10000. ** (lib.arange(0, 6, 2).float() / 6)
+        a, b = norm[..., ::2], norm[..., 1::2]
+        rot = lib.stack((a * phase.cos() - b * phase.sin(), a * phase.sin() + b * phase.cos()), -1).flatten(-2)
+        features = functional.silu(rot) * up
+        logits = features @ table.mT
+        loss = functional.cross_entropy(logits.flatten(0, 1), targets.flatten())
+    else:
+        hidden = table.gather_rows(stream.tokens(ids))
+        norm = functional.rms_norm(hidden, gain)
+        rot = functional.rotary_embedding(norm)
+        features = functional.swiglu(rot, up)
+        logits = features.matmul(table, transpose_right=True)
+        loss = functional.token_cross_entropy(logits, stream.tokens(targets))
+    loss.backward()
+    yield from (hidden, norm, rot, features, logits, loss, table.grad, gain.grad, up.grad)
+
+
 def oracle_main():
     import torch
     import torch.nn.functional as F

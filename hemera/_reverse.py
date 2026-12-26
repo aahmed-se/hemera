@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 
 from ._kernels import Op, dispatch
 from .devices import DeviceError, require_same_device
-from .dtypes import float32
-from .tensor import _record, no_grad
+from .dtypes import float32, int32
+from .tensor import _record, _shape, no_grad
 
 if TYPE_CHECKING:
     from .streams import StreamTensor
@@ -31,8 +31,11 @@ def record(result, op, parents, params):
 def apply(stream, op, shape, inputs=(), params=(), *, layout=None):
     if inputs:
         require_same_device(*inputs)
-        if any(t._stream is not stream or t.dtype != float32 for t in inputs):
-            raise DeviceError("Expected FP32 tensors on one stream")
+        indexed = op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK)
+        for i, t in enumerate(inputs):
+            dtype = int32 if indexed and i == 1 else float32
+            if t._stream is not stream or t.dtype != dtype:
+                raise DeviceError(f"Expected {dtype} for operand {i + 1} on this stream")
     coeffs = tuple(c_float(x).value for x in params)
     if not all(map(math.isfinite, coeffs)):
         raise ValueError("Expected finite FP32 coefficients")
@@ -50,6 +53,8 @@ def fill(stream, shape, value):
 
 def linear(a, b, alpha=1., beta=1.):
     require_same_device(a, b)
+    if a.dtype != float32 or b.dtype != float32:
+        raise DeviceError("Stream addition and subtraction require FP32 tensors")
     if a.shape != b.shape:
         # A final-axis bias is repeated over the leading axes.
         if b.ndim == 1 and a.ndim > 1 and b.shape == a.shape[-1:]:
@@ -63,6 +68,42 @@ def linear(a, b, alpha=1., beta=1.):
 
 def scale(x, factor):
     return apply(x._stream, Op.SCALE, x.shape, (x,), (factor,))
+
+
+def rms_norm(x, weight, eps):
+    if not c_float(eps).value > 0.0:
+        raise ValueError("RMSNorm requires a positive FP32 epsilon")
+    if weight is not None:
+        require_same_device(x, weight)
+        if weight.dtype != float32:
+            raise DeviceError("RMSNorm needs FP32 weights")
+    unit = apply(x._stream, Op.RMS, x.shape, (x,), (eps,))
+    if weight is None:
+        return unit
+    return unit * apply(x._stream, Op.REPEAT, x.shape, (weight,))
+
+
+def embedding(table, ids):
+    require_same_device(table, ids)
+    if table.ndim != 2 or ids.dtype != int32:
+        raise ValueError("Expected a matrix and integer stream IDs")
+    vocab, width = table.shape
+    if ids._slot.max_id >= vocab or ids._slot.valid_tokens != ids.numel():
+        raise ValueError("Embedding index outside the table")
+    shape = _shape((*ids.shape, width))
+    return apply(table._stream, Op.GATHER, shape, (table, ids), (vocab,))
+
+
+def token_loss(logits, ids):
+    require_same_device(logits, ids)
+    if ids.dtype != int32:
+        raise DeviceError("Use stream.tokens() for integer targets")
+    live = ids._slot.valid_tokens
+    if not live or ids._slot.max_id >= logits.shape[-1]:
+        raise ValueError("Expected at least one valid token and no out-of-vocabulary targets")
+    losses = apply(logits._stream, Op.NLL, ids.shape, (logits, ids),
+                   layout=(ids.numel(), logits.shape[-1]))
+    return losses.sum() * (1. / live)
 
 
 def _reduce_batches(x, shape):
@@ -113,6 +154,18 @@ def _edges(y, g):
             yield a, apply(s, Op.EXPAND, a.shape, (g,), layout=(1, a.numel()))
         case Op.REPEAT:
             yield a, _reduce_batches(g, a.shape)
+        case Op.RMS:
+            yield a, apply(s, Op.RMS_BACK, a.shape, (a, g), node.params)
+        case Op.ROPE:
+            time, base, sign = node.params
+            yield a, apply(s, Op.ROPE, a.shape, (g,), (time, base, -sign))
+        case Op.GATHER:
+            ids, = rest
+            yield a, apply(s, Op.SCATTER, a.shape, (g, ids), node.params,
+                           layout=(ids.numel(), a.shape[1]))
+        case Op.NLL:
+            ids, = rest
+            yield a, apply(s, Op.NLL_BACK, a.shape, (a, ids, g))
         case _:
             raise RuntimeError(f"Missing derivative for {node.op}")
 

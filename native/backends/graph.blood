@@ -81,6 +81,54 @@ pub extern service MetalGraphSys {
     @objc("reductionMaximumWithTensor:axis:name:")
     priv fn maximum(graph: Object, x: Object, axis: i64, name: u64) -> Object;
     @target(os = "macos")
+    @objc("sinWithTensor:name:")
+    priv fn sin(graph: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("cosWithTensor:name:")
+    priv fn cos(graph: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("floorWithTensor:name:")
+    priv fn floor(graph: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("reciprocalSquareRootWithTensor:name:")
+    priv fn rsqrt(graph: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("powerWithPrimaryTensor:secondaryTensor:name:")
+    priv fn power(graph: Object, x: Object, y: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("moduloWithPrimaryTensor:secondaryTensor:name:")
+    priv fn modulo(graph: Object, x: Object, y: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("greaterThanOrEqualToWithPrimaryTensor:secondaryTensor:name:")
+    priv fn ge(graph: Object, x: Object, y: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("coordinateAlongAxis:withShape:name:")
+    priv fn coord(graph: Object, axis: i64, shape: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("castTensor:toType:name:")
+    priv fn cast_type(graph: Object, x: Object, dtype: u32, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("reshapeTensor:withShape:name:")
+    priv fn reshape(graph: Object, x: Object, shape: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("reverseTensor:axes:name:")
+    priv fn flip(graph: Object, x: Object, axes: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("selectWithPredicateTensor:truePredicateTensor:falsePredicateTensor:name:")
+    priv fn select_value(graph: Object, predicate: Object, yes: Object, no: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("gatherWithUpdatesTensor:indicesTensor:axis:batchDimensions:name:")
+    priv fn gather(graph: Object, x: Object, ids: Object, axis: u64, batch: u64, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("scatterWithUpdatesTensor:indicesTensor:shape:axis:mode:name:")
+    priv fn scatter(graph: Object, x: Object, ids: Object, shape: Object, axis: i64, mode: i64, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("gatherAlongAxis:withUpdatesTensor:indicesTensor:name:")
+    priv fn take(graph: Object, axis: i64, x: Object, ids: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("scatterAlongAxis:withDataTensor:updatesTensor:indicesTensor:mode:name:")
+    priv fn scatter_axis(graph: Object, axis: i64, x: Object, updates: Object, ids: Object, mode: i64, name: u64) -> Object;
+    @target(os = "macos")
     @objc("runWithMTLCommandQueue:feeds:targetOperations:resultsDictionary:")
     priv fn run(graph: Object, queue: Object, feeds: Object, ops: u64, results: Object);
 }
@@ -95,11 +143,11 @@ priv fn graph_shape(rows: u64, cols: u64) -> Object needs { MetalGraphSys } fail
     fail Error.BackendUnavailable
 }
 
-priv fn bind_graph(dict: Object, key: Object, buffer: Object, shape: Object)
+priv fn bind_graph(dict: Object, key: Object, buffer: Object, shape: Object, dtype: u32 = 0x10000020)
         needs { MetalSys, MetalGraphSys } fails { Error } {
     if std.os.target() is .MacOs {
         let alloc = MetalSys.alloc(MetalGraphSys.tensor_data_class())
-        let data = require_object(MetalGraphSys.data(alloc, buffer, shape, 0x10000020))?
+        let data = require_object(MetalGraphSys.data(alloc, buffer, shape, dtype))?
         defer MetalSys.release(data)
         MetalGraphSys.put(dict, data, key)
     } else { fail Error.BackendUnavailable }
@@ -146,11 +194,29 @@ priv fn graph_expr(g: Object, op: i32, x: [Object], p: [f32], shape: Object)
 priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst: u64)
         -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
     let _ = count([rows, cols])?
-    if op < 1 || op > 12 { fail Error.Shape }
-    let inputs = if op == 1 || op == 2 { 2u64 } else if op == 8 { 0u64 } else if op == 10 { 3u64 } else { 1u64 }
-    let params = if op == 1 { 2u64 } else if op == 3 || op == 8 { 1u64 } else if op == 10 { 4u64 } else { 0u64 }
+    let (inputs, params) = match op {
+        1 => (2u64, 2u64),
+        2 | 18 => (2u64, 0u64),
+        14 | 16 | 17 => (2u64, 1u64),
+        3 | 13 => (1u64, 1u64),
+        4 | 5 | 6 | 7 | 9 | 11 | 12 => (1u64, 0u64),
+        8 => (0u64, 1u64),
+        10 => (3u64, 4u64),
+        15 => (1u64, 3u64),
+        19 => (3u64, 0u64),
+        _ => { fail Error.Shape }
+    }
     if handles.len() != inputs || p.len() != params { fail Error.Shape }
     for v in p { if !v.is_finite() { fail Error.InvalidOptimizer } }
+    if (op == 13 || op == 14) && p[0] <= 0.0f32 { fail Error.Shape }
+    if op == 15 && (cols % 2 != 0 || p[0] < 1.0f32 || p[0] > rows.to_f32() ||
+            rows % p[0].to_u64() != 0 || p[1] <= 0.0f32) { fail Error.Shape }
+    let vocab = rows
+    if op == 16 || op == 17 {
+        if p[0] < 1.0f32 || p[0] > MAX_ITEMS.to_f32() || std.f32.floor(p[0]) != p[0] { fail Error.Shape }
+        vocab = p[0].to_u64()
+        let _ = count([vocab, cols])?
+    }
     if std.os.target() is .MacOs {
         let pool = MetalSys.pool()
         defer MetalSys.drain(pool)
@@ -162,21 +228,25 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         defer MetalSys.release(g)
         let feeds = MetalGraphSys.dictionary(MetalGraphSys.dictionary_class())
         let outputs = MetalGraphSys.dictionary(MetalGraphSys.dictionary_class())
-        let r = if op == 11 { 1u64 } else { rows }
-        let c = if op == 9 { 1u64 } else { cols }
-        let a = if op == 12 { 1u64 } else { rows }
-        let b = if op == 7 { 1u64 } else { cols }
-        let in_shape = graph_shape(r, c)?
+        let a = if op == 12 { 1u64 } else if op == 17 { vocab } else { rows }
+        let b = if op == 7 || op == 18 { 1u64 } else { cols }
         let out_shape = graph_shape(a, b)?
         let x: Vec<Object> = []
-        for raw in handles {
+        for i in 0..handles.len() {
+            let raw = handles[i]
+            let ids = op >= 16 && i == 1
+            let r = if op == 11 { 1u64 } else if op == 16 && i == 0 { vocab } else { rows }
+            let c = if op == 9 || ids || (op == 19 && i == 2) { 1u64 } else { cols }
+            let dtype = if ids { 0x20000020u32 } else { 0x10000020u32 }
             let buf = Object { raw }
             if raw == 0 || raw == dst || MetalSys.length(buf) != r * c * 4 { fail Error.Shape }
-            let tensor = MetalGraphSys.placeholder(g, in_shape, 0x10000020, 0u64)
-            bind_graph(feeds, tensor, buf, in_shape)?
+            let in_shape = graph_shape(r, c)?
+            let tensor = MetalGraphSys.placeholder(g, in_shape, dtype, 0u64)
+            bind_graph(feeds, tensor, buf, in_shape, dtype)?
             x.push(tensor)
         }
-        let y = graph_expr(g, op, x, p, out_shape)?
+        let y = if op <= 12 { graph_expr(g, op, x, p, out_shape)? }
+                else { decoder_expr(g, op, x, p, rows, cols, out_shape)? }
         let out = if dst == 0 { require_object(MetalSys.output(device, a * b * 4, 0))? } else { Object { raw: dst } }
         errdefer release_temporary(out, dst)
         if MetalSys.length(out) != a * b * 4 { fail Error.Shape }

@@ -1,0 +1,132 @@
+namespace hemera
+
+/// Immutable integer storage. Keep only the bounds and valid count on the host.
+pub linear struct MetalTokens {
+    priv handle: Object, priv dims: Vec<u64>, priv required: u64, priv live: u64
+}
+
+pub fn MetalTokens.upload(dims: [u64], ids: [i32]) -> MetalTokens needs { MetalSys } fails { Error } {
+    if count(dims)? != ids.len() { fail Error.Shape }
+    let live = 0u64
+    let required = 0u64
+    for id in ids {
+        if id == -100 { continue }
+        if id < 0 || id >= 16777216 { fail Error.Shape }
+        if id.to_u64() >= required { required = id.to_u64() + 1 }
+        live += 1
+    }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let handle = require_object(MetalSys.input_ids(device, ids, ids.len() * 4, 0))?
+        return MetalTokens { handle, dims: dimensions(dims), required, live }
+    }
+    fail Error.BackendUnavailable
+}
+
+pub fn MetalTokens.release(move tokens: MetalTokens) needs { MetalSys } {
+    let MetalTokens { handle, dims: _, required: _, live: _ } = move tokens
+    release_temporary(handle, 0)
+}
+
+priv fn graph_result(handle: Object, dims: [u64]) -> MetalTensor {
+    MetalTensor { buffer: BufferView { handle, dims: dimensions(dims), half: false } }
+}
+
+pub fn MetalTensor.gather_rows(table: MetalTensor, ids: MetalTokens)
+        -> MetalTensor needs { MetalSys, MetalGraphSys } fails { Error } {
+    let n = count(ids.dims)?
+    if table.buffer.half || table.buffer.dims.len() != 2 || ids.live != n ||
+            ids.required > table.buffer.dims[0] { fail Error.Shape }
+    let shape = dimensions(ids.dims)
+    shape.push(table.buffer.dims[1])
+    let _ = count(shape)?
+    let out = metal_graph(16, n, table.buffer.dims[1], [table.buffer.handle.raw, ids.handle.raw],
+        [table.buffer.dims[0].to_f32()], 0)?
+    graph_result(out, shape)
+}
+
+/// Scatter-add repeated rows into a fresh gradient for the full embedding table.
+pub fn MetalTensor.gather_backward(table: MetalTensor, ids: MetalTokens, grad: MetalTensor)
+        -> MetalTensor needs { MetalSys, MetalGraphSys } fails { Error } {
+    let n = count(ids.dims)?
+    if table.buffer.half || grad.buffer.half || table.buffer.dims.len() != 2 || ids.live != n ||
+            ids.required > table.buffer.dims[0] { fail Error.Shape }
+    let shape = dimensions(ids.dims)
+    shape.push(table.buffer.dims[1])
+    if !same(shape, grad.buffer.dims) { fail Error.Shape }
+    let out = metal_graph(17, n, table.buffer.dims[1], [grad.buffer.handle.raw, ids.handle.raw],
+        [table.buffer.dims[0].to_f32()], 0)?
+    graph_result(out, table.buffer.dims)
+}
+
+priv fn token_width(logits: MetalTensor, targets: MetalTokens) -> u64 fails { Error } {
+    let rank = logits.buffer.dims.len()
+    if logits.buffer.half || rank < 2 || !same(logits.buffer.dims[0..rank - 1], targets.dims) ||
+            targets.live == 0 || targets.required > logits.buffer.dims[rank - 1] { fail Error.Shape }
+    logits.buffer.dims[rank - 1]
+}
+
+pub fn MetalTensor.token_loss(logits: MetalTensor, targets: MetalTokens)
+        -> MetalTensor needs { MetalSys, MetalGraphSys } fails { Error } {
+    let width = token_width(logits, targets)?
+    let n = count(targets.dims)?
+    let loss = metal_graph(18, n, width, [logits.buffer.handle.raw, targets.handle.raw], [], 0)?
+    defer release_temporary(loss, 0)
+    let sum = metal_graph(7, 1, n, [loss.raw], [], 0)?
+    defer release_temporary(sum, 0)
+    let mean = metal_graph(3, 1, 1, [sum.raw], [1.0f32 / targets.live.to_f32()], 0)?
+    graph_result(mean, [])
+}
+
+pub fn MetalTensor.token_loss_backward(logits: MetalTensor, targets: MetalTokens, seed: f32 = 1.0f32)
+        -> MetalTensor needs { MetalSys, MetalGraphSys } fails { Error } {
+    let width = token_width(logits, targets)?
+    let n = count(targets.dims)?
+    let scales = metal_graph(8, n, 1, [], [seed / targets.live.to_f32()], 0)?
+    defer release_temporary(scales, 0)
+    let grad = metal_graph(19, n, width, [logits.buffer.handle.raw, targets.handle.raw, scales.raw], [], 0)?
+    graph_result(grad, logits.buffer.dims)
+}
+
+pub fn MetalTensor.rope(x: MetalTensor, base: u64 = 10000, inverse: bool = false)
+        -> MetalTensor needs { MetalSys, MetalGraphSys } fails { Error } {
+    let rank = x.buffer.dims.len()
+    if rank < 2 || x.buffer.half || base == 0 { fail Error.Shape }
+    let d = x.buffer.dims[rank - 1]
+    let time = x.buffer.dims[rank - 2]
+    let sign = if inverse { -1.0f32 } else { 1.0f32 }
+    let out = metal_graph(15, count(x.buffer.dims)? / d, d, [x.buffer.handle.raw],
+        [time.to_f32(), base.to_f32(), sign], 0)?
+    graph_result(out, x.buffer.dims)
+}
+
+pub fn MetalTensor.rms_norm(x: MetalTensor, weight: MetalTensor, eps: f32 = 0.000001f32)
+        -> MetalTensor needs { MetalSys, MetalGraphSys } fails { Error } {
+    let rank = x.buffer.dims.len()
+    if rank == 0 || x.buffer.half || weight.buffer.half { fail Error.Shape }
+    let width = x.buffer.dims[rank - 1]
+    if !same(weight.buffer.dims, [width]) { fail Error.Shape }
+    let n = count(x.buffer.dims)? / width
+    let unit = metal_graph(13, n, width, [x.buffer.handle.raw], [eps], 0)?
+    defer release_temporary(unit, 0)
+    let w = metal_graph(11, n, width, [weight.buffer.handle.raw], [], 0)?
+    defer release_temporary(w, 0)
+    let out = metal_graph(2, n, width, [unit.raw, w.raw], [], 0)?
+    graph_result(out, x.buffer.dims)
+}
+
+pub fn MetalTensor.swiglu(gate: MetalTensor, up: MetalTensor)
+        -> MetalTensor needs { MetalSys, MetalGraphSys } fails { Error } {
+    if gate.buffer.half || up.buffer.half || !same(gate.buffer.dims, up.buffer.dims) { fail Error.Shape }
+    let n = count(gate.buffer.dims)?
+    let g = gate.buffer.handle.raw
+    let sigmoid = metal_graph(4, 1, n, [g], [], 0)?
+    defer release_temporary(sigmoid, 0)
+    let activated = metal_graph(2, 1, n, [g, sigmoid.raw], [], 0)?
+    defer release_temporary(activated, 0)
+    let out = metal_graph(2, 1, n, [activated.raw, up.buffer.handle.raw], [], 0)?
+    graph_result(out, gate.buffer.dims)
+}

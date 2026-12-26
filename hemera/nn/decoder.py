@@ -1,10 +1,11 @@
-"""Decoder-only model for next-token prediction. All tensor math runs in Blood."""
+"""Decoder-only model and shared functional operations for host and stream tensors."""
 from array import array
 from dataclasses import dataclass
 import math
 import operator
 import random
 import struct
+from typing import TYPE_CHECKING, overload
 
 from ..shapes import ShapeError, check_shapes
 from ..tensor import (Tensor, _op, _ROPE, _DECODER, _CHECKPOINT_DECODER, _GREEDY, _LIMIT, _leaf, _shape, _mixed, _rng, _record,
@@ -12,6 +13,9 @@ from ..tensor import (Tensor, _op, _ROPE, _DECODER, _CHECKPOINT_DECODER, _GREEDY
 from .modules import Module, Parameter, Linear, Dropout
 from .attention import Embedding, scaled_dot_product_attention
 from .losses import token_cross_entropy
+
+if TYPE_CHECKING:
+    from ..streams import StreamTensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,11 +42,63 @@ class DecoderConfig:
             raise ValueError("Expected 0 <= dropout < 1 and a uint64 RoPE base")
 
 
+@overload
+def rotary_embedding[*Dims](x: StreamTensor[*Dims], base: int = 10000) -> StreamTensor[*Dims]: ...
+
+
+@overload
+def rotary_embedding[*Dims](x: Tensor[*Dims], base: int = 10000) -> Tensor[*Dims]: ...
+
+
 def rotary_embedding(x, base=10000):
+    from ..streams import StreamTensor
     base = operator.index(base)
     if x.ndim < 2 or x.shape[-1] % 2 or not 0 < base < 2**64:
         raise ShapeError("RoPE expects [..., time, even head width] and a positive uint64 base")
+    if isinstance(x, StreamTensor):
+        from .._reverse import apply, Op
+        return apply(x._stream, Op.ROPE, x.shape, (x,), (x.shape[-2], base, 1.))
     return _op(_ROPE, x.shape, x, axis=base)
+
+
+@overload
+def rms_norm[*Dims](x: StreamTensor[*Dims], weight: StreamTensor | None = None,
+                    eps: float = 1e-6) -> StreamTensor[*Dims]: ...
+
+
+@overload
+def rms_norm[*Dims](x: Tensor[*Dims], weight: Tensor | None = None, eps: float = 1e-6) -> Tensor[*Dims]: ...
+
+
+def rms_norm(x, weight=None, eps=1e-6):
+    """Normalize the final axis and optionally apply one learned gain per feature."""
+    from ..streams import StreamTensor
+    if not x.ndim or (weight is not None and x.shape[-1:] != weight.shape):
+        raise ShapeError("RMSNorm needs a feature axis and a matching weight vector")
+    if not math.isfinite(eps) or eps <= 0:
+        raise ValueError("Expected positive finite eps")
+    if isinstance(x, StreamTensor):
+        from .. import _reverse
+        return _reverse.rms_norm(x, weight, eps)
+    unit = x * (x.square().mean(-1, keepdim=True) + eps).rsqrt()
+    return unit if weight is None else unit * weight
+
+
+@overload
+def swiglu[*Dims](gate: StreamTensor[*Dims], up: StreamTensor[*Dims]) -> StreamTensor[*Dims]: ...
+
+
+@overload
+def swiglu[*Dims](gate: Tensor[*Dims], up: Tensor[*Dims]) -> Tensor[*Dims]: ...
+
+
+def swiglu(gate, up):
+    """Combine two projections with the SiLU gate, preserving their exact shape."""
+    from ..devices import require_same_device
+    require_same_device(gate, up)
+    if gate.shape != up.shape:
+        raise ShapeError("SwiGLU needs two matching projections")
+    return gate.silu() * up
 
 
 class RMSNorm(Module):
@@ -55,7 +111,7 @@ class RMSNorm(Module):
     def forward(self, x):
         if x.shape[-1:] != self.weight.shape:
             raise ShapeError(f"RMSNorm expected last axis {self.weight.shape[0]}, got {x.shape}")
-        return x * (x.square().mean(-1, keepdim=True) + self.eps).rsqrt() * self.weight
+        return rms_norm(x, self.weight, self.eps)
 
 
 class SwiGLU(Module):
@@ -65,7 +121,7 @@ class SwiGLU(Module):
         self.down = Linear(hidden, width, bias=False)
 
     def forward(self, x):
-        return self.down(self.gate(x).silu() * self.up(x))
+        return self.down(swiglu(self.gate(x), self.up(x)))
 
 
 class GroupedQueryAttention(Module):

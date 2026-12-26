@@ -1,0 +1,58 @@
+namespace hemera
+
+test "integer Metal lookup accumulates repeated IDs and ignores masked targets" {
+    let output = Vec.filled(1, 0u64)
+    assert gpu_graph(15, 1, 3, [0], [1.0f32, 10000.0f32, 1.0f32], mut output.view_of_mut()) == 1
+    assert gpu_graph(16, 1, 2, [0, 0], [0.0f32], mut output.view_of_mut()) == 1
+    if has_metal() == 1 {
+        provide { MetalSys, MetalGraphSys } {
+            let ids = MetalTokens.upload([1, 3], [1, 0, 1])?
+            defer MetalTokens.release(move ids)
+            let targets = MetalTokens.upload([1, 3], [1, -100, 1])?
+            defer MetalTokens.release(move targets)
+            let table = MetalTensor.upload([2, 2], [1.0f32, 0.0f32, 0.0f32, 0.0f32])?
+            defer MetalTensor.release(move table)
+            let logits = table.gather_rows(ids)?
+            defer MetalTensor.release(move logits)
+            let result = logits.token_loss(targets)?
+            defer MetalTensor.release(move result)
+            let loss = Vec.filled(1, 0.0f32)
+            result.read(mut loss.view_of_mut())?
+            assert (loss[0] - 0.6931472f32).abs() < 0.00001f32
+            let grad = logits.token_loss_backward(targets)?
+            defer MetalTensor.release(move grad)
+            let dtable = table.gather_backward(ids, grad)?
+            defer MetalTensor.release(move dtable)
+            let values = Vec.filled(4, 0.0f32)
+            dtable.read(mut values.view_of_mut())?
+            assert values[0] == 0.0f32 && values[1] == 0.0f32
+            assert values[2] == 0.5f32 && values[3] == -0.5f32
+        }
+    }
+}
+
+test "Metal weighted RMSNorm, rotary inverse and gated projections" {
+    let handle = Vec.filled(1, 0u64)
+    assert gpu_graph(13, 1, 2, [0], [0.0f32], mut handle.view_of_mut()) == 1
+    if has_metal() == 1 {
+        provide { MetalSys, MetalGraphSys } {
+            let x = MetalTensor.upload([2, 2], [0.0f32, 0.0f32, 1.0f32, -1.0f32])?
+            defer MetalTensor.release(move x)
+            let gain = MetalTensor.upload([2], [1.0f32, 2.0f32])?
+            defer MetalTensor.release(move gain)
+            let norm = x.rms_norm(gain)?
+            defer MetalTensor.release(move norm)
+            let y = norm.rope()?
+            defer MetalTensor.release(move y)
+            let z = y.rope(10000, true)?
+            defer MetalTensor.release(move z)
+            let out = z.swiglu(x)?
+            defer MetalTensor.release(move out)
+            let values = Vec.filled(4, 0.0f32)
+            out.read(mut values.view_of_mut())?
+            assert values[0] == 0.0f32 && values[1] == 0.0f32
+            assert (values[2] - 0.7310586f32).abs() < 0.00001f32
+            assert (values[3] - 0.23840584f32).abs() < 0.00001f32
+        }
+    }
+}

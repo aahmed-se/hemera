@@ -21,24 +21,28 @@ def train(device: str = "cpu", steps: int = 12, length: int = 24):
         def matrix(m, n):
             return s.parameter(hm.tensor([[rng.gauss(0., 0.12) for _ in range(n)] for _ in range(m)]))
 
-        def one_hot(ids):
-            return s.upload(hm.tensor([[float(i == j) for j in range(len(vocab))] for i in ids]))
-
-        indices, targets = one_hot(tokens[:-1]), one_hot(tokens[1:])
+        indices = s.tokens(hm.tensor(tokens[:-1], dtype=hm.int32))
+        targets = s.tokens(hm.tensor(tokens[1:], dtype=hm.int32))
         mask = s.upload(hm.tensor([[0. if j <= i else -10000. for j in range(length)] for i in range(length)]))
-        table, positions = matrix(len(vocab), width), matrix(length, width)
-        query, key, value = (matrix(width, width) for _ in range(3))
-        up, down = matrix(width, 2*width), matrix(2*width, width)
-        opt = hm.optim.AdamW([table, positions, query, key, value, up, down], lr=0.025)
+        table = matrix(len(vocab), width)
+        query, key, value, out = (matrix(width, width) for _ in range(4))
+        gate, up, down = matrix(width, 2*width), matrix(width, 2*width), matrix(2*width, width)
+        attn_gain, ffn_gain, final_gain = (s.parameter(hm.ones(width)) for _ in range(3))
+        opt = hm.optim.AdamW([table, query, key, value, out, gate, up, down,
+                              attn_gain, ffn_gain, final_gain], lr=0.025)
 
         def objective():
-            x = indices @ table + positions
-            scores = (x @ query).matmul(x @ key, transpose_right=True)
+            x = table.gather_rows(indices)
+            norm = hm.nn.rms_norm(x, attn_gain)
+            q = hm.nn.rotary_embedding(norm @ query)
+            k = hm.nn.rotary_embedding(norm @ key)
+            scores = q.matmul(k, transpose_right=True)
             probs = (scores * (1 / math.sqrt(width)) + mask).softmax()
-            hidden = x + probs @ (x @ value)
-            hidden = hidden + (hidden @ up).silu() @ down
-            logits = hidden.matmul(table, transpose_right=True)
-            return hm.nn.cross_entropy(logits, targets)
+            hidden = x + (probs @ (norm @ value)) @ out
+            norm = hm.nn.rms_norm(hidden, ffn_gain)
+            hidden = hidden + hm.nn.swiglu(norm @ gate, norm @ up) @ down
+            logits = hm.nn.rms_norm(hidden, final_gain).matmul(table, transpose_right=True)
+            return hm.nn.token_cross_entropy(logits, targets)
 
         with hm.no_grad():
             initial = objective()
