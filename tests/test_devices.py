@@ -2,6 +2,7 @@
 import copy
 import os
 import pickle
+from threading import RLock
 from types import SimpleNamespace
 from typing import Annotated
 import unittest
@@ -28,7 +29,7 @@ def optional(x: Annotated[hm.DeviceTensor, hm.Shape("M N", device="gpu", dtype=h
 def mock_gpu(index=0, *, engine=None, half=False, shape=(2, 2)):
     # Simulate metadata without importing wgpu or touching a driver.
     if engine is None:
-        engine = SimpleNamespace(pid=os.getpid(), placement=hm.Device("webgpu", index), product=Mock())
+        engine = SimpleNamespace(pid=os.getpid(), lock=RLock(), placement=hm.Device("webgpu", index), product=Mock())
     return hm.webgpu.GPUTensor._owned(engine, object(), shape, half)
 
 

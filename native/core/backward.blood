@@ -184,7 +184,7 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
         }
         .TopK => {}
         .Histogram => { gb = Vec.filled(b.data.len(), 0.0f32) }
-        .Leaf | .Quantized(_) | .Grouped(_) | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope => fail Error.InvalidProgram
+        .Leaf | .Experts(_) | .Quantized(_) | .Grouped(_) | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope => fail Error.InvalidProgram
     }
     (move ga, move gb)
 }
@@ -206,12 +206,12 @@ pub fn Tape.backward(mut t: Tape, loss: Tensor) needs { Compute } fails { Error 
 
 /// Compute the vector-Jacobian product with a flat seed matching the output.
 pub fn Tape.backward_with(mut t: Tape, loss: Tensor, seed: [f32]) needs { Compute } fails { Error } {
-    reverse_pass(mut t, loss, seed, false, [])?
+    provide { NoExchange } { t.backward_experts(loss, seed)? }
 }
 
 // The Python ABI exports leaf gradients only. Native callers still retain
 // all public values and adjoints for inspection and repeated backward calls.
-priv fn reverse_pass(mut t: Tape, loss: Tensor, seed: [f32], consume: bool, move prepared: Vec<f32>) needs { Compute } fails { Error } {
+priv fn reverse_pass(mut t: Tape, loss: Tensor, seed: [f32], consume: bool, move prepared: Vec<f32>) needs { Compute, ExpertExchange } fails { Error } {
     if seed.len() != t.values(loss)?.len() { fail Error.Shape }
     let initial: Vec<f32> = Vec.with_capacity(seed.len())
     for v in seed { initial.push(v) }
@@ -246,6 +246,10 @@ priv fn reverse_pass(mut t: Tape, loss: Tensor, seed: [f32], consume: bool, move
                 if grads[weight].len() == 0 { grads[weight] = weights[i].clone() }
                 else { for j in 0..weights[i].len() { grads[weight][j] += weights[i][j] } }
             }
+        } else if t.nodes[cursor].op is .Experts(job) {
+            let dx = ExpertExchange.run(job, true, [], grads[cursor])?
+            if dx.len() != grads[cursor].len() { fail Error.Shape }
+            accumulate(mut grads[a], move dx)
         } else if t.nodes[cursor].op is .Quantized(id) {
             accumulate(mut grads[a], packed_backward(t.packed[id], grads[cursor]))
         } else if t.nodes[cursor].op is .Attention(spec) {

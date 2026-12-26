@@ -1,0 +1,33 @@
+namespace hemera
+
+/// A provider receives FP32 rows grouped by expert. Save per-job state for
+/// reverse, which receives packed output gradients and an empty counts slice.
+/// Both calls must return the same number of elements as their input.
+pub service ExpertExchange {
+    fn run(job: u64, reverse: bool, counts: [u64], input: [f32]) -> Vec<f32> fails { Error };
+}
+
+priv layer NoExchange: ExpertExchange {
+    fn run(_job: u64, _reverse: bool, _counts: [u64], _input: [f32]) -> Vec<f32> fails { Error } {
+        fail Error.InvalidProgram
+    }
+}
+
+/// Return [tokens, choices, width] in the original top-k order. Apply routing
+/// probabilities on this tape. The provider owns expert parameters and gradients.
+pub fn Tape.dispatch_experts(mut t: Tape, x: Tensor, ids: Tensor, n: u64, job: u64)
+        -> Tensor needs { Compute, ExpertExchange } fails { Error } {
+    let (packed, inverse, counts) = pack_experts(mut t, x, ids, n)?
+    let data = ExpertExchange.run(job, false, counts, t.values(packed)?)?
+    if data.len() != t.values(packed)?.len() { fail Error.Shape }
+    let value = Matrix { dims: dimensions(t.dims(packed)?), data: move data }
+    let result = append_experts(mut t, move value, job, packed)
+    // Gather's adjoint packs dY and accumulates repeated input rows into dX.
+    t.gather(result, inverse)?
+}
+
+/// Differentiate a tape with dispatched experts, using the same provider.
+pub fn Tape.backward_experts(mut t: Tape, loss: Tensor, seed: [f32])
+        needs { Compute, ExpertExchange } fails { Error } {
+    reverse_pass(mut t, loss, seed, false, [])?
+}

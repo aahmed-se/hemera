@@ -6,7 +6,17 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.33 adds [paged KV caching and continuous batching](docs/inference.md). Run multiple prompts on the CPU with dense, packed or adapter weights. The scheduler can admit and cancel requests between steps.
+Version 0.34 adds [single-host expert parallelism](docs/experts.md). A Blood CPU router sends selected rows to independent worker streams. Run the portable check on two CPU workers or use `--expert-devices nvidia:0 nvidia:1` with two NVIDIA Vulkan adapters and the WebGPU extra.
+
+```sh
+make inplace
+python3.15 -m mini_gpt.pretrain --preset moe --expert-devices cpu cpu --steps 5 --out runs/experts
+python3.15 -m mini_gpt.compare_experts
+```
+
+The grouped CPU path is faster for this tiny model on the development Mac. The new mode demonstrates placement, gradients, training and checkpoint portability. Transfers use host memory.
+
+Version 0.33 added [paged KV caching and continuous batching](docs/inference.md). Run multiple prompts on the CPU with dense, packed or adapter weights. The scheduler can admit and cancel requests between steps.
 
 ```sh
 make inplace

@@ -1,4 +1,5 @@
 """Compare sparse Blood routing against a dense PyTorch computation."""
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -51,25 +52,32 @@ def check():
                                     str(Path(__file__).resolve()), "--oracle"],
                                    input=json.dumps(cases), text=True)
     version, expected = json.loads(data)
-    for backend in hm.available_backends():
+    runs = [(backend, None) for backend in hm.available_backends()]
+    for device in ("cpu", "metal", "webgpu"):
+        if device == "cpu" or device in hm.available_backends():
+            runs.append(("reference", ("cpu", device)))
+    if len(hm.webgpu.adapters()) >= 2:
+        runs.append(("reference", ("webgpu:0", "webgpu:1")))
+    for backend, devices in runs:
         worst, n = 0., 0
         with hm.backend(backend):
             for case, references in zip(cases, expected, strict=True):
                 hm.manual_seed(41 + case["k"])
                 layer = hm.nn.MoE(8, 12, hm.nn.MoEConfig(top_k=case["k"], shared_experts=1))
                 x = hm.tensor(case["inputs"][0], requires_grad=True)
-                out, routes = layer.forward_with_routing(x, valid=hm.tensor(case["valid"]))
-                loss = out.square().mean() + routes.auxiliary_loss
-                loss.backward()
-                values = (out, routes.indices, routes.counts, routes.balance, routes.z_loss,
-                          loss, x.grad, *(p.grad for p in layer.parameters()))
-                for value, ref in zip(values, references, strict=True):
-                    for a, b in zip(value._read(), ref, strict=True):
-                        if not math.isclose(a, b, rel_tol=3e-5, abs_tol=2e-5):
-                            raise AssertionError((backend, case["k"], a, b))
-                        worst = max(worst, abs(a - b))
-                    n += 1
-        print(f"{backend} passed {n} comparisons with PyTorch {version}, max absolute error {worst:.3g}")
+                with hm.ExpertParallel(layer, devices) if devices else nullcontext():
+                    out, routes = layer.forward_with_routing(x, valid=hm.tensor(case["valid"]))
+                    loss = out.square().mean() + routes.auxiliary_loss
+                    loss.backward()
+                    values = (out, routes.indices, routes.counts, routes.balance, routes.z_loss,
+                              loss, x.grad, *(p.grad for p in layer.parameters()))
+                    for value, ref in zip(values, references, strict=True):
+                        for a, b in zip(value._read(), ref, strict=True):
+                            if not math.isclose(a, b, rel_tol=3e-5, abs_tol=2e-5):
+                                raise AssertionError((backend, case["k"], a, b))
+                            worst = max(worst, abs(a - b))
+                        n += 1
+        print(f"{devices or backend} passed {n} comparisons with PyTorch {version}, max absolute error {worst:.3g}")
 
 
 if __name__ == "__main__":

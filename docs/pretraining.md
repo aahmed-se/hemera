@@ -1,6 +1,6 @@
 # Indexed language model training
 
-Use the 0.33 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+Use the 0.34 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
 
 Use [training profiles](fabric.md) to inspect per-rank timelines and communication. The network launcher supports TCP and Linux rdma-core with explicit ranks.
 
@@ -8,7 +8,7 @@ Start two [distributed workers](distributed.md) with `--world-size 2 --shard-opt
 
 Choose [mixed precision and online attention](precision.md) with `--precision bfloat16 --attention online`. FP16 training uses automatic loss scaling. Resume restores these settings from the run.
 
-Try `--preset moe` for a [sparse decoder with two of four experts per token](moe.md). The MoE preset supports training snapshots and resume. Activation replay with `--checkpoint-blocks` requires a dense decoder.
+Try `--preset moe` for a [sparse decoder with two of four experts per token](moe.md). Add `--expert-devices cpu cpu` to run [expert parallelism](experts.md) with two local streams. The MoE preset supports training snapshots and resume. Activation replay with `--checkpoint-blocks` requires a dense decoder.
 
 For [hybrid Muon](muon.md), add `--optimizer muon` to a new run. Set the hidden matrix peak with `--muon-lr` and the AdamW peak with `--lr`. The trainer scales both together. Resume reads the optimizer and rates from the saved run. The default is AdamW.
 

@@ -125,7 +125,7 @@ pub fn Tape.grad(t: Tape, x: Tensor) -> [f32] from { t } fails { Error } {
 
 priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix needs { Compute } fails { Error } {
     match op {
-        .Leaf | .Quantized(_) | .Attention(_) | .Grouped(_) => fail Error.InvalidProgram
+        .Leaf | .Experts(_) | .Quantized(_) | .Attention(_) | .Grouped(_) => fail Error.InvalidProgram
         .TopK => best_routes(a, axis)?
         .Histogram => route_histogram(a, b, axis)?
         .Projection(handle) => if axis == 2 {
@@ -328,4 +328,8 @@ priv fn packed_record(mut t: Tape, x: Tensor, move w: QuantizedWeight) -> Tensor
     let idx = t.packed.len()
     t.packed.push(move w)
     t.append(move value, Op.Quantized(idx), x.id, x.id, 0)
+}
+
+priv fn append_experts(mut t: Tape, move value: Matrix, job: u64, src: Tensor) -> Tensor {
+    t.append(move value, Op.Experts(job), src.id, src.id, 0)
 }

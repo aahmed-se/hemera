@@ -1,6 +1,6 @@
 namespace hemera
 
-// ABI 8. Paged inference uses caller-owned buffers. Code 46 carries a packed projection. Decoder flags above dropout bits select precision and attention. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
+// ABI 9. Code 47 dispatches packed expert rows. Paged inference uses caller-owned buffers. Code 46 carries a packed projection. Decoder flags above dropout bits select precision and attention. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
 // Code 31 is FP16-input matmul. Leaves are (0, rank, dims...), reshapes (18, src, rank, dims...).
 // Windows carry kernel, stride and padding, swaps carry two axes. Other
 // instructions are (op, src, rhs_or_axis). References index previous
@@ -56,8 +56,15 @@ priv fn status(err: Error) -> i32 {
 }
 
 priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut result: [f32], mut grads: [f32],
-        blocked_attention: bool = false)
-    needs { Compute } fails { Error } {
+        blocked_attention: bool = false) needs { Compute } fails { Error } {
+    provide { NoExchange } {
+        evaluate_plan(program, weights, data, seed, mut result, mut grads, blocked_attention)?
+    }
+}
+
+priv fn evaluate_plan(program: [u64], weights: [u64], data: [f32], seed: [f32], mut result: [f32],
+        mut grads: [f32], blocked_attention: bool)
+    needs { Compute, ExpertExchange } fails { Error } {
     if program.len() == 0 { fail Error.InvalidProgram }
     if grads.len() != 0 && grads.len() != data.len() { fail Error.Shape }
     if seed.len() != 0 && (seed.len() != result.len() || grads.len() == 0) { fail Error.Shape }
@@ -107,6 +114,11 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
                 let decoded = decode_graph(mut tape, tensors, tensors[a], program[pc..pc + words], b, code == 35, code == 38)?
                 tensors.push(decoded)
                 pc += words
+            } else if code == 47 {
+                // [47, input, top-k IDs, number of experts, evaluation-local job]
+                if b >= tensors.len() || program.len() - pc < 2 { fail Error.InvalidProgram }
+                tensors.push(tape.dispatch_experts(tensors[a], tensors[b], program[pc], program[pc + 1])?)
+                pc += 2
             } else if code == 46 {
                 let (w, words) = unpack_program(b, program[pc..program.len()])?
                 tensors.push(packed_record(mut tape, tensors[a], move w)?)
@@ -217,7 +229,7 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 8 }
+pub fn abi_version() -> i32 { 9 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }

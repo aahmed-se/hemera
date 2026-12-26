@@ -1,0 +1,47 @@
+namespace hemera
+
+test "stable packing includes idle experts and sums every returned input gradient" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.tensor(2, 1, [4.0f32, 9.0f32])?
+        let ids = t.tensor(2, 2, [2.0f32, 0.0f32, 1.0f32, 2.0f32])?
+        let (packed, inverse, counts) = pack_experts(mut t, x, ids, 4)?
+        assert same(counts, [1, 1, 2, 0])
+        assert t.values(packed)?[0] == 4.0f32 && t.values(packed)?[1] == 9.0f32
+        assert t.values(packed)?[2] == 4.0f32 && t.values(packed)?[3] == 9.0f32
+        let result = t.gather(packed, inverse)?
+        assert t.values(result)?[1] == 4.0f32 && t.values(result)?[2] == 9.0f32
+        let loss = t.sum(result)?
+        t.backward(loss)?
+        assert t.grad(x)?[0] == 2.0f32 && t.grad(x)?[1] == 2.0f32
+    }
+}
+
+test "the ordinary ABI cannot dispatch experts" {
+    let out = Vec.filled(1, 0.0f32)
+    let grad = Vec.filled(2, 0.0f32)
+    assert run_graph(0, [0,2,1,1, 0,2,1,1, 47,0,1,1,0], [5.0f32, 0.0f32], [],
+                     mut out.view_of_mut(), mut grad.view_of_mut()) == 7
+}
+
+priv layer DoubleRows: ExpertExchange {
+    fn run(job: u64, reverse: bool, counts: [u64], input: [f32]) -> Vec<f32> fails { Error } {
+        if job != 17 || (reverse && counts.len() != 0) ||
+                (!reverse && !same(counts, [1, 1, 2])) { fail Error.Shape }
+        let values: Vec<f32> = []
+        for x in input { values.push(x * 2.0f32) }
+        move values
+    }
+}
+
+test "native exchange restores choices and scatters a nonuniform adjoint" {
+    provide { Reference, DoubleRows } {
+        let t = Tape.new()
+        let x = t.tensor(2, 1, [4.0f32, 9.0f32])?
+        let ids = t.tensor(2, 2, [2.0f32, 0.0f32, 1.0f32, 2.0f32])?
+        let out = t.dispatch_experts(x, ids, 3, 17)?
+        assert t.values(out)?[0] == 8.0f32 && t.values(out)?[2] == 18.0f32
+        t.backward_experts(out, [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+        assert t.grad(x)?[0] == 6.0f32 && t.grad(x)?[1] == 14.0f32
+    }
+}

@@ -28,6 +28,7 @@ _DECODER, _GREEDY = 34, 35
 _SLICE, _ROUND, _CHECKPOINT_DECODER = 36, 37, 38
 _GROUPED, _TOPK, _HISTOGRAM, _ROUTED = 40, 41, 42, 43
 _QUANTIZED_LINEAR = 46
+_EXPERT_PARALLEL = 47
 
 
 def available_backends():
@@ -229,6 +230,7 @@ def _run(root, backward=False, seed=None, only=None):
     # Iterative postorder keeps shared nodes unique, even for x * x.
     plan, inputs, indices, leaves = array("Q"), array("f"), {}, []
     residents = []
+    jobs = []
     # A lazy expression can be evaluated again for backward. External buffer
     # exporters cannot signal writes, so retain the values used by its forward.
     borrowed = {} if root.track and not backward else None
@@ -240,7 +242,10 @@ def _run(root, backward=False, seed=None, only=None):
             continue
         # Linear and the tied vocabulary head use x @ weight.T. Keep each
         # immutable weight version in its original orientation across microbatches.
-        parents = node.parents
+        if node.op == _EXPERT_PARALLEL and gpu:
+            raise DeviceError("ExpertParallel requires a CPU coordinator backend")
+        # Expert weights stay on their owner and are versioned with the graph.
+        parents = node.parents[:2] if node.op == _EXPERT_PARALLEL else node.parents
         projected = ((gpu or node.op == _MM) and node.op in (_MM, _MM16) and len(parents[0].shape) >= 2 and
                      parents[1].op == _T and len(parents[1].shape) == 2 and
                      not parents[1].parents[0].op and parents[1].parents[0].track and
@@ -276,6 +281,10 @@ def _run(root, backward=False, seed=None, only=None):
             elif node.op == _GROUPED:
                 plan.extend((_GROUPED, src, len(parents) - 1, node.axis[0],
                              *(indices[p] for p in parents[1:]), *node.axis[1:]))
+            elif node.op == _EXPERT_PARALLEL:
+                binding, precision = node.axis
+                plan.extend((_EXPERT_PARALLEL, src, indices[parents[1]], len(node.parents[2:]) // 3, len(jobs)))
+                jobs.append(binding.job(node.parents[2:], precision, backward))
             elif node.op == _ROUTED:
                 plan.extend((_ROUTED, src, len(parents) - 2, node.axis, *(indices[p] for p in parents[1:])))
             elif node.op == _HISTOGRAM:
@@ -312,7 +321,7 @@ def _run(root, backward=False, seed=None, only=None):
     if trace:
         from collections import Counter
         codes = {v: k[1:].lower() for k, v in globals().items()
-                 if k.startswith("_") and type(v) is int and 0 < v <= 46}
+                 if k.startswith("_") and type(v) is int and 0 < v <= _EXPERT_PARALLEL}
         ops = Counter(codes.get(node.op, str(node.op)) for node in indices if node.op)
         fields = dict(backend=get_backend(), nodes=len(indices), ops=dict(ops), input_bytes=len(inputs)*4)
         if packed := sum(n.axis.nbytes for n in indices if n.op == _QUANTIZED_LINEAR):
@@ -321,14 +330,16 @@ def _run(root, backward=False, seed=None, only=None):
             fields["output_shape"] = root.shape
         with trace.span("forward + backward" if backward else "forward", "native", **fields):
             out, grads = native.evaluate(plan, inputs, math.prod(root.shape), backward, get_backend(), seed,
-                                         residents, workspace=workspace)
+                                         residents, workspace=workspace, experts=jobs)
     else:
         out, grads = native.evaluate(plan, inputs, math.prod(root.shape), backward, get_backend(), seed,
-                                     residents, workspace=workspace)
+                                     residents, workspace=workspace, experts=jobs)
     if not backward:
         if borrowed:
             root.saved = borrowed
         return out
+    for job in jobs:
+        job.commit(only)
     # A microbatch often updates many small parameters. The packed inputs
     # have served their purpose after the synchronous call. Reuse their space
     # for the previous gradients and make a single trip across the ABI.

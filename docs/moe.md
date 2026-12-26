@@ -1,10 +1,10 @@
-# Mixture of Experts in Hemera 0.33
+# Mixture of Experts in Hemera 0.34
 
 The mini-MoE decoder routes each token to two of four SwiGLU experts in each block. Its total weight count is 47% larger than the dense mini-GPT while its active weight count per token is within 1%. Dense mini-GPT still trains faster on the reference CPU in this experiment.
 
 ## Train and resume
 
-Use the matching Python 3.15+ wheel or run `make inplace` in the source checkout. Version 0.33 uses native ABI 8.
+Use the matching Python 3.15+ wheel or run `make inplace` in the source checkout. Version 0.34 uses native ABI 9.
 
 ```sh
 python3.15 -m mini_gpt.pretrain --preset moe --plan-only --optimizer muon
@@ -67,7 +67,7 @@ y.square().mean().backward()
 
 The six input rows stay in order. The first two use matrix 0 and the last four use matrix 2. Supply `transpose_right=True` for linear-layer weights stored as `[out, in]`. Row counts must cover the input exactly. The backward pass accumulates repeated weight references.
 
-The Blood kernel packs rows once per routing decision, performs the three grouped projections and restores token order. CPU evaluation uses exact row spans. Metal and WebGPU batch groups of similar sizes, padding within powers-of-two ranges and trimming the results. The batched operands stay below Hemera’s tensor element limit. With [mixed precision](precision.md), expert projections round their inputs to FP16 or BF16. The router, output buffers and gradients use FP32. The GPU paths use the host-managed tape with transfers for matrix products. Fully device-resident sparse routing and multi-device expert sharding remain future work.
+The Blood kernel packs rows once per routing decision, performs the three grouped projections and restores token order. CPU evaluation uses exact row spans. Metal and WebGPU batch groups of similar sizes, padding within powers-of-two ranges and trimming the results. The batched operands stay below Hemera’s tensor element limit. With [mixed precision](precision.md), expert projections round their inputs to FP16 or BF16. The router, output buffers and gradients use FP32. The GPU paths use the host-managed tape with transfers for matrix products. For [expert parallelism](experts.md), use a CPU router and assign each routed expert to one local device. Fully device-resident routing remains future work.
 
 In Blood, use `Tape.grouped_linear` with consecutive row counts, or `Tape.moe` for a complete layer. Supply `[tokens, width]` activations, `[experts, width]` router weights and a gate, up and down weight triple per expert. `MoEResult` contains the output, IDs, gates, counts, balance, z-loss and weighted auxiliary loss. Run `blood run hemera.moe_demo.main --release` in the checkout. Native `Tape.tiled()` selects the CPU path.
 

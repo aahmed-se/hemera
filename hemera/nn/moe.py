@@ -5,7 +5,7 @@ from collections.abc import Sequence
 
 from ..dtypes import float32
 from ..shapes import ShapeError
-from ..tensor import (Tensor, _record, _GROUPED, _HISTOGRAM, _ROUTED, _TOPK, _op, _shape, _mixed,
+from ..tensor import (Tensor, _record, _EXPERT_PARALLEL, _GROUPED, _HISTOGRAM, _ROUTED, _TOPK, _op, _shape, _mixed,
                       autocast, ones, tensor)
 from .modules import Linear, Module
 
@@ -127,7 +127,12 @@ class MoE(Module):
             z = (log_z.square() * active).sum() / total
             aux = balance * cfg.balance_loss + z * cfg.router_z_loss
         params = [p.weight for e in self.experts for p in (e.gate, e.up, e.down)]
-        routed = _op(_ROUTED, (rows, k, self.width), flat, ids, *params, axis=_precision())
+        binding = getattr(self, "_expert_parallel", None)
+        if binding is None:
+            routed = _op(_ROUTED, (rows, k, self.width), flat, ids, *params, axis=_precision())
+        else:
+            routed = _op(_EXPERT_PARALLEL, (rows, k, self.width), flat, ids, *params,
+                         axis=(binding, _precision()))
         output = (routed * gates.reshape(rows, k, 1)).sum(1)
         for shared in self.shared:
             output = output + shared(flat)

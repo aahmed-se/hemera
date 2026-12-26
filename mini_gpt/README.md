@@ -26,7 +26,7 @@ The [adapter guide](../docs/adapters.md) explains how to use custom text, select
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.33 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.34 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2
@@ -44,6 +44,8 @@ For [mixed precision and online attention](../docs/precision.md), use `--precisi
 Use `--preset 10m --backend parallel --checkpoint-blocks` for a larger model on the Blood CPU backend. Add `--plan-only` to [check its memory budget](../docs/planning.md) without creating a run. With `--pack`, each sequence can span multiple lines. Omit that flag for document isolation.
 
 ## Train a mixture of experts
+
+For [expert parallelism](../docs/experts.md) use `python3.15 -m mini_gpt.pretrain --preset moe --expert-devices cpu cpu --out runs/experts --steps 5`. Choose `--expert-devices nvidia:0 nvidia:1` on a machine with two NVIDIA Vulkan adapters and the WebGPU extra. Repeat the selector on resume to keep the placement. Compare gradients and time with `python3.15 -m mini_gpt.compare_experts`.
 
 Run `python3 -m mini_gpt.pretrain --preset moe --steps 20 --pack --out runs/moe`. Use `python3 -m mini_gpt.compare_moe` for a paired comparison with the dense decoder. The [MoE guide](../docs/moe.md) covers routing, grouped products, checkpoints and diagnostics.
 

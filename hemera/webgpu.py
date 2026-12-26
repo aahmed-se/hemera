@@ -82,6 +82,7 @@ def _get_engine(backend, device):
 
 class _Engine:
     def __init__(self, adapter):
+        self.lock = RLock()
         self.pid = os.getpid()
         self.placement = _placement(adapter)
         self.device = adapter.request_device_sync()
@@ -144,7 +145,7 @@ def _evaluate(backend, program, residents, buffers):
             width = 2 if half else 4
             if count != plan[0] * plan[1] * plan[4]:
                 raise ValueError("Invalid WebGPU output length")
-            with _lock:
+            with engine.lock:
                 a = engine.upload(ct.memoryview_at(left, nl * width, readonly=True))
                 if plan[5]:
                     resident = residents[plan[5] - 1]
@@ -203,11 +204,11 @@ class GPUTensor[*Dims](DeviceTensor[*Dims]):
         return self._buffer
 
     def close(self):
-        with _lock:
+        with self._engine.lock:
             self._buffer = None
 
     def cpu(self) -> Tensor[*Dims]:
-        with _lock:
+        with self._engine.lock:
             buffer = self._live()
             raw = self._engine.device.queue.read_buffer(buffer).tobytes()
         values = (array("f", (v for v, in struct.iter_unpack("e", raw[:self.nbytes])))
@@ -216,20 +217,20 @@ class GPUTensor[*Dims](DeviceTensor[*Dims]):
 
     def _overwrite(self, values):
         data = _native.pack_half(values) if self._half else values
-        with _lock:
+        with self._engine.lock:
             queue = self._engine.device.queue
             queue.write_buffer(self._live(), 0, memoryview(data).cast("B"))
             queue.submit([])
 
     def _synchronize(self):
         # Capture the fence under the submission lock but wait outside it.
-        with _lock:
+        with self._engine.lock:
             pending = self._engine.device.queue.on_submitted_work_done_async()
         pending.sync_wait()
 
     def _dispatch(self, other, shape, flags, dest, alpha, beta):
         plan = _native.resident_plan(self.shape, other.shape, flags)
-        with _lock:
+        with self._engine.lock:
             result = self._engine.product(plan, self._live(), other._live(),
                                           None if dest is None else dest._live(), alpha, beta)
             return dest if dest is not None else GPUTensor._owned(self._engine, result, shape, False)
@@ -251,13 +252,13 @@ def tensor(data, *, backend="webgpu", device=0, dtype="float32") -> GPUTensor:
         raise ValueError("Use detach() before manual GPU execution")
     engine = _get_engine(backend, device)
     values = x._read()
-    with _lock:
+    with engine.lock:
         return _upload(engine, x.shape, values, dtype == "float16")
 
 
 def _weight_buffer(node, half):
     engine = _get_engine(get_backend(), _index.get())
-    with _lock:
+    with engine.lock:
         obj = node.resident
         if (not isinstance(obj, GPUTensor) or obj._engine is not engine or obj.closed
                 or obj._half != half or obj.shape != node.shape):

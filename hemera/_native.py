@@ -26,6 +26,7 @@ for _key, _signature in {
     "hm_decoder_memory": _us * 2,
     "hm_resident_plan": _us * 2 + [_i, ct.POINTER(ct.c_uint32), _n],
     "hm_abi": [], "hm_has_metal": [], "hm_has_accelerate": [], "hm_run": [_i] + _us + _fs * 4,
+    "hm_run_experts": [_i, _u] + _us + _fs * 4,
     "hm_run_webgpu": [_u] + _us * 2 + _fs * 4,
     "hm_pack16": [_i] + _fs + _halves,
     "hm_unpack16": [_i] + _halves + _fs,
@@ -80,7 +81,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 8:
+if _call(_lib.hm_abi) != 9:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -170,11 +171,52 @@ def dequantize(rows, cols, program):
     return values
 
 
-def evaluate(program, inputs, count, backward, backend, seed=None, residents=(), *, workspace=None):
+_Exchange = ct.CFUNCTYPE(_i, _u, _i, *([ct.c_void_p, _n] * 3))
+
+
+def _run_experts(backend, jobs, program, buffers):
+    from contextlib import ExitStack
+    failure = []
+
+    def exchange(index, reverse, counts, nc, src, n, dest, m):
+        try:
+            if n != m or reverse not in (0, 1):
+                raise ValueError("Invalid expert exchange")
+            rows = tuple(array("Q", ct.string_at(counts, nc * 8))) if nc else ()
+            # No borrowed pointer escapes the callback, even on a worker error.
+            data = array("f")
+            data.frombytes(ct.memoryview_at(src, n * 4, readonly=True))
+            out = jobs[index].exchange(bool(reverse), rows, data)
+            if out.typecode != "f" or len(out) != n:
+                raise ValueError("Invalid expert result")
+            ct.memmove(dest, out.buffer_info()[0], n * 4)
+            return 0
+        except BaseException as exc:
+            failure.append(exc)
+            return 1
+
+    callback = _Exchange(exchange)
+    mode = {"reference": 0, "accelerate": 1, "parallel": 3}[backend]
+    # Serialize evaluations sharing a parameter cache, including their reverse passes.
+    with ExitStack() as stack:
+        for group in sorted({job.group for job in jobs}, key=id):
+            stack.enter_context(group._lock)
+            group._check()
+        code = _call(_lib.hm_run_experts, mode, ct.cast(callback, ct.c_void_p).value,
+                     *_slice(program), *buffers)
+    if failure:
+        raise failure[0]
+    if code:
+        raise ValueError(_ERRORS.get(code, f"Blood error {code}"))
+
+
+def evaluate(program, inputs, count, backward, backend, seed=None, residents=(), *, workspace=None, experts=()):
     out = zeros(count)
     grad = workspace if workspace is not None else zeros(len(inputs) if backward else 0)
     buffers = (*_slice(inputs), *_slice(seed if seed is not None else zeros(0)), *_slice(out), *_slice(grad))
-    if backend in ("webgpu", "nvidia", "vulkan"):
+    if experts:
+        _run_experts(backend, experts, program, buffers)
+    elif backend in ("webgpu", "nvidia", "vulkan"):
         from .webgpu import _evaluate
         _evaluate(backend, program, residents, buffers)
     elif residents:

@@ -128,9 +128,9 @@ def dispatch(device, op, rows, cols, inputs, params, out):
         if out.data is None:
             out.data = MetalTensor._owned(handle, out.shape, False)
     else:
-        from .webgpu import _get_engine, _lock, GPUTensor
+        from .webgpu import _get_engine, GPUTensor
         engine = _get_engine(device.backend, device.adapter_index)
-        with _lock:
+        with engine.lock:
             buf = (out.data._live() if out.data is not None else
                    engine.device.create_buffer(size=prod(out.shape) * 4, usage=engine.usage.STORAGE |
                                                engine.usage.COPY_SRC | engine.usage.COPY_DST))

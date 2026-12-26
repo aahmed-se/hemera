@@ -1,5 +1,6 @@
 """Cache training tokens once and resume AdamW or hybrid Muon at an update boundary."""
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
@@ -45,6 +46,21 @@ def documents(text, arrow, column):
 
 
 def preflight(args, cfg, batch_size, accumulation, checkpoint_blocks, optimizer, precision):
+    if args.expert_devices:
+        from hemera.experts import _devices
+        if cfg.moe is None:
+            raise ValueError("--expert-devices requires an MoE model")
+        if (args.devices or args.transport != "local" or args.shard_optimizer
+                or args.backend not in ("cpu", "reference", "accelerate", "parallel")):
+            raise ValueError("Expert parallelism requires one local CPU coordinator without data parallelism")
+        targets = _devices(args.expert_devices, offline=args.plan_only)
+        if len(targets) > cfg.moe.experts:
+            raise ValueError("Every expert worker needs at least one expert per layer")
+        for w, device in enumerate(targets):
+            ids = list(range(w, cfg.moe.experts, len(targets)))
+            size = len(ids) * cfg.layers * 3 * cfg.width * cfg.hidden * 4
+            print(f"Worker {w} on {device}   Experts {ids} per layer   Up to {size:,} bytes of FP32 weights")
+        print("Host estimate excludes worker streams, cached weights and staging buffers")
     budget = None if args.memory_mib is None else args.memory_mib * 2**20
     targets = args.devices or [args.backend]
     hardware = [hm.Hardware(d, host_bytes=budget, host_reserve_bytes=args.reserve_mib * 2**20) for d in targets]
@@ -203,6 +219,28 @@ def _train_rank(group, args, plan, rank):
     if cfg.moe is not None and rank == 0:
         print(f"Top-{cfg.moe.top_k} of {cfg.moe.experts} routed experts, {cfg.moe.shared_experts} shared, "
               f"{trainer.memory_plan().active_parameter_count:,} active parameters per token")
+    placement = hm.ExpertParallel(model, args.expert_devices) if args.expert_devices else nullcontext()
+    with placement as experts:
+        _updates(args, trainer, optimizer, checkpoint, rank)
+    if experts:
+        for stats in experts.stats:
+            print(f"Layer {stats.layer} worker {stats.worker}   Training rows {stats.rows:,}   "
+                  f"Backward rows {stats.backward_rows:,}   Activation bytes {stats.activation_bytes:,}   "
+                  f"Weight bytes {stats.weight_bytes:,}   Gradient bytes {stats.gradient_bytes:,}")
+    if rank:
+        return
+    if cfg.moe is not None:
+        model.eval()
+        with hm.no_grad():
+            x, y = next(iter(dataset.iter_from(0, 0)))
+            _, routes = model.forward_with_routing(x, targets=y)
+            for i, route in enumerate(routes):
+                print(f"Layer {i} expert assignments on first batch {list(map(int, route.counts._read()))}")
+    hm.save_safetensors(dict(model.named_parameters()), root / "model.safetensors",
+                        metadata={"tokenizer": "tokenizer.json", "vocab_size": str(cfg.vocab_size)})
+
+
+def _updates(args, trainer, optimizer, checkpoint, rank):
     remaining = args.steps
     while remaining:
         chunk = min(remaining, args.save_every)
@@ -218,17 +256,6 @@ def _train_rank(group, args, plan, rank):
             rates += f"   Loss scale {trainer.scaler.scale:g}   Retries {trainer.scaler.overflows}"
         print(f"Update {trainer.step}   Targets {trainer.tokens:,}   {rates}   "
               f"Mean update loss {sum(losses) / chunk:.5f}", flush=True)
-    if rank:
-        return
-    if cfg.moe is not None:
-        model.eval()
-        with hm.no_grad():
-            x, y = next(iter(dataset.iter_from(0, 0)))
-            _, routes = model.forward_with_routing(x, targets=y)
-            for i, route in enumerate(routes):
-                print(f"Layer {i} expert assignments on first batch {list(map(int, route.counts._read()))}")
-    hm.save_safetensors(dict(model.named_parameters()), root / "model.safetensors",
-                        metadata={"tokenizer": "tokenizer.json", "vocab_size": str(cfg.vocab_size)})
 
 
 def main(argv=None):
@@ -243,6 +270,7 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--backend", dest="backend_override", help="CPU backend or GPU selector")
     p.add_argument("--world-size", type=int, help="Total workers. Local launches use consecutive WebGPU indices")
+    p.add_argument("--expert-devices", nargs="+", help="Place routed experts on local streams for this invocation, e.g. nvidia:0 nvidia:1")
     p.add_argument("--devices", nargs="+", help="Backend per rank, e.g. cpu metal or nvidia:0 nvidia:1")
     p.add_argument("--shard-optimizer", action="store_true", help="Assign optimizer slots to one rank per tensor")
     p.add_argument("--timeout", type=float, default=120., help="Collective socket timeout in seconds")
@@ -290,6 +318,9 @@ def main(argv=None):
     if args.profile_warmup < 0 or args.profile_max_events < 1 or (
             args.profile_steps is not None and args.profile_steps <= 0):
         p.error("Invalid profiling window or event limit")
+    if args.expert_devices and (args.transport != "local" or args.devices or args.world_size is not None
+                                or args.shard_optimizer):
+        p.error("Use --expert-devices separately from data parallel and network options")
     if args.transport == "local" and any(v is not None for v in (
             args.rank, args.master_addr, args.master_port, args.local_addr, args.job_id)):
         p.error("Network options require --transport tcp or rdma")

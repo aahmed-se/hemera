@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.34 (development) | [Local expert parallelism](docs/experts.md) with host-staged dispatch and reverse, per-device streams, versioned weight caches, placement-independent checkpoints and per-worker profiling |
 | 0.33 (development) | [Paged KV caching and continuous batching](docs/inference.md) with chunked prefill, cancellation, per-request sampling, packed weights and inference profiles |
 | 0.32 (development) | [LoRA and QLoRA](docs/adapters.md) with frozen dense decoders, adapter-only SafeTensors, exact trainer resume, FP32 merge and mini-GPT fine-tuning |
 | 0.31 (development) | [Weight quantization](docs/adapters.md) with INT8, INT4, NF4, direct packed CPU forward and backward, and standalone compressed decoders |

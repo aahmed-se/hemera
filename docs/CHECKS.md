@@ -1,11 +1,12 @@
-# Hemera 0.33 development checks
+# Hemera 0.34 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 
 | Check | Result |
 |---|---|
-| Source | 54 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
-| Python | 242 passed with Metal and WebGPU available. The optional live RDMA test requires an endpoint. |
+| Source | 57 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
+| Python | 253 passed with Metal and WebGPU available. Two tests skipped for a second GPU and live RDMA. |
+| [Expert parallelism](experts.md) | 69 comparisons per placement against PyTorch 2.16.0 on CPU + CPU, CPU + Metal and CPU + WebGPU. Maximum absolute error 5.51e-7. BF16 hybrid Muon resumed byte for byte on two CPU workers. |
 | Paged inference | 942 randomized next-token logit rows matched full-context CPU decoding across 32 dense and quantized configurations. [Mini-GPT inference](inference.md) returned identical token IDs on all three paths in 15 timed repetitions per format. |
 | Adapter parity | 20 comparisons per CPU backend against a separate PyTorch 2.16.0 process. Maximum absolute error across the reference, parallel and Accelerate runs was 3.81e-6. |
 | Mini-GPT | All 12 [adapter runs](adapters.md) improved loss over their initial frozen bases on 7,042 validation targets. The seed-7 NF4 run reproduced the same base, adapter, trainer state and merged weights after a split run. |

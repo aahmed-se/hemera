@@ -1,0 +1,41 @@
+namespace hemera
+
+// One synchronous exchange per layer per direction. The function pointer
+// comes only from the separate ABI argument, never from graph instructions.
+// Input, result, and row counts are borrowed only until the callback returns.
+priv extern service ExpertDispatch {
+    @indirect
+    priv fn exchange(fp: u64, job: u64, reverse: i32, counts: [u64], input: [f32], mut output: [f32]) -> i32;
+}
+
+priv layer HostExchange(callback: u64): ExpertExchange needs { ExpertDispatch } {
+    fn run(job: u64, reverse: bool, counts: [u64], input: [f32]) -> Vec<f32> fails { Error } {
+        let out = Vec.filled(input.len(), 0.0f32)
+        let direction = if reverse { 1i32 } else { 0i32 }
+        let result = ExpertDispatch.exchange(callback, job, direction, counts, input, mut out.view_of_mut())
+        if result != 0 { fail Error.BackendUnavailable }
+        move out
+    }
+}
+
+@export("hm_run_experts")
+pub fn run_experts(mode: i32, callback: u64, program: [u64], data: [f32], seed: [f32],
+        mut result: [f32], mut grads: [f32]) -> i32 {
+    if callback == 0 { return 6 }
+    provide { std.Unsafe } {
+        provide { ExpertDispatch, HostExchange(callback) } {
+            try {
+                if mode == 0 {
+                    provide { Reference } { evaluate_plan(program, [], data, seed, mut result, mut grads, true)? }
+                } else if mode == 3 {
+                    provide { std.tasks.PoolTasks, Parallel } {
+                        evaluate_plan(program, [], data, seed, mut result, mut grads, true)?
+                    }
+                } else if mode == 1 && std.os.macos() {
+                    provide { Apple, Accelerate } { evaluate_plan(program, [], data, seed, mut result, mut grads, true)? }
+                } else { return 6 }
+                0
+            } catch { err => status(err) }
+        }
+    }
+}
