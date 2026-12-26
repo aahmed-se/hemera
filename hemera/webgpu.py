@@ -1,5 +1,6 @@
 """Optional WebGPU matrix backend. NVIDIA selection requires Vulkan."""
 from array import array
+from contextlib import contextmanager
 from contextvars import ContextVar
 import ctypes as ct
 from functools import lru_cache
@@ -15,6 +16,7 @@ from .devices import Device, DeviceTensor, _WEBGPU
 from .tensor import Tensor, _as_tensor, _leaf, get_backend
 
 _index = ContextVar("hemera_gpu_index", default=0)
+_encoding: ContextVar[tuple | None] = ContextVar("hemera_command_encoder", default=None)
 _lock = RLock()
 _NAMES = _WEBGPU
 _discovery_error = None
@@ -115,18 +117,35 @@ class _Engine:
         self.dispatch(self.pipeline, (header, left, right, dest), width, height)
         return dest
 
+    @contextmanager
+    def compute_batch(self):
+        """Record consecutive compute passes into one queue submission and fence."""
+        with self.lock:
+            encoder = self.device.create_command_encoder()
+            with _encoding.set((self, encoder)):
+                yield
+            self.device.queue.submit([encoder.finish()])
+            pending = self.device.queue.on_submitted_work_done_async()
+        pending.sync_wait()
+
     def dispatch(self, pipeline, buffers, width, height):
         bindings = self.device.create_bind_group(
             layout=pipeline.get_bind_group_layout(0),
             entries=[{"binding": i, "resource": {"buffer": buf}}
                      for i, buf in enumerate(buffers)])
-        encoder = self.device.create_command_encoder()
+        active = _encoding.get()
+        if active is not None and active[0] is self:
+            encoder = active[1]
+        else:
+            active = None
+            encoder = self.device.create_command_encoder()
         compute = encoder.begin_compute_pass()
         compute.set_pipeline(pipeline)
         compute.set_bind_group(0, bindings)
         compute.dispatch_workgroups(width, height, 1)
         compute.end()
-        self.device.queue.submit([encoder.finish()])
+        if active is None:
+            self.device.queue.submit([encoder.finish()])
 
 
 # The Blood layer passes four slices. Keep this callback and all buffers

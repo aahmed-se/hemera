@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.48 (development) | [Resident decoder training](docs/resident-training.md) with batched grouped-query attention, bounded query tiles, grouped WebGPU commands, host-compatible optimizer checkpoints and transfer counters. |
 | 0.47 (development) | [Speculative decoding](docs/speculative.md) with a smaller model or prompt lookup, batched verification, adaptive width, seeded sampling, stream cleanup and profile counters. |
 | 0.46 (development) | [Compressed KV pages and sliding attention](docs/inference-memory.md) on CPU and WebGPU, absolute rotary positions, rollback during eviction and CPU placement of KV with its layer. |
 | 0.45 (development) | [Inference memory planning](docs/inference-memory.md), bounded mapped uploads, scratch reuse, CPU layer offload, streaming text and Qwen3 1.7B and 4B checks. |

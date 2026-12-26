@@ -11,6 +11,7 @@ from .safetensors import load_safetensors, save_safetensors
 from . import dtypes as dt
 from .optim import Adam, AdamW, Muon, MuonWithAdamW, SGD
 from .nn import AdapterLM, CausalLM
+from .resident import ResidentLM
 from .tensor import Tensor, _shape, _leaf, _rng
 
 
@@ -118,20 +119,27 @@ def _optimizer_record(model, optimizer, *, store=lambda values: values.tolist())
     return dict(kind=type(optimizer).__name__, options=options, slots=slots, names=_names(model, optimizer))
 
 
-def save_checkpoint(path, model, optimizer=None, *, epoch=0):
-    """Store weights, optional optimizer state and the next epoch number."""
+def save_checkpoint(path, model, optimizer=None, *, epoch=0, metadata=None):
+    """Store weights, optional optimizer state, next epoch and JSON run metadata."""
     if Path(path).suffix.lower() == ".safetensors":
         raise ValueError("Use save() for Safetensors weights. Training checkpoints require JSON")
     if type(epoch) is not int or epoch < 0:
         raise ValueError("Expected a nonnegative integer epoch")
     record = {"version": 1, "tensors": _records(model.state_dict()), "epoch": epoch}
-    if isinstance(model, CausalLM):
+    if isinstance(model, (CausalLM, ResidentLM)):
         record["decoder_config"] = model.config.to_dict()
     if isinstance(model, AdapterLM):
         record["adapter"] = model.adapter_metadata()
+    if metadata is not None:
+        if not isinstance(metadata, dict):
+            raise TypeError("Checkpoint metadata must be a dictionary")
+        record["metadata"] = metadata
     record["rng_state"] = _rng.getstate()
     if optimizer is not None:
-        record["optimizer"] = _optimizer_record(model, optimizer)
+        if isinstance(model, ResidentLM):
+            record["optimizer"] = _optimizer_record(model, optimizer, store=lambda slot: slot.cpu()._read().tolist())
+        else:
+            record["optimizer"] = _optimizer_record(model, optimizer)
     _write(path, record)
 
 
@@ -170,19 +178,28 @@ def _restore_optimizer(record, model, optimizer, *, read=_floats):
             second = read(slot[1], n)
             if any(v < 0 for v in second):
                 raise ValueError("Negative Adam second moment")
-            fresh.moments[p] = [read(slot[0], n), second, slot[2]]
+            first = read(slot[0], n)
+            if isinstance(model, ResidentLM):
+                first = model.stream.upload(_leaf(p.shape, first))
+                second = model.stream.upload(_leaf(p.shape, second))
+            fresh.moments[p] = [first, second, slot[2]]
         elif isinstance(fresh, (SGD, Muon)):
-            fresh.velocity[p] = read(slot, n)
+            velocity = read(slot, n)
+            if isinstance(model, ResidentLM):
+                velocity = model.stream.upload(_leaf(p.shape, velocity))
+            fresh.velocity[p] = velocity
     return fresh
 
 
-def load_checkpoint(path, model, optimizer=None):
+def load_checkpoint(path, model, optimizer=None, *, expected_metadata=None):
     """Validate before mutating either object. Return the saved epoch."""
     if Path(path).suffix.lower() == ".safetensors":
         raise ValueError("Use load() for Safetensors weights. Training checkpoints require JSON")
     state, record = _read(path)
+    if expected_metadata is not None and record.get("metadata") != expected_metadata:
+        raise ValueError("Checkpoint metadata does not match the requested training run")
     if "decoder_config" in record and (
-            not isinstance(model, CausalLM) or model.config.to_dict() != record["decoder_config"]):
+            not isinstance(model, (CausalLM, ResidentLM)) or model.config.to_dict() != record["decoder_config"]):
         raise ValueError("Decoder configuration does not match the training checkpoint")
     if record.get("adapter") != (model.adapter_metadata() if isinstance(model, AdapterLM) else None):
         raise ValueError("Adapter configuration or base weights differ")

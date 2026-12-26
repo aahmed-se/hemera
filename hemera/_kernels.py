@@ -90,13 +90,15 @@ def _reference(op, rows, cols, x, p):
         case Op.ROPE:
             from .nn import rotary_embedding
             base = min(int(p[1]), 2**64-1)
+            # Grouped attention folds several heads into the row dimension.
+            lanes = x[0].reshape(rows // int(p[0]), int(p[0]), cols)
             if p[2] == 1:
-                return rotary_embedding(x[0], base)
+                return rotary_embedding(lanes, base)
             # Reflect odd lanes on both sides to apply the transpose rotation.
             sign = _leaf((cols,), array("f", [1., -1.]) * (cols // 2))
-            return rotary_embedding(x[0] * sign, base) * sign
+            return rotary_embedding(lanes * sign, base) * sign
         case Op.GATHER:
-            return x[0].gather_rows(x[1])
+            return x[0].reshape(int(p[0]), cols).gather_rows(x[1])
         case Op.SCATTER:
             out = array("f", [0.]) * (int(p[0]) * cols)
             values = x[0]._read()

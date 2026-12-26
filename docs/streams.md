@@ -1,4 +1,4 @@
-# Asynchronous execution in Hemera 0.47
+# Asynchronous execution in Hemera 0.48
 
 Use a stream when you can prepare the next input or process a previous result while a matrix product runs. This example reads two versions of the same output. Each read sees the value at its position in the queue.
 
@@ -61,3 +61,9 @@ The default `max_pending=32` limits unfinished operations. Submitting more waits
 In a Hemera source checkout, run `blood run hemera.overlap.main --release`. The [native example](../examples/native/overlap.blood) submits a matrix product, writes an unrelated buffer, then reads the result. The expected sum is 56.
 
 `MetalTensor.matmul_async(move x, move w)?` moves both inputs into a linear `PendingMetal` value. Call `PendingMetal.wait(move job)?` once to release the inputs and obtain the output. Release the output with `defer MetalTensor.release(move result)`. Large batches may wait between groups of 128 matrix products to bound temporary storage. Use the ordinary borrowing `matmul` method if you need to retain both inputs.
+
+## Group WebGPU compute passes
+
+For [resident training](resident-training.md), `hm.Stream("webgpu", webgpu_batch_size=16)` can record up to 16 consecutive compute operations into one command buffer. The compute worker starts as soon as it can, so a group may contain fewer passes. The default is one. This option has no effect on CPU or Metal.
+
+An upload or download seals the current group. Earlier external dependencies complete before the group is encoded. Passes inside it execute in order and share one completion fence. A failed group signals its waiting events and fails the stream. `stream.stats.webgpu_submissions` counts scheduled compute groups. `upload_bytes` and `download_bytes` count logical stream-buffer transfers, excluding driver traffic and command metadata.

@@ -143,6 +143,16 @@ def render(path, ranks, events, skew):
                          _size(t.get("sent_bytes")), _size(t.get("received_bytes")), _ms(t.get("receive_us"))))
         text.append(_table(["Rank","Step p50 ms","Step p95 ms","Peak RSS MiB","Sent MiB","Received MiB","Receive ms"], rows))
         text.append("</section><p>¹ Global tokens divided by timed update durations on the slowest rank. Receive time includes waiting and copying. Peak RSS covers the process lifetime.</p>")
+    resident = [s for r in ranks for s in r["steps"] if s.get("resident") and
+                {"device", "upload_bytes", "download_bytes", "microbatches"} <= s.keys()]
+    if resident:
+        text.append("<h2>Resident training</h2><section>")
+        text.append(_table(["Devices", "Microbatches", "Upload bytes", "Download bytes"],
+                           [(", ".join(sorted({s["device"] for s in resident})),
+                             sum(s["microbatches"] for s in resident),
+                             f'{sum(s["upload_bytes"] for s in resident):,}',
+                             f'{sum(s["download_bytes"] for s in resident):,}')]))
+        text.append("</section><p>Logical stream transfers during updates. Excludes setup, evaluation and checkpoints.</p>")
     text.append("<h2>Host timeline</h2><section>" + _timeline(events) + "</section>")
     text.append("<p>Hover over a bar for its duration. Each rank uses its own relative clock. The preview shows up to 1,000 spans per row. Open trace.json in Perfetto to inspect every retained event.</p>")
     text.append("<h2>Time by scope</h2><p>Nested scopes overlap. Their inclusive durations cannot be added together.</p>")

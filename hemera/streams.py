@@ -50,6 +50,10 @@ class StreamStats:
     reuses: int
     pooled_bytes: int
     downloads: int = 0
+    uploads: int = 0
+    upload_bytes: int = 0
+    download_bytes: int = 0
+    webgpu_submissions: int = 0
 
 
 @dataclass(eq=False, slots=True)
@@ -311,7 +315,13 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
 
 class Stream:
     """Host submission with independent upload, compute and download workers."""
-    def __init__(self, device: str, *, max_pending: int = 32, pool_bytes: int = 64 << 20):
+    def __init__(self, device: str, *, max_pending: int = 32, pool_bytes: int = 64 << 20,
+                 webgpu_batch_size: int = 1):
+        if type(webgpu_batch_size) is not int or webgpu_batch_size < 1:
+            raise ValueError("Expected a positive WebGPU command batch size")
+        self._batch_size = webgpu_batch_size
+        self._pending_group = None
+        self._webgpu_submissions = 0
         if type(max_pending) is not int or max_pending < 1 or type(pool_bytes) is not int or pool_bytes < 0:
             raise ValueError("Expected a positive max_pending and a nonnegative pool_bytes")
         self._device = Device(device).resolve()
@@ -327,6 +337,7 @@ class Stream:
         self._slots = set()
         self._pool = {}
         self._capacity, self._budget = max_pending, pool_bytes
+        self._uploads = self._upload_bytes = self._download_bytes = 0
         self._submitted = self._completed = self._peak = self._reuses = self._pooled = self._downloads = 0
 
     @property
@@ -342,7 +353,8 @@ class Stream:
         self._check_pid()
         with self._cv:
             return StreamStats(self._submitted, self._completed, self._peak, self._reuses,
-                               self._pooled, self._downloads)
+                               self._pooled, self._downloads, self._uploads,
+                               self._upload_bytes, self._download_bytes, self._webgpu_submissions)
 
     def _check_pid(self):
         if self._pid != os.getpid():
@@ -460,7 +472,19 @@ class Stream:
                 if lane == "download":
                     fields["bytes_read"] = args[0].nbytes
                 record = (trace, label, fields, perf_counter_ns())
-            self._workers[lane].submit(self._execute, ticket, deps, used, write, work, args, record)
+            job = ticket, deps, used, write, work, args, record
+            if lane == "compute" and self.device.backend == "webgpu":
+                if self._batch_size > 1:
+                    self._enqueue_group(job)
+                else:
+                    self._workers[lane].submit(self._execute, *job)
+                    self._webgpu_submissions += 1
+            else:
+                # A transfer can read a result or replace a buffer. Seal the
+                # previous compute group so every external dependency of a
+                # group is strictly older than its first command.
+                self._pending_group = None
+                self._workers[lane].submit(self._execute, *job)
             for s in used:
                 s.uses += 1
                 if s is write:
@@ -470,8 +494,71 @@ class Stream:
             self._submitted += 1
             if lane == "download":
                 self._downloads += 1
+                self._download_bytes += args[0].nbytes
+            elif lane == "upload":
+                assert write is not None
+                self._uploads += 1
+                self._upload_bytes += write.nbytes
             self._peak = max(self._peak, self._submitted - self._completed)
             return Event(ticket)
+
+    def _checkout(self, write):
+        with self._cv:
+            if write is not None and write.data is None:
+                key = (write.shape, write.dtype)
+                if cached := self._pool.get(key):
+                    write.data = cached.pop()
+                    if not cached:
+                        del self._pool[key]
+                    self._reuses += 1
+                    self._pooled -= write.nbytes
+
+    def _enqueue_group(self, job):
+        """Append only while the worker has not started recording this command buffer."""
+        ticket = job[0]
+        group = self._pending_group
+        if group is None or len(group[0]) >= self._batch_size:
+            group = self._pending_group = ([], set())
+            self._workers["compute"].submit(self._execute_group, group)
+            self._webgpu_submissions += 1
+        group[0].append(job)
+        group[1].add(ticket)
+
+    def _execute_group(self, group):
+        with self._cv:
+            if self._pending_group is group:
+                self._pending_group = None
+        jobs, internal = group
+        error = None
+        started = perf_counter_ns()
+        try:
+            from .webgpu import _get_engine
+            # Resolve all outside dependencies and pool leases before acquiring
+            # the engine lock. Passes within the encoder are ordered by WebGPU.
+            for _, deps, _, write, *_ in jobs:
+                for dependency in deps - internal:
+                    dependency.result()
+                self._checkout(write)
+            engine = _get_engine(self.device.backend, self.device.adapter_index)
+            with _backend.set("reference"), _mixed.set(False), no_grad(), engine.compute_batch():
+                for _, _, _, _, work, args, record in jobs:
+                    queued = perf_counter_ns() if record else 0
+                    work(*args)
+                    if record:
+                        trace, label, fields, submitted = record
+                        fields.update(lane="encode", queue_us=(queued-submitted)/1000)
+                        trace._complete(label, "stream", queued, perf_counter_ns(), fields)
+        except BaseException as exc:
+            error = exc
+        # Mark all outputs complete only after the shared device fence.
+        capture = next((job[-1] for job in jobs if job[-1]), None)
+        if capture:
+            fields = dict(device=str(self.device), lane="compute", commands=len(jobs))
+            if error is not None:
+                fields["error"] = type(error).__name__
+            capture[0]._complete("WebGPU batch", "stream", started, perf_counter_ns(), fields)
+        for ticket, _, used, *_ in jobs:
+            self._finish(ticket, used, None, error)
 
     def _execute(self, ticket, deps, used, write, work, args, record=None):
         error = result = None
@@ -481,15 +568,7 @@ class Stream:
                 dependency.result()
             if record:
                 ready = perf_counter_ns()
-            with self._cv:
-                if write is not None and write.data is None:
-                    key = (write.shape, write.dtype)
-                    if cached := self._pool.get(key):
-                        write.data = cached.pop()
-                        if not cached:
-                            del self._pool[key]
-                        self._reuses += 1
-                        self._pooled -= write.nbytes
+            self._checkout(write)
             with _backend.set("reference"), _mixed.set(False), no_grad():
                 result = work(*args)
                 if write is not None and isinstance(write.data, DeviceTensor):
@@ -502,6 +581,9 @@ class Stream:
             if error is not None:
                 fields["error"] = type(error).__name__
             trace._complete(label, "stream", ready, perf_counter_ns(), fields)
+        self._finish(ticket, used, result, error)
+
+    def _finish(self, ticket, used, result, error):
         with self._cv:
             if error is not None and self._failure is None:
                 self._failure = error

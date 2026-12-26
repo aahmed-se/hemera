@@ -5,7 +5,7 @@ from pathlib import Path
 import random
 
 from .dtypes import int32
-from .tensor import _shape, _leaf
+from .tensor import Tensor, _shape, _leaf
 
 
 class ByteTokenizer:
@@ -35,7 +35,7 @@ class ByteCorpus:
         if self.length <= context_length:
             raise ValueError("Need at least context_length + 1 bytes to make shifted targets")
 
-    def batch(self, step: int):
+    def batch(self, step: int) -> tuple[Tensor[int, int], Tensor[int, int]]:
         step = operator.index(step)
         if step < 0:
             raise ValueError("Step must be nonnegative")

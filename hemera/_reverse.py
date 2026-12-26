@@ -131,6 +131,9 @@ def _edges(y, g):
     match node.op:
         case Op.ROUND16:
             yield a, g
+        case "grouped_attention":
+            plan, = node.params
+            yield from plan.gradients(*node.parents, g)
         case "attention":
             from ._stream_attention import gradients
             yield from gradients(y, g)

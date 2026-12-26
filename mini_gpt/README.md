@@ -2,6 +2,10 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## Train across changing batches
+
+Run `python3.15 -m mini_gpt.train_resident --device cpu --steps 8 --checkpoint runs/resident.json`. Add `--resume` to train eight more updates. Choose `--device webgpu` or `--device metal` for GPU training. The [resident training guide](../docs/resident-training.md) covers grouped-query attention, memory transfers, checkpoint compatibility, profiling and weight export.
+
 ## Run a pretrained decoder
 
 Use `python3.15 -m mini_gpt.pretrained ./model.gguf --device auto --memory-budget 2GiB --offload auto --kv-dtype int8 --plan-only` to preview [inference memory](../docs/inference-memory.md). Omit `--plan-only` to generate text.
@@ -50,7 +54,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.47 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.48 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

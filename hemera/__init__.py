@@ -19,6 +19,7 @@ from .weights import MappedWeights
 from .parallel import ParallelLM, tensor_parallel
 from .inference import BatchStats, DecodeChunk, DecodeState, ContinuousBatcher, PagedKVCache, TokenEvent
 from .speculative import SpeculativeDecoder, SpeculativeStats
+from .resident import ResidentLM
 from .storage import profile_storage, clear_workspace
 from .dlpack import from_dlpack
 from .autograd import gradcheck
@@ -38,9 +39,9 @@ from .streams import Stream, StreamTensor, StreamStats, Event
 from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.47.0.dev0"
+__version__ = "0.48.0.dev0"
 int4, int8 = "int4", "int8"
-__all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "plan_pretrained", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel", "SpeculativeDecoder", "SpeculativeStats",
+__all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "plan_pretrained", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel", "SpeculativeDecoder", "SpeculativeStats", "ResidentLM",
            "compile", "GraphCompiler", "CompileStats", "CompiledFunction",
            "ExpertParallel", "ExpertStats", "BatchStats", "DecodeChunk", "DecodeState", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
            "quantize", "QuantizedWeight", "profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",

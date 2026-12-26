@@ -1,10 +1,79 @@
-# Resident training in Hemera 0.47
+# Resident training in Hemera 0.48
 
 A stream can hold FP32 weights, activations, gradients and optimizer buffers on one device for an entire training loop. Python records the graph and schedules its reverse pass. The tensor values stay on the selected device until you explicitly request a host copy.
 
 Use Python 3.15 or newer with the matching wheel. In a source checkout, run `make inplace` first.
 
-## Train a small causal decoder
+## Train a decoder on changing batches
+
+The [Mini-GPT training command](../mini_gpt/train_resident.py) uses the bundled training and validation files. The default model has 26,784 parameters, two layers, four query heads and two KV heads. Each step samples two new windows of 24 UTF-8 bytes, predicts the next byte at every position and updates the model with AdamW.
+
+```sh
+python3.15 -m mini_gpt.train_resident --device cpu --steps 8 --checkpoint runs/decoder.json
+python3.15 -m mini_gpt.train_resident --device cpu --steps 8 --checkpoint runs/decoder.json --resume --export runs/decoder.safetensors
+```
+
+The second command adds eight steps, continuing the corpus sampling sequence. You can switch the device to `webgpu`, `metal` or a supported Vulkan adapter such as `nvidia:0`. The WebGPU path requires the optional `wgpu` package. The checkpoints can move between CPU and GPU. Different backends can round floating-point operations differently.
+
+Use `--text` and `--validation` with your own files. The starter checks their SHA-256 digests, the decoder configuration, batch size, accumulation, seed, tile size, learning rate, precision and optimizer before resuming. Keep those settings the same. The JSON checkpoint stores model weights, optimizer state and the completed update count in the epoch field. SafeTensors exports contain only the named weights.
+
+### Run the Python API
+
+```python
+import hemera as hm
+
+config = hm.nn.DecoderConfig(width=32, hidden=64, heads=4, kv_heads=2,
+                             layers=2, context_length=24)
+hm.manual_seed(7)
+data = hm.ByteCorpus("mini_gpt/train.txt", context_length=24, batch_size=2, seed=7)
+with hm.Stream("webgpu", webgpu_batch_size=16) as stream:
+    model = hm.ResidentLM(hm.nn.CausalLM(config), stream)
+    optimizer = hm.optim.AdamW(model.parameters(), lr=0.003)
+    for step in range(8):
+        x, y = data.batch(step)
+        optimizer.zero_grad()
+        loss = model.loss(stream.tokens(x), stream.tokens(y))
+        loss.backward()
+        optimizer.step()
+    stream.synchronize()
+    assert stream.stats.download_bytes == 0
+    print(loss.cpu().item())  # Last training batch, before its update
+    hm.save_checkpoint("decoder.json", model, optimizer, epoch=8)
+```
+
+`ResidentLM` copies a standard dense `CausalLM` once. The source model remains independent. The caller owns the stream. Input IDs and labels have shape `[batch, time]`. Labels may contain `-100` to skip loss positions. Calling `model(ids)` returns logits of shape `[batch, time, vocabulary]`. The model supports tied or independent output weights. Parameters, accumulated gradients and optimizer tensors stay in FP32. Try `hm.optim.MuonWithAdamW.for_decoder(model)` to route hidden matrices to Muon.
+
+For explicit export use `hm.save(model.state_dict(), "weights.safetensors")`. To load a JSON checkpoint in the Python API, pass a model and matching optimizer to `hm.load_checkpoint(path, model, optimizer)`. It returns the saved epoch. Model and optimizer restore also work with a regular host `CausalLM` of the same configuration. Saving deliberately reads weights and optimizer buffers back to the host.
+
+### Memory and scheduling
+
+- Query heads in each group share one key and value head. In reverse, their gradient contributions accumulate in the transposed products. Attention replays query tiles during backward. Tiling bounds the score workspace to at most `batch × heads × tile_rows × time` values per tile. Set `--tile-rows` to trade memory for more operations.
+- The model caches position maps for the most recent batch shape and reuses them across layers and updates. A new shape needs new maps. The fixed-shape starter builds them during the initial evaluation. During training only the two int32 arrays cross the stream boundary, eight bytes per predicted token.
+- The starter uses `--webgpu-batch-size 16` to group adjacent compute passes. Use `1` to time individual submissions. `hm.Stream` defaults to one pass unless configured. Transfers end a group. Each event becomes ready after the shared GPU fence. No CUDA runtime is involved.
+- Set `--accumulation 2` to average two equally sized microbatches per update. The CLI uses fully labeled batches. With ignored labels in your own loop, weight each microbatch loss by its share of valid targets.
+- `--precision bfloat16` and `--precision float16` round projection inputs and use FP32 accumulation. The training model requires zero dropout. Sparse experts, block checkpointing, online attention, padding masks and multi-device updates are outside this path. Each tensor is limited to 16,777,216 elements, including the dense vocabulary logits.
+- `--profile runs/profile` captures update timings, stream lanes and transfer counts. Open `runs/profile/report.html` locally. Profiling synchronizes each update. The CLI times the update loop separately from evaluation, loading and saving. The two validation losses use one identical held-out batch. They are a quick check of training behavior.
+
+### Measurements on one Apple M1 Pro
+
+With the default decoder and 384 training tokens per run, four pairs of WebGPU runs used the same data and model initialization. Each method warmed up for two updates. The order alternated across pairs. Rates divide the 384 tokens by median elapsed time for eight updates.
+
+| Maximum passes per submission | Compute submissions | Median tokens/s |
+| ---: | ---: | ---: |
+| 1 | 2,424 | 61.6 |
+| 16 | 152 | 378.4 |
+
+All eight weight exports matched byte for byte, including the comparison with a separate run resumed after step four. The fixed validation loss fell from 5.6030 to 5.0007 nats per token. Core training uploaded 3,072 bytes and downloaded zero. Evaluation downloaded eight bytes. Checkpoint and export costs are separate. The speed ratio compares WebGPU scheduling modes on this small model. Other model sizes, devices and drivers may behave differently.
+
+For a larger example with multiple attention tiles, use the following command.
+
+```sh
+python3.15 -m mini_gpt.train_resident --device webgpu --layers 4 --width 128 --hidden 352 --heads 8 --kv-heads 2 --length 80 --batch-size 2 --tile-rows 32 --accumulation 2 --precision bfloat16 --steps 3 --lr .001
+```
+
+This run used 738,432 parameters and 960 training tokens. Held-out batch loss changed from 5.5460 to 5.0259. The stream uploaded 7,680 bytes during training and downloaded zero.
+
+## Fit a single window with the low-level stream API
 
 Run the [resident decoder](../mini_gpt/resident.py) from the checkout or the extracted starter folder. Select one device.
 
@@ -83,13 +152,13 @@ The model keeps integer inputs and labels instead of expanding both to one-hot m
 | Addition and subtraction | Matching shapes or a final-axis bias vector. |
 | Multiplication | Matching shapes or a finite scalar. |
 | Decoder | Indexed lookup, weighted RMSNorm, RoPE, SwiGLU, sigmoid, SiLU, exponential and last-axis softmax or log-softmax. |
-| Attention | Rank-two FP32 Q, K and V with optional causal masking. The score tile spans up to 32 query rows and all keys. |
+| Attention | The low-level function accepts rank-two FP32 Q, K and V with optional causal masking. ResidentLM adds batched grouped-query attention with configurable tiles. |
 | Reduction | Sum or mean over the entire tensor. |
 | Loss | Masked token cross entropy, equal-shaped MSE and two-dimensional cross entropy with dense FP32 targets. |
 
 Set `--precision bfloat16` or `--precision float16` for [rounded projection inputs](precision.md). Manual FP16 matrix products still work. Differentiable storage uses FP32. The tape supports first derivatives and uses the [stream scheduler](streams.md) to order reads and writes. Metal uses Blood bindings to MPS and MPSGraph. Python generates WebGPU compute programs for stream operations. Queue metadata, scalar coefficients and graph scheduling remain on the host.
 
-The regular `mini_gpt.pretrain` command continues to use the host tape, with checkpointing, gradient clipping, token IDs and resumable training. The resident example replays query tiles of up to 32 rows and has no checkpoint support. It is intended for small experiments.
+The regular `mini_gpt.pretrain` command continues to use the host tape, with checkpointing, gradient clipping, token IDs and resumable training. The single-window demo in `mini_gpt.resident` replays query tiles of up to 32 rows. Use `mini_gpt.train_resident` for checkpoint support.
 
 ## Native Blood on Metal
 

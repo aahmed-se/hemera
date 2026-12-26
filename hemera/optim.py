@@ -182,8 +182,9 @@ class MuonWithAdamW:
     def for_decoder(cls, model, **options):
         """Route hidden projection matrices to Muon, including experts. Keep token routers on AdamW."""
         from .nn.decoder import CausalLM
-        if not isinstance(model, CausalLM):
-            raise TypeError("Expected a CausalLM. Supply explicit groups for other models")
+        from .resident import ResidentLM
+        if not isinstance(model, (CausalLM, ResidentLM)):
+            raise TypeError("Expected a CausalLM or ResidentLM. Supply explicit groups for other models")
         matrices, other = [], []
         for name, p in model.named_parameters():
             hidden = p.ndim == 2 and name.startswith("blocks.") and not name.endswith(".router.weight")
