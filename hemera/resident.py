@@ -1,7 +1,7 @@
 """Dense and low-rank decoder training on a single explicit execution stream."""
 
 from ._grouped_attention import GroupedAttention
-from ._reverse import Op, apply, token_loss
+from ._reverse import Op, apply, checkpoint_block, token_loss
 from .dtypes import float32, int32
 from .nn import AdapterLM, CausalLM, Linear, rms_norm
 from .nn.adapters import _save_adapter, _Spec
@@ -16,14 +16,31 @@ class ResidentLM:
 
     Pass integer handles made with stream.tokens(). The logits, loss, gradients
     and optimizer slots stay on that stream. state_dict() explicitly downloads
-    trainable weights in the source model's parameter order.
+    trainable weights in the source model's parameter order. Set checkpoint_blocks
+    to recompute each block in backward, or omit it to inherit the source setting.
     """
 
-    def __init__(self, model: CausalLM, stream: Stream, *, tile_rows: int = 32):
+    def __init__(
+        self,
+        model: CausalLM,
+        stream: Stream,
+        *,
+        tile_rows: int = 32,
+        checkpoint_blocks: bool | None = None,
+        loss_chunk_size: int | None = None,
+    ):
         if not isinstance(stream, Stream) or type(model) not in (CausalLM, AdapterLM):
             raise TypeError("Expected a CausalLM or AdapterLM and a Stream")
         if type(tile_rows) is not int or tile_rows < 1:
             raise ValueError("Expected a positive attention tile size")
+        if checkpoint_blocks is None:
+            checkpoint_blocks = model.checkpoint_blocks
+        if type(checkpoint_blocks) is not bool:
+            raise TypeError("checkpoint_blocks must be a bool")
+        if loss_chunk_size is not None and (type(loss_chunk_size) is not int or loss_chunk_size < 1):
+            raise ValueError("Expected a positive loss chunk size in tokens")
+        self.loss_chunk_size = loss_chunk_size
+        self.checkpoint_blocks = checkpoint_blocks
         cfg = model.config
         self.config = cfg
         self.stream = stream
@@ -33,6 +50,7 @@ class ResidentLM:
         self._packed: dict[str, PackedProjection] = {}
         self._frozen: dict[str, StreamTensor] = {}
         self._weights: dict[str, StreamTensor]
+        self._block_buffers: list[tuple[StreamTensor, ...]] | None = None
         if isinstance(model, AdapterLM):
             from ._resident_adapter import snapshot
 
@@ -42,10 +60,8 @@ class ResidentLM:
             self._spec = model._spec
             self._weights = {name: stream.parameter(p.detach()) for name, p in model.named_parameters()}
             return
-        if cfg.moe is not None or cfg.dropout or model.checkpoint_blocks or cfg.attention == "online":
-            raise ValueError(
-                "Resident training requires a dense decoder with dropout=0, tiled attention and no block checkpointing"
-            )
+        if cfg.moe is not None or cfg.dropout or cfg.attention == "online":
+            raise ValueError("Resident training requires a dense decoder with dropout=0 and tiled attention")
         params = model._stock_parameters()
         head = model.head
         if (
@@ -152,11 +168,41 @@ class ResidentLM:
         ):
             raise ValueError("Expected valid token IDs. Only targets may contain -100")
 
-    def __call__[B, T](self, ids: StreamTensor[B, T]) -> StreamTensor[B, T, int]:
-        self._validate(ids)
+    def _buffers(self, index):
+        # Cache references, never copies. Optimizer updates adopt new slots on
+        # the same handles, so version checks still see every replacement.
+        if self._block_buffers is None:
+            groups: list[list[StreamTensor]] = [[] for _ in range(self.config.layers)]
+            for weights in (self._weights, self._frozen):
+                for name, tensor in weights.items():
+                    if name.startswith("blocks."):
+                        groups[int(name.split(".")[1])].append(tensor)
+            for name, packed in self._packed.items():
+                groups[int(name.split(".")[1])].extend((packed._codes, packed._scales))
+            self._block_buffers = [tuple(group) for group in groups]
+        return self._block_buffers[index]
+
+    def _block(self, i, plan, x):
+        weights = self._frozen or self._weights
+        prefix = f"blocks.{i}."
+
+        def project(value, layer):
+            return self._project(value, prefix + layer)
+
+        norm = rms_norm(x, weights[prefix + "attn_norm.weight"])
+        attention = plan(
+            project(norm, "attention.q"), project(norm, "attention.k"), project(norm, "attention.v")
+        )
+        x = x + project(attention, "attention.out")
+        norm = rms_norm(x, weights[prefix + "ffn_norm.weight"])
+        gate, up = project(norm, "ffn.gate"), project(norm, "ffn.up")
+        fused = apply(self.stream, Op.SWIGLU, gate.shape, (gate, up))
+        return x + project(fused, "ffn.down")
+
+    def _hidden(self, ids):
         batch, time = ids.shape
         cfg = self.config
-        for size in (cfg.width, cfg.hidden, cfg.vocab_size):
+        for size in (cfg.width, cfg.hidden):
             _shape((batch, time, size))
         if self._plan is None or (self._plan.batch, self._plan.time) != (batch, time):
             self._plan = GroupedAttention(self.stream, cfg, batch, time, self._tile_rows)
@@ -164,26 +210,29 @@ class ResidentLM:
         table = weights["embedding.weight"]
         x = table.gather_rows(ids)
         for i in range(cfg.layers):
-            prefix = f"blocks.{i}."
+            if self.checkpoint_blocks:
+                x = checkpoint_block(self._block, i, self._plan, x, self._buffers(i))
+            else:
+                x = self._block(i, self._plan, x)
+        return rms_norm(x, weights["norm.weight"])
 
-            def project(value, layer):
-                return self._project(value, prefix + layer)
+    def _head(self):
+        weights = self._frozen or self._weights
+        return weights.get("head.weight", weights["embedding.weight"])
 
-            norm = rms_norm(x, weights[prefix + "attn_norm.weight"])
-            attention = self._plan(
-                project(norm, "attention.q"), project(norm, "attention.k"), project(norm, "attention.v")
-            )
-            x = x + project(attention, "attention.out")
-            norm = rms_norm(x, weights[prefix + "ffn_norm.weight"])
-            gate, up = project(norm, "ffn.gate"), project(norm, "ffn.up")
-            fused = apply(self.stream, Op.SWIGLU, gate.shape, (gate, up))
-            x = x + project(fused, "ffn.down")
-        final = rms_norm(x, weights["norm.weight"])
-        return final.matmul(weights.get("head.weight", table), transpose_right=True)
+    def __call__[B, T](self, ids: StreamTensor[B, T]) -> StreamTensor[B, T, int]:
+        self._validate(ids)
+        _shape((*ids.shape, self.config.vocab_size))
+        return self._hidden(ids).matmul(self._head(), transpose_right=True)
 
     def loss[B, T](self, ids: StreamTensor[B, T], targets: StreamTensor[B, T]) -> StreamTensor[()]:
         self._validate(targets, labels=True)
         self._validate(ids)
         if targets.shape != ids.shape:
             raise ShapeError("Expected one label per input token")
+        if self.loss_chunk_size is not None and self.loss_chunk_size < ids.numel():
+            from ._chunked_loss import chunked_loss
+
+            _shape((self.loss_chunk_size, self.config.vocab_size))
+            return chunked_loss(self._hidden(ids), self._head(), targets, self.loss_chunk_size)
         return token_loss(self(ids), targets)

@@ -1,15 +1,16 @@
-# Hemera 0.49 development checks
+# Hemera 0.50 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 
 | Check | Result |
 |---|---|
 | Source | 63 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
+| [Activation checkpointing in 0.50](activation-checkpointing.md) | On one M1 Pro the six-layer WebGPU benchmark used 38.9% fewer peak live stream bytes with replay and 48-token loss chunks. Throughput decreased 26.1%. CPU, WebGPU and Metal gradients agreed with standard execution to within 0.000001. The large-vocabulary check completed a 512-token batch with 32,769 classes. |
 | [Resident adapters in 0.49](resident-adapters.md) | On one M1 Pro, all 45 packed projection checks and 24 decoder update comparisons passed across CPU, WebGPU and Metal. Naga compiled both packed training kernels to SPIR-V. The eight-step NF4 WebGPU run trained 896 parameters with zero downloads during updates. A checkpoint restart yielded a byte-identical adapter. |
 | [Resident training in 0.48](resident-training.md) | On one M1 Pro, four paired WebGPU measurements yielded 61.6 tokens/s with individual dispatches and 378.4 with groups of up to 16. All eight exports and a resumed run matched byte for byte. CPU, Metal and WebGPU completed eight updates with zero training downloads. |
 | [Speculative decoding in 0.47](speculative.md) | Four paired 24-token comparisons matched ordinary IDs on an M1 Pro. A 0.6B draft gave 1.12× on Qwen3 4B and 0.98× on 1.7B. Lookup gave 0.90× on a capitals prompt and 1.55× on repetitive output. |
-| Python in 0.49 | 382 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
-| Wheels in 0.49 | Eight wheels passed archive, architecture and 57 ABI export checks. The macOS arm64 wheel passed 354 tests in isolation with 31 skips. The extracted starter passed 50 focused tests and resumed both the dense and QLoRA checkpoints on WebGPU. The remaining targets were cross-built and inspected only. |
+| Python in 0.50 | 393 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
+| Wheels in 0.50 | Eight wheels passed archive, architecture and 57 ABI export checks. The macOS arm64 wheel passed 364 tests in isolation with 32 skips. The extracted starter passed 61 focused tests and resumed the dense, QLoRA and checkpointed QLoRA samples on WebGPU. The remaining targets were cross-built and inspected only. |
 | WebGPU in 0.46 | Naga compiled 402 shader variants to SPIR-V. Four local HTTP requests completed with INT8 KV and a 64-token window. All KV pages were released. |
 | [Inference memory in 0.46](inference-memory.md) | Qwen3 1.7B and 4B matched the memory plan. At 32 fixed 1.7B prefixes, INT8 and INT4 KV preserved 30 and 28 FP32 top predictions respectively. On 4B, WebGPU INT8 KV matched all four greedy predictions on the Blood CPU FP32 KV path. |
 | [Local WebGPU partitions and context benchmarks in 0.44](gguf.md) | SmolLM2 and Qwen3 matched 24 reference predictions on two and three local partitions. Automatic partitioning passed with a synthetic 17,301,504-element projection. SmolLM2 at 2,048 prompt tokens decoded at 38.84 tokens/s, up from 9.10. Naga translated 338 WGSL variants to SPIR-V. |

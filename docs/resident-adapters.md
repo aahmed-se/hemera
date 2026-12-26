@@ -1,8 +1,8 @@
-# Resident LoRA and QLoRA in Hemera 0.49
+# Resident LoRA and QLoRA in Hemera 0.50
 
 Fine-tune the bundled Mini-GPT on a single CPU, WebGPU or Metal stream. The base is frozen. For each selected projection, Hemera adds a low-rank update scaled by `alpha / rank` and trains only the two matrices A and B. The activations, their gradients and the AdamW moments stay on the stream.
 
-Use Python 3.15+ and the matching Blood ABI 17 wheel. In a source checkout, run `make inplace` first. CPU needs no extra package. Native Metal uses the system frameworks on a compatible Mac. For WebGPU install `wgpu>=0.33,<0.34` and a supported driver. No CUDA runtime is required.
+Use Python 3.15+ and the matching Blood ABI 18 wheel. In a source checkout, run `make inplace` first. CPU needs no extra package. Native Metal uses the system frameworks on a compatible Mac. For WebGPU install `wgpu>=0.33,<0.34` and a supported driver. No CUDA runtime is required.
 
 ## Train, resume and export
 
@@ -80,4 +80,4 @@ The eight NF4 updates uploaded 3,072 bytes and downloaded zero tensor bytes. Rea
 
 ## Limits
 
-Use a standard tied decoder with tiled attention, dropout disabled, no MoE and no block replay. The starter uses AdamW for adapters. Packed products decode into FP32 even under autocast. WebGPU decodes 16 × 16 tiles on demand. The Blood CPU path decodes a row at a time. Native Metal keeps packed buffers and can allocate temporary decoded matrices inside MPSGraph. Each logical weight or tensor is limited to 16,777,216 elements. This path supports one device and Hemera's own adapter format. It has no double quantization, paged optimizer or multi-GPU adapter sharding.
+Use a standard tied decoder with tiled attention, dropout disabled and no MoE. Both [activation checkpointing and chunked loss](activation-checkpointing.md) are available on the resident model. The starter uses AdamW for adapters. Packed products decode into FP32 even under autocast. WebGPU decodes 16 × 16 tiles on demand. The Blood CPU path decodes a row at a time. Native Metal keeps packed buffers and can allocate temporary decoded matrices inside MPSGraph. Each logical weight or tensor is limited to 16,777,216 elements. This path supports one device and Hemera's own adapter format. It has no double quantization, paged optimizer or multi-GPU adapter sharding.

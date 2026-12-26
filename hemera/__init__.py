@@ -39,7 +39,7 @@ from .streams import Stream, StreamTensor, StreamStats, Event, PackedProjection
 from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.49.0.dev0"
+__version__ = "0.50.0.dev0"
 int4, int8 = "int4", "int8"
 __all__ = ["int4", "int8", "models", "GGUFFile", "GGUFTensor", "from_gguf", "plan_pretrained", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel", "SpeculativeDecoder", "SpeculativeStats", "ResidentLM",
            "compile", "GraphCompiler", "CompileStats", "CompiledFunction",

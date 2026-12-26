@@ -157,6 +157,20 @@ def render(path, ranks, events, skew):
         if adapters:
             text.append(_table(["Frozen projections", "LoRA rank", "Trainable parameters", "Adapter bytes",
                                 "Frozen base bytes"], sorted(adapters)))
+        memory = [s for s in resident if "retained_forward_bytes" in s and "peak_live_bytes" in s]
+        if memory:
+            policies = {(s["device"], s["checkpoint_blocks"], s["loss_chunk_size"]) for s in memory}
+            rows = []
+            for device, replay, chunk in sorted(policies, key=str):
+                steps = [s for s in memory if (s["device"], s["checkpoint_blocks"], s["loss_chunk_size"])
+                         == (device, replay, chunk)]
+                rows.append((device, "On" if replay else "Off", chunk or "All",
+                             f'{max(s["retained_forward_bytes"] for s in steps):,}',
+                             f'{max(s["peak_live_bytes"] for s in steps):,}'))
+            text.append(_table(["Device", "Block replay", "Tokens per loss chunk",
+                                "Retained after forward (bytes)", "Peak live bytes"], rows))
+            text.append("<p>Largest retained forward payload and peak logical stream buffers during training. "
+                        "The peak includes queued uses and excludes cached buffers and driver workspace.</p>")
         text.append("</section><p>Logical stream transfers during updates. Excludes setup, evaluation and checkpoints.</p>")
     text.append("<h2>Host timeline</h2><section>" + _timeline(events) + "</section>")
     text.append("<p>Hover over a bar for its duration. Each rank uses its own relative clock. The preview shows up to 1,000 spans per row. Open trace.json in Perfetto to inspect every retained event.</p>")

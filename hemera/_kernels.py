@@ -42,10 +42,18 @@ class Op(IntEnum):
     PAGED_ATTENTION = 28
     PACKED = 29
     PACKED_DX = 30
+    ROWS = 31
+    TOKEN_ROWS = 32
+    JOIN = 33
 
 
 def _reference(op, rows, cols, x, p):
     match op:
+        case Op.ROWS | Op.TOKEN_ROWS:
+            start = int(p[1]) * cols
+            return _leaf((rows, cols), x[0]._read()[start:start + rows * cols], dtype=x[0].dtype)
+        case Op.JOIN:
+            return _leaf((rows, cols), x[0]._read() + x[1]._read())
         case Op.PACKED | Op.PACKED_DX:
             source, kind, block = map(int, p)
             data = _native.packed_product(rows, cols, source, kind, block, op == Op.PACKED_DX,
@@ -134,7 +142,7 @@ def dispatch(device, op, rows, cols, inputs, params, out):
     if device == CPU:
         result = _reference(op, rows, cols, data, params)._read()
         if out.data is None:
-            out.data = _leaf(out.shape, result)
+            out.data = _leaf(out.shape, result, dtype=out.dtype)
         else:
             out.data._packed()[:] = result
     else:
@@ -196,6 +204,13 @@ def _body(op):
             dst[i] = select(bitcast<f32>(rounded & 0xffff0000u), x[i],
                             (bits & 0x7f800000u) == 0x7f800000u);
         }
+        """
+    if op in (Op.ROWS, Op.TOKEN_ROWS):
+        return "dst[i] = x[u32(p.b) * p.cols + i];"
+    if op == Op.JOIN:
+        return """
+        let split = u32(p.a) * p.cols;
+        if (i < split) { dst[i] = x[i]; } else { dst[i] = y[i - split]; }
         """
     if op == Op.GATHER:
         return "dst[i] = x[u32(y[i / p.cols]) * p.cols + i % p.cols];"
@@ -350,6 +365,8 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
 @lru_cache(maxsize=64)
 def _pipeline(engine, op, count):
     def element(name):
+        if op == Op.TOKEN_ROWS:
+            return "i32"
         if name == "w" or (name == "y" and op in (Op.PACKED, Op.PACKED_DX)):
             return "u32"
         return "i32" if name == "y" and op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK) else "f32"
@@ -360,7 +377,7 @@ def _pipeline(engine, op, count):
     struct Params {{ rows:u32, cols:u32, n:u32, width:u32, a:f32, b:f32, c:f32, d:f32 }}
     @group(0) @binding(0) var<storage,read> p: Params;
     {' '.join(buffers)}
-    @group(0) @binding({count+1}) var<storage,read_write> dst: array<f32>;
+    @group(0) @binding({count+1}) var<storage,read_write> dst: array<{element("dst")}>;
     """
     if op in (Op.PACKED, Op.PACKED_DX):
         from ._web_packed import projection

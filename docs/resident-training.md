@@ -1,4 +1,4 @@
-# Resident training in Hemera 0.49
+# Resident training in Hemera 0.50
 
 A stream can hold FP32 weights, activations, gradients and optimizer buffers on one device for an entire training loop. Python records the graph and schedules its reverse pass. The tensor values stay on the selected device until you explicitly request a host copy.
 
@@ -53,8 +53,9 @@ For explicit export use `hm.save(model.state_dict(), "weights.safetensors")`. To
 - The model caches position maps for the most recent batch shape and reuses them across layers and updates. A new shape needs new maps. The fixed-shape starter builds them during the initial evaluation. During training only the two int32 arrays cross the stream boundary, eight bytes per predicted token.
 - The starter uses `--webgpu-batch-size 16` to group adjacent compute passes. Use `1` to time individual submissions. `hm.Stream` defaults to one pass unless configured. Transfers end a group. Each event becomes ready after the shared GPU fence. No CUDA runtime is involved.
 - Set `--accumulation 2` to average two equally sized microbatches per update. The CLI uses fully labeled batches. With ignored labels in your own loop, weight each microbatch loss by its share of valid targets.
-- `--precision bfloat16` and `--precision float16` round projection inputs and use FP32 accumulation. The training model requires zero dropout. Sparse experts, block checkpointing, online attention, padding masks and multi-device updates are outside this path. Each tensor is limited to 16,777,216 elements, including the dense vocabulary logits.
-- `--profile runs/profile` captures update timings, stream lanes and transfer counts. Open `runs/profile/report.html` locally. Profiling synchronizes each update. The CLI times the update loop separately from evaluation, loading and saving. The two validation losses use one identical held-out batch. They are a quick check of training behavior.
+- `--precision bfloat16` and `--precision float16` round projection inputs and use FP32 accumulation. The training model requires zero dropout. Sparse experts, online attention, padding masks and multi-device updates are outside this path. Each tensor is limited to 16,777,216 elements, including the dense vocabulary logits.
+- See [activation checkpointing](activation-checkpointing.md) for `--checkpoint-blocks` and `--loss-chunk-size`. The latter bounds each group of logits during training even if the full output exceeds the per-tensor limit.
+- `--profile runs/profile` captures update timings, stream lanes and transfer counts. Open `runs/profile/report.html` locally. Profiling synchronizes around the forward pass and after each update to measure retained buffers. The CLI times the update loop separately from evaluation, loading and saving. The two validation losses use one identical held-out batch. They are a quick check of training behavior.
 
 ### Measurements on one Apple M1 Pro
 

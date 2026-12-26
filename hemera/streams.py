@@ -55,6 +55,8 @@ class StreamStats:
     upload_bytes: int = 0
     download_bytes: int = 0
     webgpu_submissions: int = 0
+    live_bytes: int = 0
+    peak_live_bytes: int = 0
 
 
 @dataclass(eq=False, slots=True)
@@ -372,6 +374,7 @@ class Stream:
         self._workers = {kind: ThreadPoolExecutor(1, thread_name_prefix=f"hemera-{kind}")
                          for kind in ("upload", "compute", "download")}
         self._slots = set()
+        self._live_bytes = self._peak_live_bytes = 0
         self._pool = {}
         self._capacity, self._budget = max_pending, pool_bytes
         self._uploads = self._upload_bytes = self._download_bytes = 0
@@ -391,7 +394,15 @@ class Stream:
         with self._cv:
             return StreamStats(self._submitted, self._completed, self._peak, self._reuses,
                                self._pooled, self._downloads, self._uploads,
-                               self._upload_bytes, self._download_bytes, self._webgpu_submissions)
+                               self._upload_bytes, self._download_bytes, self._webgpu_submissions,
+                               self._live_bytes, self._peak_live_bytes)
+
+    def reset_peak_memory_stats(self) -> None:
+        """Start a new measurement at the live stream payload, including queued uses."""
+        self._check_pid()
+        with self._cv:
+            self._check()
+            self._peak_live_bytes = self._live_bytes
 
     def _check_pid(self):
         if self._pid != os.getpid():
@@ -464,6 +475,8 @@ class Stream:
                 size += (-size) % 4
             slot = _Slot(shape, dtype, size)
             self._slots.add(slot)
+            self._live_bytes += size
+            self._peak_live_bytes = max(self._peak_live_bytes, self._live_bytes)
             return StreamTensor._owned(self, slot)
 
     def _release(self, slot):
@@ -473,9 +486,10 @@ class Stream:
                 self._retire(slot)
 
     def _retire(self, slot):
-        if not slot.closed or slot.uses:
+        if not slot.closed or slot.uses or slot not in self._slots:
             return
-        self._slots.discard(slot)
+        self._slots.remove(slot)
+        self._live_bytes -= slot.nbytes
         data, slot.data = slot.data, None
         if data is None:
             return

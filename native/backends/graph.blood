@@ -279,6 +279,8 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         28 => (5u64, 6u64),
         19 | 25 => (3u64, 0u64),
         29 | 30 => (3u64, 3u64),
+        31 | 32 => (1u64, 2u64),
+        33 => (2u64, 1u64),
         20 => (1u64, 2u64),
         _ => { fail Error.Shape }
     }
@@ -303,6 +305,19 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         let _ = count([p[0].to_u64(), cols])?
         let _ = count([p[1].to_u64(), cols / p[3].to_u64() * p[4].to_u64()])?
         let _ = count([rows, p[3].to_u64(), p[2].to_u64()])?
+    }
+    // Row slices take the source row count and the first row. Joins
+    // take the left row count, with the total supplied by the output.
+    if op >= 31 && op <= 33 {
+        for value in p {
+            if value < 0.0f32 || value > MAX_ITEMS.to_f32() || std.f32.floor(value) != value { fail Error.Shape }
+        }
+        if op == 33 {
+            if p[0] < 1.0f32 || p[0].to_u64() >= rows { fail Error.Shape }
+        } else {
+            let _ = size(p[0].to_u64(), cols)?
+            if p[1].to_u64() + rows > p[0].to_u64() || (op == 32 && cols != 1) { fail Error.Shape }
+        }
     }
     // Packed matrix products use [input width, format, block size].
     let packed = op == 29 || op == 30
@@ -355,9 +370,11 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         let x: Vec<Object> = []
         for i in 0..handles.len() {
             let raw = handles[i]
-            let ids = (op >= 16 && op <= 19 && i == 1) || (op == 28 && i >= 3)
+            let ids = op == 32 || (op >= 16 && op <= 19 && i == 1) || (op == 28 && i >= 3)
             let r = if op == 11 { 1u64 } else if op == 16 && i == 0 { vocab } else { rows }
             let c = if op == 9 || ids || (op == 19 && i == 2) || (op == 27 && i == 1) { 1u64 } else { cols }
+            if op == 31 || op == 32 { r = p[0].to_u64() }
+            if op == 33 { r = if i == 0 { p[0].to_u64() } else { rows - p[0].to_u64() } }
             if op == 28 {
                 if i == 0 { r = p[0].to_u64() }
                 if i == 1 || i == 2 {
@@ -393,6 +410,10 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
                     let rhs = if op == 29 { MetalGraphSys.transpose(g, w, 0, 1, 0) } else { w }
                     MetalGraphSys.mm(g, x[0], rhs, 0)
                 }
+                else if op == 31 || op == 32 {
+                    MetalGraphSys.column_span(g, x[0], 0, p[1].to_u64().to_i64(), rows.to_i64(), 0)
+                }
+                else if op == 33 { MetalGraphSys.concat(g, x[0], x[1], 0, 0) }
                 else if op == 28 { graph_page_attention(g, x, rows, cols, p)? }
                 else if op == 27 { graph_rope(g, x, p, rows, cols, out_shape)? }
                 else if op <= 12 || op >= 24 { graph_expr(g, op, x, p, out_shape)? }
@@ -401,7 +422,8 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         let out = if dst == 0 { require_object(MetalSys.output(device, a * b * 4, 0))? } else { Object { raw: dst } }
         errdefer release_temporary(out, dst)
         if MetalSys.length(out) != a * b * 4 { fail Error.Shape }
-        bind_graph(outputs, y, out, out_shape)?
+        let output_type = if op == 32 { 0x20000020u32 } else { 0x10000020u32 }
+        bind_graph(outputs, y, out, out_shape, output_type)?
         MetalGraphSys.run(g, queue, feeds, 0u64, outputs)
         return out
     }

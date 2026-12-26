@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING
 
+from . import profiler
 from ._kernels import Op, dispatch
 from .devices import METAL, DeviceError, require_same_device
 from .dtypes import float32, int32
@@ -33,7 +34,7 @@ def apply(stream, op, shape, inputs=(), params=(), *, layout=None):
         require_same_device(*inputs)
         indexed = op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK, Op.PACKED, Op.PACKED_DX)
         for i, t in enumerate(inputs):
-            dtype = int32 if indexed and i == 1 else float32
+            dtype = int32 if op == Op.TOKEN_ROWS or (indexed and i == 1) else float32
             if t._stream is not stream or t.dtype != dtype:
                 raise DeviceError(f"Expected {dtype} for operand {i + 1} on this stream")
     coeffs = tuple(c_float(x).value for x in params)
@@ -41,7 +42,7 @@ def apply(stream, op, shape, inputs=(), params=(), *, layout=None):
         raise ValueError("Expected finite FP32 coefficients")
     rows, cols = layout or (math.prod(shape[:-1]), shape[-1] if shape else 1)
     slots = tuple(t._slot for t in inputs)
-    result = stream._new(shape, float32)
+    result = stream._new(shape, int32 if op == Op.TOKEN_ROWS else float32)
     args = (stream.device, op, rows, cols, slots, coeffs, result._slot)
     stream._submit("compute", dispatch, args, reads=slots, write=result._slot)
     return record(result, op, inputs, coeffs)
@@ -124,6 +125,29 @@ def _reduce_batches(x, shape):
     return apply(x._stream, Op.COL_SUM, shape, (x,), layout=(x.numel() // n, n))
 
 
+def checkpoint_block(block, index, plan, x, buffers):
+    """Retain only the block boundary and references to its existing weights."""
+    if not _record.get():
+        return block(index, plan, x)
+    precision = _mixed.get()
+    with no_grad():
+        out = block(index, plan, x)
+    return record(out, "decoder_block", (x, *buffers), (block, index, plan, precision))
+
+
+def _replay(node, gradient):
+    # Capture the exact forward plan and precision. Another batch may already
+    # have replaced the model's current plan by the time backward runs.
+    block, index, plan, precision = node.params
+    with profiler.record_function("block replay", category="compute", layer=index):
+        with _record.set(True), _mixed.set(precision):
+            out = block(index, plan, node.parents[0])
+    # Traverse just this block, stopping at the original input and parameters.
+    # The outer traversal handles shared inputs and leaf accumulation once.
+    boundary = set(node.parents)
+    yield from _propagate(out, gradient, _order(out, boundary), boundary)
+
+
 def _edges(y, g):
     node = y._node
     a, *rest = node.parents
@@ -135,6 +159,13 @@ def _edges(y, g):
             yield a, apply(s, Op.PACKED_DX, a.shape, (g, codes, scales), (g.shape[-1], kind, block))
         case Op.ROUND16:
             yield a, g
+        case "chunked_loss":
+            from ._chunked_loss import gradients as chunk_gradients
+            head, targets = rest
+            limit, = node.params
+            yield from chunk_gradients(a, head, targets, g, limit)
+        case "decoder_block":
+            yield from _replay(node, g)
         case "grouped_attention":
             plan, = node.params
             yield from plan.gradients(*node.parents, g)
@@ -199,7 +230,7 @@ def _edges(y, g):
             raise RuntimeError(f"Missing derivative for {node.op}")
 
 
-def _order(root):
+def _order(root, boundary=()):
     # Check every saved version and gradient before queuing any partial update.
     seen, order, stack = set(), [], [(root, False)]
     while stack:
@@ -212,6 +243,8 @@ def _order(root):
         seen.add(t)
         t._check_live()
         stack.append((t, True))
+        if t in boundary:
+            continue
         if t._node is None:
             if t.grad is not None:
                 t.grad._check_live()
@@ -239,15 +272,19 @@ def backward(root, gradient):
             if gradient.shape != root.shape or gradient.dtype != float32 or gradient.requires_grad:
                 raise ValueError("Expected an untracked FP32 stream gradient of the output shape")
             seed = scale(gradient, 1.)
-        grads = {root: seed}
-        for y in order:
-            g = grads.pop(y)
-            if y.is_leaf:
-                y._grad = g if y.grad is None else y.grad + g
-            else:
-                for parent, delta in _edges(y, g):
-                    if not parent.requires_grad:
-                        continue
+        for leaf, g in _propagate(root, seed, order):
+            leaf._grad = g if leaf.grad is None else leaf.grad + g
+
+
+def _propagate(root, seed, order, boundary=()):
+    grads = {root: seed}
+    for y in order:
+        g = grads.pop(y)
+        if y.is_leaf or y in boundary:
+            yield y, g
+        else:
+            for parent, delta in _edges(y, g):
+                if parent.requires_grad:
                     grads[parent] = delta if parent not in grads else grads[parent] + delta
 
 
