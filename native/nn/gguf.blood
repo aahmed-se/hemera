@@ -151,3 +151,24 @@ priv fn ggml_linear(x: Matrix, rows: u64, kind: u64, skip: u64, codes: [u8]) -> 
     }
     move result
 }
+
+// Validate serialized scales once before uploading a packed GPU weight.
+// Device shaders must never consume infinite or NaN scales as coefficients.
+@export("hm_gguf_validate")
+pub fn gguf_validate(kind: u64, skip: u64, cols: u64, rows: u64, codes: [u8]) -> i32 {
+    try {
+        let _ = size(rows, cols)?
+        let stride = ggml_stride(kind, skip, cols)?
+        if codes.len() != rows * stride { return 1 }
+        let (_, bytes) = ggml_geometry(kind)?
+        let scale = if kind == 10 { 80u64 } else if kind == 11 || kind == 14 { bytes - 2 } else { 0u64 }
+        for i in 0..(codes.len() / bytes) {
+            let offset = i * bytes + scale
+            let _ = ggml_half(codes, offset)?
+            if kind == 3 || kind == 7 || kind == 10 || kind == 12 || kind == 13 {
+                let _ = ggml_half(codes, offset + 2)?
+            }
+        }
+        0
+    } catch { err => status(err) }
+}

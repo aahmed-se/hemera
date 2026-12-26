@@ -18,7 +18,11 @@ def main(argv=None):
     p.add_argument("--cache-dir", type=Path)
     p.add_argument("--revision", default="main")
     p.add_argument("--mesh", nargs="+", default=["cpu"])
-    p.add_argument("--format", choices=("gguf", "float32", "int8", "int4"))
+    p.add_argument(
+        "--format",
+        choices=("gguf", "float32", "int8", "int4"),
+        help="Keep GGUF blocks by default on all devices. SafeTensors default to float32.",
+    )
     p.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
     p.add_argument("--context-length", type=int)
     p.add_argument("--prompt", default="The capital of France is")
@@ -79,6 +83,7 @@ def main(argv=None):
                     prompt_tokens=len(ids),
                     format=model.format,
                     weight_bytes=model.weight_bytes,
+                    device_weight_bytes=model.device_bytes,
                     kv_bytes=cache.nbytes,
                     transfers=cache.transfers,
                     execution=cache.execution_stats,

@@ -16,6 +16,7 @@ from .quantization import QuantizedWeight
 from .tensor import _leaf, _shape, _LIMIT
 from .weights import MappedWeight
 from .gguf import GGUFTensor, _PackedRows
+from ._gguf_gpu import VocabPlan, packed_projection
 
 
 @dataclass(frozen=True)
@@ -177,8 +178,11 @@ class _Stage:
                 codes = packed.codes
                 if rope and c.split_half:
                     codes = _interleave(codes, p.head_dim, packed.stride)
-                self.desc.extend((100 + packed.kind, packed.skip, 0))
-                self.codes.extend(codes)
+                if rank.device == CPU:
+                    self.desc.extend((100 + packed.kind, packed.skip, 0))
+                    self.codes.extend(codes)
+                else:
+                    self.projections.append(packed_projection(rank.put, packed, m, codes))
                 rank.nbytes += len(codes)
                 return
             if isinstance(w, QuantizedWeight):
@@ -255,17 +259,24 @@ class _Rank:
             if self.format == "gguf" and isinstance(w, GGUFTensor) and w.quantized:
                 packed = w._packed((start, stop))
                 self.nbytes += len(packed.codes)
+                if self.device != CPU:
+                    return packed_projection(self.put, packed, stop - start, packed.codes)
                 return packed
             values = _read(w, (start, stop))
             self.nbytes += 4 * len(values)
             return values
 
-        step = _LIMIT // cfg.width
+        # Bound transient graph expressions for large output heads on Metal.
+        # WebGPU fuses unpacking into the dot and can use the maximum tile.
+        limit = 2**21 if self.format == "gguf" and self.device == METAL else _LIMIT
+        step = max(1, limit // cfg.width)
         for a in range(first, last, step):
             b = min(a + step, last)
             emb = vocab_rows("model.embed_tokens.weight", a, b)
             head = emb if cfg.tie_embeddings else vocab_rows("lm_head.weight", a, b)
-            dest = head if self.device == CPU else self.put((b - a, cfg.width), head)
+            dest = head
+            if self.device != CPU and not isinstance(head, Projection):
+                dest = self.put((b - a, cfg.width), head)
             self.vocab.append((a, b, emb, dest))
 
     def put(self, shape, data):
@@ -318,13 +329,10 @@ class ParallelLM:
     def __init__(self, cfg, weights, mesh, dtype, block_size, kv_dtype, tokenizer=None, eos_ids=()):
         if not isinstance(mesh, DeviceMesh):
             raise TypeError("Expected DeviceMesh")
-        if dtype == "gguf" and (
-            any(d != CPU for d in mesh.devices)
-            or not isinstance(weights.get("model.embed_tokens.weight"), GGUFTensor)
-        ):
-            raise ValueError("Packed gguf execution requires GGUF weights and an all-CPU mesh")
+        if dtype == "gguf" and not isinstance(weights.get("model.embed_tokens.weight"), GGUFTensor):
+            raise ValueError("Packed gguf execution requires GGUF weights")
         if dtype not in ("float32", "int4", "int8", "gguf") or kv_dtype not in ("float16", "float32"):
-            raise ValueError("Expected float32, int4 or int8 projections and float32 or float16 KV")
+            raise ValueError("Expected gguf, float32, int4 or int8 weights and float32 or float16 KV")
         if kv_dtype == "float16" and CPU in mesh.devices:
             raise ValueError("FP16 KV storage requires an all-GPU mesh")
         if type(block_size) is not int or not 1 <= block_size <= _LIMIT:
@@ -452,6 +460,7 @@ class _RankState:
             "Q",
             [p.head_dim, c.width, p.heads, p.kv_heads, p.hidden, c.context_length, p.rope_base, pages, block],
         )
+        self.vocab_plans = OrderedDict()
         self.plans = OrderedDict()
         self.hits = self.builds = self.submissions = self.input_bytes = self.partial_bytes = 0
         self.logit_bytes = 0
@@ -475,6 +484,9 @@ class _RankState:
                 )
 
     def close(self):
+        for plan in self.vocab_plans.values():
+            plan.close()
+        self.vocab_plans.clear()
         for plan in self.plans.values():
             plan.close()
         self.plans.clear()
@@ -530,19 +542,38 @@ class _RankState:
         self.partial_bytes += 4 * len(values)
         return values
 
+    def packed_vocab(self, proj, batch, values, *, gather=False):
+        key = id(proj), batch, gather
+        plan = self.vocab_plans.pop(key, None)
+        if plan is None:
+            if len(self.vocab_plans) >= 2 * len(self.rank.vocab) + 4:
+                self.vocab_plans.popitem(last=False)[1].close()
+            plan = VocabPlan(proj, batch, gather)
+            self.builds += 1
+        else:
+            self.hits += 1
+        self.vocab_plans[key] = plan
+        result = plan.execute(values)
+        self.input_bytes += len(values) * 4
+        if gather:
+            self.partial_bytes += len(result) * 4
+        else:
+            self.logit_bytes += len(result) * 4
+        self.submissions += 1
+        return result
+
     def output(self, x, batch):
         rank = self.rank
         d = rank.spec.width
         results = []
         inp = None
-        if rank.device != CPU:
-            inp = upload(_leaf((batch, d), x), rank.device)
-            self.input_bytes += len(x) * 4
         try:
             for start, stop, _, weight in rank.vocab:
                 n = stop - start
                 _shape((batch, n))
-                if inp is None:
+                if isinstance(weight, Projection):
+                    data = self.packed_vocab(weight, batch, x)
+                elif rank.device == CPU:
                     l = self.layout[:]
                     l[4] = n
                     l.extend((batch, 2, 0))
@@ -553,6 +584,9 @@ class _RankState:
                         weight = array("f")
                     data = _native.mesh_part(l, x, weight, codes, array("Q"), array("f"), 1e-6, batch * n)
                 else:
+                    if inp is None:
+                        inp = upload(_leaf((batch, d), x), rank.device)
+                        self.input_bytes += len(x) * 4
                     result = inp.matmul(weight, transpose_right=True)
                     try:
                         data = result.cpu()._read()
@@ -634,21 +668,33 @@ class MeshState:
         c = model.config
         batch = len(plan.spans)
         _shape((batch, c.vocab_size))
-        x = array("f")
-        for token in plan.tokens:
+        x = _native.zeros(len(plan.tokens) * c.width)
+        # Gather only the requested rows, once per touched vocabulary chunk.
+        pending = {}
+        for j, token in enumerate(plan.tokens):
             for rank in self.ranks:
                 for a, b, emb, _ in rank.rank.vocab:
                     if a <= token < b:
                         pos = (token - a) * c.width
-                        x.extend(
-                            emb.row(token - a) if isinstance(emb, _PackedRows) else emb[pos : pos + c.width]
-                        )
+                        if isinstance(emb, Projection):
+                            _, _, requests = pending.setdefault(a, (rank, emb, []))
+                            requests.append((j, token - a))
+                        else:
+                            row = (
+                                emb.row(token - a) if isinstance(emb, _PackedRows) else emb[pos : pos + c.width]
+                            )
+                            x[j * c.width : (j + 1) * c.width] = row
                         break
                 else:
                     continue
                 break
             else:
                 raise ValueError("Embedding index is out of bounds")
+        for owner, emb, requests in pending.values():
+            ids = [token for _, token in requests]
+            selected = owner.packed_vocab(emb, len(ids), ids, gather=True)
+            for i, (j, _) in enumerate(requests):
+                x[j * c.width : (j + 1) * c.width] = selected[i * c.width : (i + 1) * c.width]
         req = plan.requests()
         indices = plan.indices() if self.has_gpu else None
         count = len(self.groups)

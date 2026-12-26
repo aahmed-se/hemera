@@ -1,0 +1,231 @@
+namespace hemera
+
+// The two typed views below alias one packed MTLBuffer. Unpack complete
+// blocks in parallel. A scale is read once per block and broadcast over
+// its lanes. No per-weight gather tables or host-side FP32 copies.
+priv fn ggml_const(g: Object, x: f64) -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs { return MetalGraphSys.scalar(g, x, 0x10000020) }
+    fail Error.BackendUnavailable
+}
+
+priv fn ggml_span(g: Object, x: Object, first: u64, n: u64)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let view = MetalGraphSys.column_span(g, x, 1, first.to_i64(), n.to_i64(), 0)
+        return MetalGraphSys.cast_type(g, view, 0x10000020, 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+// Byte values are exact FP32 integers. Division by a power of two and
+// floor implement an unsigned right shift. The remainder is the low field.
+priv fn ggml_split(g: Object, x: Object, step: f64)
+        -> (Object, Object) needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let base = ggml_const(g, step)?
+        let hi = MetalGraphSys.floor(g, MetalGraphSys.div(g, x, base, 0), 0)
+        let lo = MetalGraphSys.sub(g, x, MetalGraphSys.mul(g, hi, base, 0), 0)
+        return (lo, hi)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn ggml_signed_bytes(g: Object, x: Object) -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let (lo, sign) = ggml_split(g, x, 128.0f64)?
+        return MetalGraphSys.sub(g, lo, MetalGraphSys.mul(g, sign, ggml_const(g, 128.0f64)?, 0), 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+// Concatenate consecutive bit planes low-first within each group, then
+// restore block order. Group width differs between the low and high codes.
+priv fn ggml_planes(g: Object, x: Object, blocks: u64, width: u64, group: u64, bits: u64)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let base = (1u64 << bits).to_f64()
+        let raw = MetalGraphSys.reshape(g, x, graph_shape(blocks * (width / group), group)?, 0)
+        let (lo, hi) = ggml_split(g, raw, base)?
+        let out = lo
+        let rest = hi
+        for _ in 2..(8 / bits) {
+            let (part, next) = ggml_split(g, rest, base)?
+            out = MetalGraphSys.concat(g, out, part, 1, 0)
+            rest = next
+        }
+        out = MetalGraphSys.concat(g, out, rest, 1, 0)
+        return MetalGraphSys.reshape(g, out, graph_shape(blocks, width * (8 / bits))?, 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn ggml_combine(g: Object, lo: Object, hi: Object, step: f64)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        return MetalGraphSys.add(g, lo, MetalGraphSys.mul(g, hi, ggml_const(g, step)?, 0), 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn ggml_small(g: Object, raw: Object, halves: Object, k: u64, bytes: u64, blocks: u64)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let d = ggml_span(g, halves, 0, 1)?
+        if k == 8 {
+            let q = ggml_signed_bytes(g, ggml_span(g, raw, 2, 32)?)?
+            return MetalGraphSys.mul(g, d, q, 0)
+        }
+        let q = ggml_planes(g, ggml_span(g, raw, bytes - 16, 16)?, blocks, 16, 16, 4)?
+        if k == 6 || k == 7 {
+            let high = ggml_planes(g, ggml_span(g, raw, bytes - 20, 4)?, blocks, 4, 1, 1)?
+            q = ggml_combine(g, q, high, 16.0f64)?
+        }
+        if k == 3 || k == 7 {
+            return MetalGraphSys.add(g, MetalGraphSys.mul(g, d, q, 0), ggml_span(g, halves, 1, 1)?, 0)
+        }
+        let zero = ggml_const(g, if k == 2 { 8.0f64 } else { 16.0f64 })?
+        return MetalGraphSys.mul(g, d, MetalGraphSys.sub(g, q, zero, 0), 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+// Q4_K and Q5_K share eight six-bit multipliers. The top bits of the
+// first four bytes supply the two high bits of the other four values.
+priv fn ggml_multipliers(g: Object, first: Object, tail: Object)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let (lo, hi) = ggml_split(g, first, 64.0f64)?
+        return MetalGraphSys.concat(g, lo, ggml_combine(g, tail, hi, 16.0f64)?, 1, 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn ggml_k(g: Object, raw: Object, halves: Object, k: u64, bytes: u64, blocks: u64)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let wide = k == 12 || k == 13
+        let group = if wide { 32u64 } else { 16u64 }
+        let groups = blocks * (256 / group)
+        let mult_shape = graph_shape(groups, 1)?
+        let q = raw
+        let s = raw
+        let m = raw
+        let first = if k == 10 { 40u64 } else if wide { 0u64 } else { bytes / 2 - 1 }
+        let d = ggml_span(g, halves, first, 1)?
+        if wide {
+            let (sl, ml) = ggml_split(g, ggml_span(g, raw, 12, 4)?, 16.0f64)?
+            s = ggml_multipliers(g, ggml_span(g, raw, 4, 4)?, sl)?
+            m = ggml_multipliers(g, ggml_span(g, raw, 8, 4)?, ml)?
+            q = ggml_planes(g, ggml_span(g, raw, bytes - 128, 128)?, blocks, 128, 32, 4)?
+            if k == 13 {
+                let hi = ggml_planes(g, ggml_span(g, raw, 16, 32)?, blocks, 32, 32, 1)?
+                q = ggml_combine(g, q, hi, 16.0f64)?
+            }
+        } else if k == 14 {
+            let lo = ggml_planes(g, ggml_span(g, raw, 0, 128)?, blocks, 128, 64, 4)?
+            let hi = ggml_planes(g, ggml_span(g, raw, 128, 64)?, blocks, 64, 32, 2)?
+            q = MetalGraphSys.sub(g, ggml_combine(g, lo, hi, 16.0f64)?, ggml_const(g, 32.0f64)?, 0)
+            s = ggml_signed_bytes(g, ggml_span(g, raw, 192, 16)?)?
+        } else if k == 11 {
+            let low = ggml_planes(g, ggml_span(g, raw, 96, 8)?, blocks, 8, 8, 4)?
+            let high = ggml_planes(g, ggml_span(g, raw, 104, 4)?, blocks, 4, 4, 2)?
+            s = MetalGraphSys.sub(g, ggml_combine(g, low, high, 16.0f64)?, ggml_const(g, 32.0f64)?, 0)
+            let lo = ggml_planes(g, ggml_span(g, raw, 32, 64)?, blocks, 64, 32, 2)?
+            let hi = ggml_planes(g, ggml_span(g, raw, 0, 32)?, blocks, 32, 32, 1)?
+            q = MetalGraphSys.sub(g, ggml_combine(g, lo, hi, 4.0f64)?, ggml_const(g, 4.0f64)?, 0)
+        } else {
+            let (lo, hi) = ggml_split(g, ggml_span(g, raw, 0, 16)?, 16.0f64)?
+            s = lo
+            m = hi
+            q = ggml_planes(g, ggml_span(g, raw, 16, 64)?, blocks, 64, 32, 2)?
+        }
+        let scale = MetalGraphSys.reshape(g, MetalGraphSys.mul(g, d, s, 0), mult_shape, 0)
+        let levels = MetalGraphSys.reshape(g, q, graph_shape(groups, group)?, 0)
+        let result = MetalGraphSys.mul(g, scale, levels, 0)
+        if wide || k == 10 {
+            let bias = MetalGraphSys.mul(g, m, ggml_span(g, halves, first + 1, 1)?, 0)
+            result = MetalGraphSys.sub(g, result, MetalGraphSys.reshape(g, bias, mult_shape, 0), 0)
+        }
+        return result
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn ggml_metal(plan: DecodeGraph, h: [u64], rows: u64, cols: u64, ids: Object, selected: u64)
+        -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
+    if h.len() != 4 || h[0] == 0 || h[1] != 0 || h[2] < 100 { fail Error.Shape }
+    let _ = size(rows, cols)?
+    let kind = h[2] - 100
+    let (tile, bytes) = ggml_geometry(kind)?
+    let stride = ggml_stride(kind, h[3], cols)?
+    if std.os.target() is .MacOs {
+        let buf = Object { raw: h[0] }
+        if MetalSys.length(buf) != (stride * rows + 3) / 4 * 4 { fail Error.Shape }
+        let g = plan.g
+        let shape = graph_shape(rows, stride)?
+        let halves = graph_shape(rows, stride / 2)?
+        let codes = MetalGraphSys.placeholder(g, shape, 8, 0)
+        let scales = MetalGraphSys.placeholder(g, halves, 0x10000010, 0)
+        bind_graph(plan.feeds, codes, buf, shape, 8)?
+        bind_graph(plan.feeds, scales, buf, halves, 0x10000010)?
+        if ids.raw != 0 {
+            codes = MetalGraphSys.gather(g, codes, ids, 0, 0, 0)
+            scales = MetalGraphSys.gather(g, scales, ids, 0, 0, 0)
+        }
+        let blocks = selected * (stride / bytes)
+        let raw = MetalGraphSys.reshape(g, codes, graph_shape(blocks, bytes)?, 0)
+        let half = MetalGraphSys.reshape(g, scales, graph_shape(blocks, bytes / 2)?, 0)
+        let decoded = if kind < 10 { ggml_small(g, raw, half, kind, bytes, blocks)? }
+            else { ggml_k(g, raw, half, kind, bytes, blocks)? }
+        let padded = stride / bytes * tile
+        let matrix = MetalGraphSys.reshape(g, decoded, graph_shape(selected, padded)?, 0)
+        if padded == cols { return matrix }
+        return MetalGraphSys.column_span(g, matrix, 1, h[3].to_i64(), cols.to_i64(), 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+// Standalone vocabulary lookup and output projection. Decoder blocks use
+// the same packed expression within the existing mesh graph.
+priv fn ggml_graph(l: [u64], h: [u64], mut handles: [u64])
+        needs { MetalSys, MetalGraphSys } fails { Error } {
+    if l.len() != 4 || h.len() != 6 || handles.len() != 4 || l[3] > 1 { fail Error.Shape }
+    let n = l[0]
+    let rows = l[1]
+    let cols = l[2]
+    let _ = size(n, cols)?
+    if l[3] == 0 { let _ = size(n, rows)? }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let queue = require_object(MetalSys.queue(device))?
+        errdefer MetalSys.release(queue)
+        let g = require_object(MetalGraphSys.new_object(MetalGraphSys.graph_class()))?
+        errdefer MetalSys.release(g)
+        let plan = DecodeGraph { g, feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
+            outputs: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()) }
+        if l[3] == 1 {
+            let index = decode_bind(plan, h[0], n, 1, 0x20000020)?
+            let ids = MetalGraphSys.reshape(g, index, graph_vector(n)?, 0)
+            let out = ggml_metal(plan, h[2..6], rows, cols, ids, n)?
+            decode_result(plan, h[1], out, n, cols, 0x10000020)?
+        } else {
+            let x = decode_bind(plan, h[0], n, cols)?
+            let out = decode_linear(plan, x, h[2..6], rows, cols)?
+            decode_result(plan, h[1], out, n, rows, 0x10000020)?
+        }
+        handles[0] = g.raw
+        handles[1] = queue.raw
+        handles[2] = MetalSys.retain(plan.feeds).raw
+        handles[3] = MetalSys.retain(plan.outputs).raw
+    } else { fail Error.BackendUnavailable }
+}
+
+@export("hm_gguf_graph")
+pub fn metal_gguf_graph(l: [u64], h: [u64], mut handles: [u64]) -> i32 {
+    provide { MetalSys, MetalGraphSys } {
+        try { ggml_graph(l, h, mut handles)?; 0 } catch { err => status(err) }
+    }
+}

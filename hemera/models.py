@@ -5,7 +5,6 @@ import math
 from pathlib import Path
 import re
 
-from .devices import CPU
 from .gguf import GGUFFile
 from .hf_tokenizer import HFTokenizer
 from .mesh import DeviceMesh
@@ -297,7 +296,7 @@ def _gguf_spec(file, limit):
 def from_gguf(
     source, *, mesh=None, device=None, dtype=None, kv_dtype="float32", block_size=64, context_length=None
 ) -> ParallelLM:
-    """Load a local GGUF decoder. CPU meshes preserve quantized blocks by default."""
+    """Load a local GGUF decoder. All devices preserve quantized blocks by default."""
     if mesh is not None and device is not None:
         raise ValueError("Use either a mesh or a device")
     if mesh is None:
@@ -305,7 +304,7 @@ def from_gguf(
     if not isinstance(mesh, DeviceMesh):
         raise TypeError("Expected DeviceMesh")
     if dtype is None:
-        dtype = "gguf" if all(d == CPU for d in mesh.devices) else "float32"
+        dtype = "gguf"
     with GGUFFile(source) as file:
         spec = _gguf_spec(file, context_length)
         weights = _gguf_weights(file)

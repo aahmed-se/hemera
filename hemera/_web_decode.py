@@ -151,6 +151,10 @@ class WebPlan:
                 """, final=final, a=x, w=weight._live(), y=normed, **({"m":m} if final else {}))
 
         def linear(src, proj, dest):
+            if proj and proj.kind >= 100:
+                from ._web_gguf import packed_step
+                self.steps.append(packed_step(self.engine, proj, n, src, dest))
+                return
             rows, cols = (proj.rows, proj.cols) if proj else (vocab, d)
             bindings: dict[str,Any] = {"w": proj.weight._live() if proj else table}
             value = "let weight = w[p];"

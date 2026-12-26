@@ -1,4 +1,4 @@
-# Hemera 0.41 development checks
+# Hemera 0.42 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 

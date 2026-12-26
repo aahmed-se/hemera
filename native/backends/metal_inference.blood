@@ -47,10 +47,14 @@ priv fn decode_norm(plan: DecodeGraph, x: Object, raw: u64, n: u64, d: u64)
 priv fn decode_linear(plan: DecodeGraph, x: Object, h: [u64], rows: u64, cols: u64)
         -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
     let elements = size(rows, cols)?
-    if h.len() != 4 || h[2] > 2 { fail Error.Shape }
+    if h.len() != 4 || (h[2] > 2 && h[2] < 100) { fail Error.Shape }
     if std.os.target() is .MacOs {
         let g = plan.g
         let fp = 0x10000020u32
+        if h[2] >= 100 {
+            let w = ggml_metal(plan, h, rows, cols, Object { raw: 0 }, rows)?
+            return MetalGraphSys.mm(g, x, MetalGraphSys.transpose(g, w, 0, 1, 0), 0)
+        }
         if h[2] == 0 {
             let w = decode_bind(plan, h[0], rows, cols)?
             return MetalGraphSys.mm(g, x, MetalGraphSys.transpose(g, w, 0, 1, 0), 0)
