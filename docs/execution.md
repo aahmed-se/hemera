@@ -2,7 +2,9 @@
 
 Use [`hm.plan`](planning.md) to check tensor sizes and host, device or unified memory budgets before training. A plan can target a remote machine without initializing a GPU.
 
-Hemera supports CUDA-free GPU execution, mixed-precision matrix inputs, streaming attention and synchronous data parallelism. The host tape, FP32 master parameters, normalization, attention, loss and AdamW still run in Blood on the CPU. GPU backends handle matrix products. Each worker holds a whole model and optimizer. Plan memory for both the host and device copies.
+Hemera supports CUDA-free GPU execution, mixed-precision matrix inputs, streaming attention and synchronous data parallelism. In the general mini-GPT trainer, the host tape, FP32 master parameters, normalization, attention, loss and AdamW run in Blood on the CPU. GPU backends handle matrix products. Each worker holds a whole model and optimizer. Plan memory for both the host and device copies.
+
+The [resident training example](resident-training.md) uses a smaller decoder and a separate FP32 stream tape. Its full forward pass, gradients and optimizer buffers stay on the selected device. The host controls graph traversal and schedules the work.
 
 For manual pipelines, [asynchronous streams](streams.md) queue transfers and products with dependency tracking. Try `python3 -m examples.pipeline --device metal` on a supported Mac. The example reuses two pairs of buffers across batches.
 

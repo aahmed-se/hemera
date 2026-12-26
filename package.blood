@@ -1,6 +1,6 @@
 Package {
     name: "hemera"
-    version: "0.19.0-dev.0"
+    version: "0.20.0-dev.0"
     entry: "hemera.demo.main"
     toolchain: "0.0.22"
     deps: [Dep { name: "arrow", source: .Blood, caps: [] }]
@@ -29,7 +29,34 @@ Package {
             "encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:",
             "commit",
             "waitUntilCompleted",
-            "status"]
-        macos: Link { frameworks: ["Accelerate", "Metal", "MetalPerformanceShaders", "Foundation"] }
+            "status",
+            "MPSGraph",
+            "MPSGraphTensorData",
+            "NSNumber",
+            "NSMutableArray",
+            "NSMutableDictionary",
+            "new",
+            "array",
+            "dictionary",
+            "numberWithUnsignedLongLong:",
+            "addObject:",
+            "setObject:forKey:",
+            "initWithMTLBuffer:shape:dataType:",
+            "placeholderWithShape:dataType:name:",
+            "constantWithScalar:dataType:",
+            "constantWithScalar:shape:dataType:",
+            "broadcastTensor:toShape:name:",
+            "additionWithPrimaryTensor:secondaryTensor:name:",
+            "subtractionWithPrimaryTensor:secondaryTensor:name:",
+            "multiplicationWithPrimaryTensor:secondaryTensor:name:",
+            "divisionWithPrimaryTensor:secondaryTensor:name:",
+            "sigmoidWithTensor:name:",
+            "exponentWithTensor:name:",
+            "logarithmWithTensor:name:",
+            "squareRootWithTensor:name:",
+            "reductionSumWithTensor:axis:name:",
+            "reductionMaximumWithTensor:axis:name:",
+            "runWithMTLCommandQueue:feeds:targetOperations:resultsDictionary:"]
+        macos: Link { frameworks: ["Accelerate", "Metal", "MetalPerformanceShaders", "MetalPerformanceShadersGraph", "Foundation"] }
     }
 }

@@ -9,10 +9,16 @@ from .tensor import Tensor, _Node
 
 class _Optimizer:
     def __init__(self, params, lr=0.01):
+        from .streams import StreamTensor
+        from .devices import require_same_device
         self.params = tuple(dict.fromkeys(params))
-        if not self.params or any(not isinstance(p, Tensor) or not p.is_leaf or
+        self._resident = bool(self.params) and isinstance(self.params[0], StreamTensor)
+        expected = StreamTensor if self._resident else Tensor
+        if not self.params or any(not isinstance(p, expected) or not p.is_leaf or
                                   not p.requires_grad for p in self.params):
-            raise ValueError("Expected at least one gradient-tracked leaf tensor")
+            raise ValueError("Expected gradient-tracked leaf tensors on the host or a single stream")
+        if self._resident:
+            require_same_device(*self.params)
         self.lr = float(lr)
         self._validate()
 
@@ -29,6 +35,9 @@ class _Optimizer:
 
     def step(self):
         self._validate()
+        if self._resident:
+            from ._reverse import step
+            return step(self)
         for p in self.params:
             old = p._node
             if old.grad is None:

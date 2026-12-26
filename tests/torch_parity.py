@@ -162,31 +162,80 @@ def cases(lib, functional, oracle):
         yield params[name]
 
 
+def resident_cases(lib, functional, stream=None):
+    """Compare tied projections and the optimizer buffers after several updates."""
+    rng = random.Random(742)
+    for name, options in [("SGD", {"momentum": 0.7}), ("Adam", {}), ("AdamW", {"weight_decay": 0.2})]:
+        def place(rows, cols, track):
+            host = lib.tensor([[rng.uniform(-0.5, 0.5) for _ in range(cols)] for _ in range(rows)])
+            if stream is None:
+                return host.requires_grad_(track)
+            return stream.upload(host, requires_grad=track)
+
+        w = place(5, 4, True)
+        x = place(3, 5, False)
+        target = lib.tensor([[1., 0., 0., 0., 0.], [0., 0., 0.5, 0.5, 0.], [0., 0., 0., 1., 0.]])
+        if stream is not None:
+            target = stream.upload(target)
+        opt = getattr(lib.optim, name)([w], lr=0.03, **options)
+        for _ in range(3):
+            opt.zero_grad()
+            hidden = x @ w
+            hidden = hidden * hidden.sigmoid()
+            logits = hidden @ w.mT if stream is None else hidden.matmul(w, transpose_right=True)
+            loss = functional.cross_entropy(logits, target)
+            loss.backward()
+            opt.step()
+        yield loss
+        yield w.grad
+        yield w
+        if stream is None:
+            keys = ["momentum_buffer"] if name == "SGD" else ["exp_avg", "exp_avg_sq"]
+            for key in keys:
+                yield opt.state[w][key]
+        elif name == "SGD":
+            yield opt.velocity[w]
+        else:
+            yield from opt.moments[w][:2]
+
+
 def oracle_main():
     import torch
     import torch.nn.functional as F
     torch.set_num_threads(1)
-    values = [(list(t.shape), t.detach().reshape(-1).tolist()) for t in cases(torch, F, True)]
-    print(json.dumps([torch.__version__, values], allow_nan=False))
+
+    def serialize(tensors):
+        return [(list(t.shape), t.detach().reshape(-1).tolist()) for t in tensors]
+
+    print(json.dumps([torch.__version__, serialize(cases(torch, F, True)),
+                      serialize(resident_cases(torch, F))], allow_nan=False))
+
+
+def compare(mode, results, expected, version):
+    worst = 0.0
+    for i, (x, (shape, values)) in enumerate(zip(results, expected, strict=True)):
+        if list(x.shape) != shape:
+            raise AssertionError(f"{mode} case {i} shape {x.shape} vs {shape}")
+        for a, b in zip(x._read(), values, strict=True):
+            if not math.isfinite(a) or abs(a - b) > 2e-5 + 2e-5 * abs(b):
+                raise AssertionError(f"{mode} case {i} got {a}, expected {b}")
+            worst = max(worst, abs(a - b))
+    print(f"{mode} passed {len(expected)} comparisons with PyTorch {version}. "
+          f"Maximum absolute difference {worst:.3g}")
 
 
 def main():
     import hemera as hm
     python = os.environ.get("TORCH_PYTHON", sys.executable)
     data = subprocess.check_output([python, str(Path(__file__).resolve()), "--oracle"], text=True)
-    version, expected = json.loads(data)
+    version, expected, resident = json.loads(data)
     for mode in hm.available_backends():
-        worst = 0.0
         with hm.backend(mode):
-            for i, (x, (shape, values)) in enumerate(zip(cases(hm, hm.nn, False), expected, strict=True)):
-                if list(x.shape) != shape:
-                    raise AssertionError(f"{mode} case {i} shape {x.shape} vs {shape}")
-                for a, b in zip(x._read(), values, strict=True):
-                    if not math.isfinite(a) or abs(a - b) > 2e-5 + 2e-5 * abs(b):
-                        raise AssertionError(f"{mode} case {i} got {a}, expected {b}")
-                    worst = max(worst, abs(a - b))
-        print(f"{mode} passed {len(expected)} comparisons with PyTorch {version}. "
-              f"Maximum absolute difference {worst:.3g}")
+            compare(mode, cases(hm, hm.nn, False), expected, version)
+    for mode in ["cpu", *(d for d in ("metal", "webgpu") if d in hm.available_backends())]:
+        with hm.Stream(mode) as stream:
+            results = (t.cpu() for t in resident_cases(hm, hm.nn, stream))
+            compare(f"stream/{mode}", results, resident, version)
 
 
 if __name__ == "__main__":

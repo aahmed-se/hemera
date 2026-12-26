@@ -2,6 +2,8 @@
 
 For indexed datasets, gradient accumulation, schedules, checkpointing and the parallel CPU backend, see [resumable training](pretraining.md).
 
+For FP32 training on Metal and WebGPU, see the [resident decoder and stream optimizers](resident-training.md).
+
 See the [language model training guide](language-models.md) for decoder configuration, training and generation.
 
 See [typed storage and views](storage.md) and [streaming data and weights](streaming.md) for the development build. Use `make inplace` to rebuild the native engine before importing the Python package.

@@ -1,0 +1,75 @@
+namespace hemera
+
+/// Reverse rule for an FP32 matrix product with two rank-two operands.
+pub fn MetalTensor.matmul_backward(a: MetalTensor, b: MetalTensor, grad: MetalTensor)
+        -> (MetalTensor, MetalTensor) needs { MetalSys } fails { Error } {
+    if a.buffer.half || b.buffer.half || grad.buffer.half || a.buffer.dims.len() != 2 ||
+            b.buffer.dims.len() != 2 { fail Error.Shape }
+    let plan = layout(a.buffer.dims, b.buffer.dims, false, false)?
+    if !same(output_shape(plan), grad.buffer.dims) { fail Error.Shape }
+    let left = grad.matmul(b, .Right)?
+    errdefer MetalTensor.release(move left)
+    let right = a.matmul(grad, .Left)?
+    (move left, move right)
+}
+
+/// The residual is also the derivative of half the squared error sum.
+pub fn MetalTensor.difference(a: MetalTensor, b: MetalTensor)
+        -> MetalTensor needs { MetalSys, MetalGraphSys } fails { Error } {
+    if a.buffer.half || b.buffer.half || !same(a.buffer.dims, b.buffer.dims) { fail Error.Shape }
+    let n = count(a.buffer.dims)?
+    let out = metal_graph(1, 1, n, [a.buffer.handle.raw, b.buffer.handle.raw], [1.0f32, -1.0f32], 0)?
+    MetalTensor { buffer: BufferView { handle: out, dims: dimensions(a.buffer.dims), half: false } }
+}
+
+/// One independent pair of resident FP32 moments for a single parameter.
+pub linear struct MetalAdamW {
+    priv first: Object, priv second: Object, priv dims: Vec<u64>, priv steps: u64
+}
+
+pub fn MetalAdamW.init(weight: MetalTensor) -> MetalAdamW needs { MetalSys, MetalGraphSys } fails { Error } {
+    if weight.buffer.half { fail Error.Shape }
+    validate_buffer(weight.buffer)?
+    let n = count(weight.buffer.dims)?
+    let first = metal_graph(8, 1, n, [], [0.0f32], 0)?
+    errdefer release_temporary(first, 0)
+    let second = metal_graph(8, 1, n, [], [0.0f32], 0)?
+    MetalAdamW { first, second, dims: dimensions(weight.buffer.dims), steps: 0 }
+}
+
+pub fn MetalAdamW.release(move opt: MetalAdamW) needs { MetalSys } {
+    let MetalAdamW { first, second, dims: _, steps: _ } = move opt
+    release_temporary(first, 0)
+    release_temporary(second, 0)
+}
+
+/// Only publish new handles after all three results have completed successfully.
+pub fn MetalAdamW.step(mut opt: MetalAdamW, mut weight: MetalTensor, grad: MetalTensor,
+        lr: f32, decay: f32 = 0.01f32, b1: f32 = 0.9f32, b2: f32 = 0.999f32, eps: f32 = 0.00000001f32)
+        needs { MetalSys, MetalGraphSys } fails { Error } {
+    if !valid_adam(b1, b2, eps) || lr < 0.0f32 || decay < 0.0f32 || !(lr * decay).is_finite() {
+        fail Error.InvalidOptimizer
+    }
+    if weight.buffer.half || grad.buffer.half || !same(weight.buffer.dims, opt.dims) ||
+            !same(grad.buffer.dims, opt.dims) { fail Error.Shape }
+    let n = count(opt.dims)?
+    let k = opt.steps + 1
+    let g = grad.buffer.handle.raw
+    let rate = lr / (1.0f32 - std.f32.pow(b1, k.to_f32()))
+    let correction = 1.0f32 / (1.0f32 - std.f32.pow(b2, k.to_f32()))
+    let m = metal_graph(1, 1, n, [opt.first.raw, g], [b1, 1.0f32 - b1], 0)?
+    errdefer release_temporary(m, 0)
+    let square = metal_graph(2, 1, n, [g, g], [], 0)?
+    defer release_temporary(square, 0)
+    let v = metal_graph(1, 1, n, [opt.second.raw, square.raw], [b2, 1.0f32 - b2], 0)?
+    errdefer release_temporary(v, 0)
+    let next = metal_graph(10, 1, n, [weight.buffer.handle.raw, m.raw, v.raw],
+        [1.0f32 - lr * decay, rate, correction, eps], 0)?
+    release_temporary(weight.buffer.handle, 0)
+    release_temporary(opt.first, 0)
+    release_temporary(opt.second, 0)
+    weight.buffer.handle = next
+    opt.first = m
+    opt.second = v
+    opt.steps = k
+}

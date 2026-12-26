@@ -1,0 +1,199 @@
+namespace hemera
+
+// MPSGraph reads and writes the same FP32 MTLBuffers as the matrix backend.
+pub extern service MetalGraphSys {
+    @target(os = "macos")
+    @objc_class("MPSGraph")
+    priv fn graph_class() -> Object;
+    @target(os = "macos")
+    @objc_class("MPSGraphTensorData")
+    priv fn tensor_data_class() -> Object;
+    @target(os = "macos")
+    @objc_class("NSNumber")
+    priv fn number_class() -> Object;
+    @target(os = "macos")
+    @objc_class("NSMutableArray")
+    priv fn array_class() -> Object;
+    @target(os = "macos")
+    @objc_class("NSMutableDictionary")
+    priv fn dictionary_class() -> Object;
+    @target(os = "macos")
+    @objc("new")
+    priv fn new_object(cls: Object) -> Option<Object>;
+    @target(os = "macos")
+    @objc("array")
+    priv fn array(cls: Object) -> Object;
+    @target(os = "macos")
+    @objc("dictionary")
+    priv fn dictionary(cls: Object) -> Object;
+    @target(os = "macos")
+    @objc("numberWithUnsignedLongLong:")
+    priv fn number(cls: Object, n: u64) -> Object;
+    @target(os = "macos")
+    @objc("addObject:")
+    priv fn push(array: Object, value: Object);
+    @target(os = "macos")
+    @objc("setObject:forKey:")
+    priv fn put(dict: Object, value: Object, key: Object);
+    @target(os = "macos")
+    @objc("initWithMTLBuffer:shape:dataType:")
+    priv fn data(obj: Object, buffer: Object, shape: Object, dtype: u32) -> Option<Object>;
+    @target(os = "macos")
+    @objc("placeholderWithShape:dataType:name:")
+    priv fn placeholder(graph: Object, shape: Object, dtype: u32, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("constantWithScalar:dataType:")
+    priv fn scalar(graph: Object, x: f64, dtype: u32) -> Object;
+    @target(os = "macos")
+    @objc("constantWithScalar:shape:dataType:")
+    priv fn fill(graph: Object, x: f64, shape: Object, dtype: u32) -> Object;
+    @target(os = "macos")
+    @objc("broadcastTensor:toShape:name:")
+    priv fn expand(graph: Object, x: Object, shape: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("additionWithPrimaryTensor:secondaryTensor:name:")
+    priv fn add(graph: Object, x: Object, y: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("subtractionWithPrimaryTensor:secondaryTensor:name:")
+    priv fn sub(graph: Object, x: Object, y: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("multiplicationWithPrimaryTensor:secondaryTensor:name:")
+    priv fn mul(graph: Object, x: Object, y: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("divisionWithPrimaryTensor:secondaryTensor:name:")
+    priv fn div(graph: Object, x: Object, y: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("sigmoidWithTensor:name:")
+    priv fn sigmoid(graph: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("exponentWithTensor:name:")
+    priv fn exp(graph: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("logarithmWithTensor:name:")
+    priv fn log(graph: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("squareRootWithTensor:name:")
+    priv fn sqrt(graph: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("reductionSumWithTensor:axis:name:")
+    priv fn sum(graph: Object, x: Object, axis: i64, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("reductionMaximumWithTensor:axis:name:")
+    priv fn maximum(graph: Object, x: Object, axis: i64, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("runWithMTLCommandQueue:feeds:targetOperations:resultsDictionary:")
+    priv fn run(graph: Object, queue: Object, feeds: Object, ops: u64, results: Object);
+}
+
+priv fn graph_shape(rows: u64, cols: u64) -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let shape = MetalGraphSys.array(MetalGraphSys.array_class())
+        MetalGraphSys.push(shape, MetalGraphSys.number(MetalGraphSys.number_class(), rows))
+        MetalGraphSys.push(shape, MetalGraphSys.number(MetalGraphSys.number_class(), cols))
+        return shape
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn bind_graph(dict: Object, key: Object, buffer: Object, shape: Object)
+        needs { MetalSys, MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let alloc = MetalSys.alloc(MetalGraphSys.tensor_data_class())
+        let data = require_object(MetalGraphSys.data(alloc, buffer, shape, 0x10000020))?
+        defer MetalSys.release(data)
+        MetalGraphSys.put(dict, data, key)
+    } else { fail Error.BackendUnavailable }
+}
+
+// Operation codes are shared with hemera/_kernels.py. Matrix products use MPS directly.
+priv fn graph_expr(g: Object, op: i32, x: [Object], p: [f32], shape: Object)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let none = 0u64
+        let constants: Vec<Object> = []
+        for value in p { constants.push(MetalGraphSys.scalar(g, value.to_f64(), 0x10000020)) }
+        if op == 1 {
+            let a = MetalGraphSys.mul(g, x[0], constants[0], none)
+            let b = MetalGraphSys.mul(g, x[1], constants[1], none)
+            return MetalGraphSys.add(g, a, b, none)
+        }
+        if op == 2 { return MetalGraphSys.mul(g, x[0], x[1], none) }
+        if op == 3 { return MetalGraphSys.mul(g, x[0], constants[0], none) }
+        if op == 4 { return MetalGraphSys.sigmoid(g, x[0], none) }
+        if op == 5 { return MetalGraphSys.exp(g, x[0], none) }
+        if op == 6 {
+            let top = MetalGraphSys.maximum(g, x[0], 1, none)
+            let centered = MetalGraphSys.sub(g, x[0], top, none)
+            let total = MetalGraphSys.sum(g, MetalGraphSys.exp(g, centered, none), 1, none)
+            return MetalGraphSys.sub(g, centered, MetalGraphSys.log(g, total, none), none)
+        }
+        if op == 7 { return MetalGraphSys.sum(g, x[0], 1, none) }
+        if op == 8 { return MetalGraphSys.fill(g, p[0].to_f64(), shape, 0x10000020) }
+        if op == 9 || op == 11 { return MetalGraphSys.expand(g, x[0], shape, none) }
+        if op == 10 {
+            let w = MetalGraphSys.mul(g, x[0], constants[0], none)
+            let numer = MetalGraphSys.mul(g, x[1], constants[1], none)
+            let variance = MetalGraphSys.mul(g, x[2], constants[2], none)
+            let denom = MetalGraphSys.add(g, MetalGraphSys.sqrt(g, variance, none), constants[3], none)
+            return MetalGraphSys.sub(g, w, MetalGraphSys.div(g, numer, denom, none), none)
+        }
+        if op == 12 { return MetalGraphSys.sum(g, x[0], 0, none) }
+        fail Error.Shape
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst: u64)
+        -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
+    let _ = count([rows, cols])?
+    if op < 1 || op > 12 { fail Error.Shape }
+    let inputs = if op == 1 || op == 2 { 2u64 } else if op == 8 { 0u64 } else if op == 10 { 3u64 } else { 1u64 }
+    let params = if op == 1 { 2u64 } else if op == 3 || op == 8 { 1u64 } else if op == 10 { 4u64 } else { 0u64 }
+    if handles.len() != inputs || p.len() != params { fail Error.Shape }
+    for v in p { if !v.is_finite() { fail Error.InvalidOptimizer } }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let queue = require_object(MetalSys.queue(device))?
+        defer MetalSys.release(queue)
+        let g = require_object(MetalGraphSys.new_object(MetalGraphSys.graph_class()))?
+        defer MetalSys.release(g)
+        let feeds = MetalGraphSys.dictionary(MetalGraphSys.dictionary_class())
+        let outputs = MetalGraphSys.dictionary(MetalGraphSys.dictionary_class())
+        let r = if op == 11 { 1u64 } else { rows }
+        let c = if op == 9 { 1u64 } else { cols }
+        let a = if op == 12 { 1u64 } else { rows }
+        let b = if op == 7 { 1u64 } else { cols }
+        let in_shape = graph_shape(r, c)?
+        let out_shape = graph_shape(a, b)?
+        let x: Vec<Object> = []
+        for raw in handles {
+            let buf = Object { raw }
+            if raw == 0 || raw == dst || MetalSys.length(buf) != r * c * 4 { fail Error.Shape }
+            let tensor = MetalGraphSys.placeholder(g, in_shape, 0x10000020, 0u64)
+            bind_graph(feeds, tensor, buf, in_shape)?
+            x.push(tensor)
+        }
+        let y = graph_expr(g, op, x, p, out_shape)?
+        let out = if dst == 0 { require_object(MetalSys.output(device, a * b * 4, 0))? } else { Object { raw: dst } }
+        errdefer release_temporary(out, dst)
+        if MetalSys.length(out) != a * b * 4 { fail Error.Shape }
+        bind_graph(outputs, y, out, out_shape)?
+        MetalGraphSys.run(g, queue, feeds, 0u64, outputs)
+        return out
+    }
+    fail Error.BackendUnavailable
+}
+
+@export("hm_metal_graph")
+pub fn gpu_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], mut dest: [u64]) -> i32 {
+    if dest.len() != 1 { return 1 }
+    provide { MetalSys, MetalGraphSys } {
+        try {
+            dest[0] = metal_graph(op, rows, cols, handles, p, dest[0])?.raw
+            0
+        } catch { err => status(err) }
+    }
+}

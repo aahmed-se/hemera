@@ -30,6 +30,7 @@ for _key, _signature in {
     "hm_metal_upload": _us + _fs + [_i] + _us,
     "hm_metal_release": [_u], "hm_metal_read": [_u, _i] + _fs, "hm_metal_write": [_u, _i] + _fs,
     "hm_metal_product": ([_u] + _us) * 2 + [_i, _f, _f] + _us * 2,
+    "hm_metal_graph": [_i, _u, _u] + _us + _fs + _us,
     "hm_sgd": _fs * 2 + [_f], "hm_momentum": _fs * 3 + [_f, _f],
     "hm_adamw": _fs * 4 + [_u, _f, _f, _f, _f, _f],
     "hm_weighted_mean": _fs + [ct.POINTER(ct.c_double), _n] + _fs,
@@ -218,6 +219,13 @@ def metal_read(handle, count, half):
     values = zeros(count)
     _checked(_lib.hm_metal_read, handle, half, *_slice(values))
     return values
+
+
+def metal_graph(op, rows, cols, buffers, params, dest=0):
+    handle = array("Q", [dest])
+    _checked(_lib.hm_metal_graph, op, rows, cols, *_slice(array("Q", buffers)),
+             *_slice(array("f", params)), *_slice(handle))
+    return handle[0]
 
 
 def metal_product(a, ad, b, bd, flags, alpha, beta, shape, dest):

@@ -1,4 +1,4 @@
-# Asynchronous execution in Hemera 0.19
+# Asynchronous execution in Hemera 0.20
 
 Use a stream when you can prepare the next input or process a previous result while a matrix product runs. This example reads two versions of the same output. Each read sees the value at its position in the queue.
 
@@ -42,7 +42,7 @@ Eight batches should finish with a final sum of 32768. CPU uses the Blood refere
 - `out.addmm_(a, b, alpha=1.0, beta=1.0)` computes `alpha * (a @ b) + beta * out`. Use a separate FP32 output and set `beta=0.0` to overwrite it.
 - `out.cpu_async()` returns an event for an independent FP32 host copy. Use `event.wait(timeout=5)` in synchronous code or `await event` in an asyncio coroutine. The shortcut `out.cpu()` blocks until the copy is complete.
 
-Use a single stream per group of operands. To cross streams, call `other_stream.upload(x.cpu())`. This also applies when both streams use the same physical device. Stream operations do not record gradients. The mini-GPT training loop still uses the synchronous host tape.
+Use a single stream per group of operands. To cross streams, call `other_stream.upload(x.cpu())`. This also applies when both streams use the same physical device. For [resident training](resident-training.md), create a tracked leaf with `stream.parameter(host)`. Ordinary uploads remain untracked by default. The general mini-GPT trainer uses the synchronous host tape.
 
 ## Completion and memory
 

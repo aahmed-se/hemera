@@ -1,0 +1,44 @@
+namespace hemera
+
+test "resident matmul reverse and AdamW agree with the CPU update" {
+    let handle = Vec.filled(1, 0u64)
+    assert gpu_graph(13, 2, 2, [], [], mut handle.view_of_mut()) == 1
+    assert gpu_graph(1, 2, 2, [0], [1.0f32], mut handle.view_of_mut()) == 1
+    if has_metal() == 1 {
+        provide { MetalSys, MetalGraphSys } {
+            let x = MetalTensor.upload([1, 2], [1.0f32, -2.0f32])?
+            defer MetalTensor.release(move x)
+            let w = MetalTensor.upload([2, 1], [2.0f32, 0.5f32])?
+            defer MetalTensor.release(move w)
+            let target = MetalTensor.upload([1, 1], [-1.0f32])?
+            defer MetalTensor.release(move target)
+            let pred = x.matmul(w)?
+            defer MetalTensor.release(move pred)
+            let dy = pred.difference(target)?
+            defer MetalTensor.release(move dy)
+            let (dx, dw) = x.matmul_backward(w, dy)?
+            defer MetalTensor.release(move dx)
+            defer MetalTensor.release(move dw)
+            let result = Vec.filled(2, 0.0f32)
+            dx.read(mut result.view_of_mut())?
+            assert result[0] == 4.0f32 && result[1] == 1.0f32
+            dw.read(mut result.view_of_mut())?
+            assert result[0] == 2.0f32 && result[1] == -4.0f32
+            let opt = MetalAdamW.init(w)?
+            defer MetalAdamW.release(move opt)
+            assert (try opt.step(mut w, dy, 0.1f32)) is .Err(Error.Shape)
+            assert (try opt.step(mut w, dw, -0.1f32)) is .Err(Error.InvalidOptimizer)
+            let expected: Vec<f32> = [2.0f32, 0.5f32]
+            let m = Vec.filled(2, 0.0f32)
+            let v = Vec.filled(2, 0.0f32)
+            for i in 0..3 {
+                opt.step(mut w, dw, 0.1f32)?
+                adamw(mut expected.view_of_mut(), [2.0f32, -4.0f32], mut m.view_of_mut(),
+                    mut v.view_of_mut(), i + 1, 0.1f32)?
+            }
+            w.read(mut result.view_of_mut())?
+            assert (result[0] - expected[0]).abs() < 0.00001f32
+            assert (result[1] - expected[1]).abs() < 0.00001f32
+        }
+    }
+}

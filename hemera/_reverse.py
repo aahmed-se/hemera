@@ -1,0 +1,208 @@
+"""Reverse mode for explicitly placed buffers. The tape holds metadata and handles only."""
+from ctypes import c_float
+from dataclasses import dataclass
+import math
+from typing import TYPE_CHECKING
+
+from ._kernels import Op, dispatch
+from .devices import DeviceError, require_same_device
+from .dtypes import float32
+from .tensor import _record, no_grad
+
+if TYPE_CHECKING:
+    from .streams import StreamTensor
+
+
+@dataclass(frozen=True, slots=True)
+class Node:
+    op: Op | str
+    parents: tuple[StreamTensor, ...]
+    versions: tuple[int, ...]
+    params: tuple
+
+
+def record(result, op, parents, params):
+    if _record.get() and any(t.requires_grad for t in parents):
+        result._node = Node(op, parents, tuple(t._version for t in parents), params)
+        result._tracked = True
+    return result
+
+
+def apply(stream, op, shape, inputs=(), params=(), *, layout=None):
+    if inputs:
+        require_same_device(*inputs)
+        if any(t._stream is not stream or t.dtype != float32 for t in inputs):
+            raise DeviceError("Expected FP32 tensors on one stream")
+    coeffs = tuple(c_float(x).value for x in params)
+    if not all(map(math.isfinite, coeffs)):
+        raise ValueError("Expected finite FP32 coefficients")
+    rows, cols = layout or (math.prod(shape[:-1]), shape[-1] if shape else 1)
+    slots = tuple(t._slot for t in inputs)
+    result = stream._new(shape, float32)
+    args = (stream.device, op, rows, cols, slots, coeffs, result._slot)
+    stream._submit("compute", dispatch, args, reads=slots, write=result._slot)
+    return record(result, op, inputs, coeffs)
+
+
+def fill(stream, shape, value):
+    return apply(stream, Op.FILL, shape, params=(value,))
+
+
+def linear(a, b, alpha=1., beta=1.):
+    require_same_device(a, b)
+    if a.shape != b.shape:
+        # A final-axis bias is repeated over the leading axes.
+        if b.ndim == 1 and a.ndim > 1 and b.shape == a.shape[-1:]:
+            b = apply(a._stream, Op.REPEAT, a.shape, (b,))
+        elif a.ndim == 1 and b.ndim > 1 and a.shape == b.shape[-1:]:
+            a = apply(b._stream, Op.REPEAT, b.shape, (a,))
+        else:
+            raise ValueError("Expected equal shapes or a matching final-axis bias")
+    return apply(a._stream, Op.LINEAR, a.shape, (a, b), (alpha, beta))
+
+
+def scale(x, factor):
+    return apply(x._stream, Op.SCALE, x.shape, (x,), (factor,))
+
+
+def _reduce_batches(x, shape):
+    if x.shape == shape:
+        return x
+    n = math.prod(shape)
+    return apply(x._stream, Op.COL_SUM, shape, (x,), layout=(x.numel() // n, n))
+
+
+def _edges(y, g):
+    node = y._node
+    a, *rest = node.parents
+    s = y._stream
+    match node.op:
+        case "matmul":
+            b, = rest
+            ta, tb = node.params
+            if a.requires_grad:
+                da = (b.matmul(g, transpose_left=tb, transpose_right=True) if ta else
+                      g.matmul(b, transpose_right=not tb))
+                yield a, _reduce_batches(da, a.shape)
+            if b.requires_grad:
+                db = (g.matmul(a, transpose_left=True, transpose_right=ta) if tb else
+                      a.matmul(g, transpose_left=not ta))
+                yield b, _reduce_batches(db, b.shape)
+        case Op.LINEAR:
+            for t, coef in zip(node.parents, node.params, strict=True):
+                if t.requires_grad:
+                    yield t, scale(g, coef)
+        case Op.MUL:
+            b, = rest
+            if a.requires_grad:
+                yield a, g * b
+            if b.requires_grad:
+                yield b, g * a
+        case Op.SCALE:
+            yield a, scale(g, node.params[0])
+        case Op.SIGMOID:
+            yield a, g * (y - y * y)
+        case Op.EXP:
+            yield a, g * y
+        case Op.LOGSM:
+            cols = y.shape[-1]
+            rows = y.numel() // cols
+            total = apply(s, Op.ROW_SUM, (rows, 1), (g,), layout=(rows, cols))
+            yield a, g - y.exp() * apply(s, Op.EXPAND, y.shape, (total,))
+        case Op.ROW_SUM:
+            yield a, apply(s, Op.EXPAND, a.shape, (g,), layout=(1, a.numel()))
+        case Op.REPEAT:
+            yield a, _reduce_batches(g, a.shape)
+        case _:
+            raise RuntimeError(f"Missing derivative for {node.op}")
+
+
+def _order(root):
+    # Check every saved version and gradient before queuing any partial update.
+    seen, order, stack = set(), [], [(root, False)]
+    while stack:
+        t, visited = stack.pop()
+        if visited:
+            order.append(t)
+            continue
+        if t in seen:
+            continue
+        seen.add(t)
+        t._check_live()
+        stack.append((t, True))
+        if t._node is None:
+            if t.grad is not None:
+                t.grad._check_live()
+            continue
+        for parent, saved in zip(t._node.parents, t._node.versions, strict=True):
+            parent._check_live()
+            if saved != parent._version:
+                raise RuntimeError("A stream input changed after forward. Recompute the loss")
+            if parent.requires_grad:
+                stack.append((parent, False))
+    return reversed(order)
+
+
+def backward(root, gradient):
+    if not root.requires_grad:
+        raise RuntimeError("Expected a gradient-tracked stream output")
+    order = _order(root)
+    with no_grad():
+        if gradient is None:
+            if root.numel() != 1:
+                raise ValueError("Supply a matching stream gradient for a non-scalar output")
+            seed = fill(root._stream, root.shape, 1.)
+        else:
+            require_same_device(root, gradient)
+            if gradient.shape != root.shape or gradient.dtype != float32 or gradient.requires_grad:
+                raise ValueError("Expected an untracked FP32 stream gradient of the output shape")
+            seed = scale(gradient, 1.)
+        grads = {root: seed}
+        for y in order:
+            g = grads.pop(y)
+            if y.is_leaf:
+                y._grad = g if y.grad is None else y.grad + g
+            else:
+                for parent, delta in _edges(y, g):
+                    grads[parent] = delta if parent not in grads else grads[parent] + delta
+
+
+def step(optimizer):
+    """Build independent replacements before publishing any new parameter version."""
+    from .optim import SGD
+    active = []
+    for t in optimizer.params:
+        t._check_live()
+        if t.grad is not None:
+            t.grad._check_live()
+            active.append(t)
+    updates = []
+    with no_grad():
+        for t in active:
+            if isinstance(optimizer, SGD):
+                velocity = t.grad
+                if optimizer.momentum:
+                    old = optimizer.velocity.get(t)
+                    velocity = (scale(t.grad, 1.) if old is None else
+                                linear(old, t.grad, optimizer.momentum, 1.))
+                updates.append((t, linear(t, velocity, 1., -optimizer.lr), velocity))
+                continue
+            b1, b2 = (c_float(b).value for b in optimizer.betas)
+            old = optimizer.moments.get(t)
+            if old is None:
+                m, v, k = scale(t.grad, 1-b1), scale(t.grad.square(), 1-b2), 1
+            else:
+                m = linear(old[0], t.grad, b1, 1-b1)
+                v = linear(old[1], t.grad.square(), b2, 1-b2)
+                k = old[2] + 1
+            decay = getattr(optimizer, 'weight_decay', 0.)
+            coeffs = (1 - optimizer.lr * decay, optimizer.lr / (1-b1**k), 1 / (1-b2**k), optimizer.eps)
+            value = apply(t._stream, Op.ADAM, t.shape, (t, m, v), coeffs)
+            updates.append((t, value, [m, v, k]))
+    for t, value, state in updates:
+        t._adopt(value)
+        if isinstance(optimizer, SGD):
+            if optimizer.momentum:
+                optimizer.velocity[t] = state
+        else:
+            optimizer.moments[t] = state

@@ -7,10 +7,11 @@ from threading import Condition, Lock
 from typing import Self, cast
 from weakref import finalize
 
-from . import _native
-from .devices import CPU, METAL, Device, DeviceError, DeviceTensor, _BufferTensor, upload
+from . import _native, _reverse
+from ._kernels import Op
+from .devices import CPU, METAL, Device, DeviceError, DeviceTensor, _BufferTensor, require_same_device, upload
 from .dtypes import DType, float16, float32, encode
-from .tensor import Tensor, _backend, _leaf, _mixed, no_grad
+from .tensor import Tensor, _backend, _leaf, _mixed, _record, no_grad
 
 
 class Event[T]:
@@ -46,6 +47,7 @@ class StreamStats:
     peak_pending: int
     reuses: int
     pooled_bytes: int
+    downloads: int = 0
 
 
 @dataclass(eq=False, slots=True)
@@ -107,7 +109,13 @@ def _download(slot) -> Tensor:
 
 class StreamTensor[*Dims](_BufferTensor[*Dims]):
     """A stream-owned buffer. Enqueue operations directly without waiting for its producer."""
-    __slots__ = ("_shape", "_half", "_stream", "_slot", "_release", "__weakref__")
+    __slots__ = ("_shape", "_half", "_stream", "_slot", "_release", "__weakref__",
+                 "_node", "_tracked", "_grad", "_version")
+    _stream: Stream
+    _node: _reverse.Node | None
+    _tracked: bool
+    _grad: StreamTensor[*Dims] | None
+    _version: int
 
     def __new__(cls):
         raise TypeError("Use Stream.upload() to create a stream tensor")
@@ -117,6 +125,8 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
         obj = object.__new__(cls)
         obj._shape, obj._half = slot.shape, slot.dtype == float16
         obj._stream, obj._slot = stream, slot
+        obj._node = obj._grad = None
+        obj._tracked, obj._version = False, 0
         obj._release = finalize(obj, stream._release, slot)
         return obj
 
@@ -145,13 +155,87 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
 
     def close(self) -> None:
         self._release()
+        self._grad = self._node = None
+
+    @property
+    def requires_grad(self) -> bool:
+        return self._tracked
+
+    @property
+    def is_leaf(self) -> bool:
+        return self._node is None
+
+    @property
+    def grad(self) -> StreamTensor[*Dims] | None:
+        return self._grad
+
+    def zero_grad(self) -> None:
+        self._grad = None
+
+    def backward(self, gradient=None) -> None:
+        """Queue the reverse pass and accumulate FP32 gradients on tracked leaves."""
+        _reverse.backward(self, gradient)
+
+    def _adopt(self, value):
+        # The old slot stays leased by all queued reads, including the update.
+        # The replacement is a private, untracked temporary owned by the optimizer.
+        value._release.detach()
+        self._release()
+        self._slot = value._slot
+        self._release = finalize(self, self._stream._release, self._slot)
+        self._version += 1
+
+    def __add__(self, other):
+        return _reverse.linear(self, other)
+
+    def __sub__(self, other):
+        return _reverse.linear(self, other, 1., -1.)
+
+    def __mul__(self, other):
+        if isinstance(other, (int, float)):
+            return _reverse.scale(self, other)
+        require_same_device(self, other)
+        if self.shape != other.shape:
+            raise ValueError("Stream multiplication expects equal shapes")
+        return _reverse.apply(self._stream, Op.MUL, self.shape, (self, other))
+
+    __rmul__ = __mul__
+
+    def square(self):
+        return self * self
+
+    def sigmoid(self):
+        return _reverse.apply(self._stream, Op.SIGMOID, self.shape, (self,))
+
+    def silu(self):
+        return self * self.sigmoid()
+
+    def exp(self):
+        return _reverse.apply(self._stream, Op.EXP, self.shape, (self,))
+
+    def log_softmax(self, dim=-1):
+        if not self.ndim or dim not in (-1, self.ndim - 1):
+            raise ValueError("log_softmax supports only the final axis")
+        return _reverse.apply(self._stream, Op.LOGSM, self.shape, (self,))
+
+    def softmax(self, dim=-1):
+        return self.log_softmax(dim).exp()
+
+    def sum(self):
+        return _reverse.apply(self._stream, Op.ROW_SUM, (), (self,), layout=(1, self.numel()))
+
+    def mean(self):
+        return self.sum() * (1.0 / self.numel())
 
     def copy_(self, x: Tensor[*Dims]) -> Self:
         """Queue an upload after all prior uses of this allocation."""
         self._check_live()
+        if self.requires_grad and (not self.is_leaf or _record.get()):
+            raise RuntimeError("Use no_grad() to replace a stream parameter")
         if not isinstance(x, Tensor) or x.shape != self.shape:
             raise ValueError(f"Expected a host tensor of shape {self.shape}")
         self._stream._submit("upload", _copy, (self._slot, self.device, _snapshot(x)), write=self._slot)
+        self._version += 1
         return self
 
     def cpu_async(self) -> Event[Tensor[*Dims]]:
@@ -171,10 +255,19 @@ class StreamTensor[*Dims](_BufferTensor[*Dims]):
         alpha, beta = float(alpha), float(beta)
         if not all(math.isfinite(x) and abs(x) <= 3.40282347e38 for x in (alpha, beta)):
             raise ValueError("Expected finite FP32 coefficients")
-        if dest is None:
+        fresh = dest is None
+        if not fresh and (dest.requires_grad or (_record.get() and (self.requires_grad or other.requires_grad))):
+            raise RuntimeError("Use matmul for tracked products. addmm_ needs an untracked destination")
+        if _record.get() and (self.requires_grad or other.requires_grad):
+            if min(self.ndim, other.ndim) > 2 and self.shape[:-2] != other.shape[:-2]:
+                raise ValueError("Tracked matmul needs identical batch axes or a shared 2D matrix")
+        if fresh:
             dest = self._stream._new(shape, float32)
         self._stream._submit("compute", _multiply, (self._slot, other._slot, dest._slot, flags, alpha, beta),
                              reads=(self._slot, other._slot), write=dest._slot)
+        if fresh:
+            return _reverse.record(dest, "matmul", (self, other), (bool(flags & 1), bool(flags & 2)))
+        dest._version += 1
         return dest
 
 
@@ -196,7 +289,7 @@ class Stream:
         self._slots = set()
         self._pool = {}
         self._capacity, self._budget = max_pending, pool_bytes
-        self._submitted = self._completed = self._peak = self._reuses = self._pooled = 0
+        self._submitted = self._completed = self._peak = self._reuses = self._pooled = self._downloads = 0
 
     @property
     def device(self) -> Device:
@@ -210,7 +303,8 @@ class Stream:
     def stats(self) -> StreamStats:
         self._check_pid()
         with self._cv:
-            return StreamStats(self._submitted, self._completed, self._peak, self._reuses, self._pooled)
+            return StreamStats(self._submitted, self._completed, self._peak, self._reuses,
+                               self._pooled, self._downloads)
 
     def _check_pid(self):
         if self._pid != os.getpid():
@@ -233,15 +327,23 @@ class Stream:
             if kind is None:
                 raise
 
-    def upload[*Dims](self, x: Tensor[*Dims], *, dtype: DType | str | None = None) -> StreamTensor[*Dims]:
+    def parameter[*Dims](self, x: Tensor[*Dims]) -> StreamTensor[*Dims]:
+        """Create a trainable FP32 leaf from an untracked CPU snapshot."""
+        return self.upload(x, dtype=float32, requires_grad=True)
+
+    def upload[*Dims](self, x: Tensor[*Dims], *, dtype: DType | str | None = None,
+                      requires_grad: bool = False) -> StreamTensor[*Dims]:
         self._check()
         if not isinstance(x, Tensor):
             raise TypeError("Expected a host tensor")
         precision = x.dtype if dtype is None else DType(dtype)
         if precision not in (float16, float32):
             raise DeviceError("Stream storage requires float16 or float32")
+        if type(requires_grad) is not bool or (requires_grad and precision != float32):
+            raise DeviceError("Stream gradients require FP32 storage and a boolean requires_grad flag")
         values = _snapshot(x)
         result = self._new(x.shape, precision)
+        result._tracked = requires_grad
         self._submit("upload", _copy, (result._slot, self.device, values), write=result._slot)
         return cast(StreamTensor[*Dims], result)
 
@@ -299,6 +401,8 @@ class Stream:
                 else:
                     s.readers.add(ticket)
             self._submitted += 1
+            if lane == "download":
+                self._downloads += 1
             self._peak = max(self._peak, self._submitted - self._completed)
             return Event(ticket)
 

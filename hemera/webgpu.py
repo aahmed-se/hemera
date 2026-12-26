@@ -106,23 +106,26 @@ class _Engine:
         if not all(map(math.isfinite, struct.unpack("ff", coeffs))):
             raise ValueError("Expected finite FP32 coefficients")
         header = self.upload(plan[:5].tobytes() + coeffs + plan[6:].tobytes())
-        bindings = self.device.create_bind_group(
-            layout=self.pipeline.get_bind_group_layout(0),
-            entries=[{"binding": i, "resource": {"buffer": buf}}
-                     for i, buf in enumerate((header, left, right, dest))])
         tiles = ((m + 15) // 16) * ((n + 15) // 16) * batch
         width = min(tiles, self.limit)
         height = (tiles + width - 1) // width
         if height > self.limit:
             raise ValueError("Product exceeds WebGPU dispatch limits")
+        self.dispatch(self.pipeline, (header, left, right, dest), width, height)
+        return dest
+
+    def dispatch(self, pipeline, buffers, width, height):
+        bindings = self.device.create_bind_group(
+            layout=pipeline.get_bind_group_layout(0),
+            entries=[{"binding": i, "resource": {"buffer": buf}}
+                     for i, buf in enumerate(buffers)])
         encoder = self.device.create_command_encoder()
         compute = encoder.begin_compute_pass()
-        compute.set_pipeline(self.pipeline)
+        compute.set_pipeline(pipeline)
         compute.set_bind_group(0, bindings)
         compute.dispatch_workgroups(width, height, 1)
         compute.end()
         self.device.queue.submit([encoder.finish()])
-        return dest
 
 
 # The Blood layer passes four slices. Keep this callback and all buffers

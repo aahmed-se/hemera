@@ -5,6 +5,11 @@ from .modules import Module
 
 
 def mse_loss(prediction, target):
+    from ..streams import StreamTensor
+    if isinstance(prediction, StreamTensor):
+        if not isinstance(target, StreamTensor) or prediction.shape != target.shape:
+            raise ShapeError("Stream MSE requires a matching stream target")
+        return (prediction - target).square().mean()
     target = target if isinstance(target, Tensor) else tensor(target)
     if prediction.shape != target.shape:
         raise ShapeError(f"MSE target expected {prediction.shape}, got {target.shape}. "
@@ -17,6 +22,11 @@ def cross_entropy(logits, target):
     if logits.ndim != 2:
         raise ValueError("Expected a [batch, classes] matrix")
     batch, classes = logits.shape
+    from ..streams import StreamTensor
+    if isinstance(logits, StreamTensor):
+        if not isinstance(target, StreamTensor) or target.shape != logits.shape:
+            raise ShapeError("Stream cross entropy requires dense [batch, classes] stream targets")
+        return (logits.log_softmax() * target).sum() * (-1.0 / batch)
     target = target if isinstance(target, Tensor) else tensor(target)
     if target.shape == (batch,):
         if target.requires_grad:

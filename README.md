@@ -6,13 +6,14 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-The 0.19 checkout adds [asynchronous streams](docs/streams.md) for explicit CPU, Metal and WebGPU buffers. Queue the next batch while the current projection runs. Hemera tracks reads and writes before reusing a buffer. The [double-buffered example](examples/pipeline.py) checks each result against the expected sum.
+The 0.20 checkout adds [resident training](docs/resident-training.md) to [asynchronous streams](docs/streams.md). On Metal and WebGPU, a small causal decoder can keep the forward pass, gradients, parameters and AdamW moments on the GPU. [Run the example](mini_gpt/resident.py) with `--device metal` on a compatible Mac or `--device nvidia:0` with the WebGPU extra and an NVIDIA Vulkan driver.
 
-Build with Python 3.15+ and Blood 0.0.22. The first example runs on the CPU. The remaining commands [estimate training memory](docs/planning.md), then [train and resume mini-GPT](docs/pretraining.md) on the bundled corpus. The training loop still uses the synchronous host tape.
+Build with Python 3.15+ and Blood 0.0.22. Try the [double-buffered pipeline](examples/pipeline.py) and the resident training example on CPU first. The remaining commands [estimate training memory](docs/planning.md), then [train and resume mini-GPT](docs/pretraining.md) on the bundled corpus. That general trainer still uses the synchronous host tape.
 
 ```sh
 make inplace
 python3 -m examples.pipeline --device cpu
+python3 -m mini_gpt.resident --device cpu --steps 12
 python3 -m mini_gpt.pretrain --plan-only --preset 10m --checkpoint-blocks
 python3 -m mini_gpt.pretrain --out runs/demo --steps 20 --pack --accumulate 2 --backend parallel
 python3 -m mini_gpt.pretrain --out runs/demo --resume --steps 10 --backend parallel
