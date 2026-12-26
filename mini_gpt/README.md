@@ -4,7 +4,7 @@ Start with a tiny byte-level decoder, watch it learn the patterns in a text file
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.26 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.28 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2
@@ -12,6 +12,8 @@ python3 -m mini_gpt.pretrain --out runs/indexed --workers 2 --pack --accumulate 
 python3 -m mini_gpt.pretrain --out runs/indexed --resume --steps 10
 python3 -m mini_gpt.score_stream runs/indexed
 ```
+
+For [distributed training](../docs/distributed.md), add `--world-size 2 --shard-optimizer` on a new run. Run `python3 -m mini_gpt.compare_distributed` to compare optimizer state and throughput.
 
 For [mixed precision and online attention](../docs/precision.md), use `--precision bfloat16 --attention online` on a new run. Compare precision modes with `python3 -m mini_gpt.compare_precision`.
 

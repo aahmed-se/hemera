@@ -83,15 +83,17 @@ Use `hm.metal.tensor` for native Metal or the common [device tensor API](devices
 
 `with hm.autocast():` records FP16 matrix inputs when building a graph. An inner `hm.autocast(enabled=False)` restores full precision temporarily. In Blood use `Tape.new(true)` for a mixed tape. All regular host tensors stay FP32. Inputs that cannot narrow to finite FP16 values raise an error. CPU reference and Accelerate simulate FP16 input rounding. Metal uses FP16 MPS matrices. WebGPU packs pairs of halves and unpacks them into FP32 for tiled multiply and accumulation. This path makes no Tensor Core or speedup guarantee.
 
-The reverse pass uses FP32 upstream gradients and FP32 products with the rounded forward operands. Master weights and optimizer slots stay FP32. This policy has no dynamic loss scaler. Disable autocast for finite-difference gradient checks because FP16 rounding is discontinuous.
+The reverse pass uses FP32 upstream gradients and FP32 products with the rounded forward operands. Master weights and optimizer slots stay FP32. The [host trainer](precision.md) automatically scales FP16 losses. Disable autocast for finite-difference gradient checks because FP16 rounding is discontinuous.
 
 ## Attention memory
 
-On CPU, `nn.scaled_dot_product_attention` uses blocks of up to 32 query rows for eligible inputs without a padding mask. For causal attention, each block multiplies only the keys visible to its last query and masks later positions within each row. Other shapes and padded inputs stream one row at a time. Native `Tape.attention` defaults to one row. Use `Tape.tiled()` to enable the same block selection in Blood. The stable softmax subtracts the row maximum and backward recomputes the probabilities. The score scratch space is linear in key length. Arithmetic remains quadratic for full self-attention. Broadcast batch and group axes, different value widths, causal masking and binary padding masks are supported. Fully hidden rows yield zero output and zero gradient.
+[Online attention](precision.md) uses blocks of up to 32 queries and 64 keys. Automatic tiled CPU execution selects it for eligible long contexts. Streaming attention retains one row or a tile against visible keys. Backward recomputes probabilities. Both support causal and key padding masks, broadcast batches and grouped heads. Fully masked rows produce zero output and zero gradient.
 
 Use `implementation="dense"` in Python to compare results. Requesting weights from `MultiheadAttention` uses the dense path. Set `need_weights=False` for streaming. Both paths still impose the per-tensor limit of 16,777,216 elements.
 
 ## Synchronous data parallelism
+
+Use the [distributed trainer](distributed.md) for resumable mini-GPT training, token-weighted gradient synchronization, per-device workers and optimizer sharding. The smaller example below uses replicated state.
 
 ```sh
 python3 -m examples.train_lm --world-size 2 --precision float16
@@ -104,4 +106,4 @@ For your own script, define a module-level function `worker(group, ...)` and cal
 
 Local workers communicate over private socket pairs. To connect externally launched processes, supply already connected, authenticated byte streams to `ProcessGroup(rank, world_size, streams, timeout=60)`. Rank zero takes one ordered stream for each other rank, each peer takes one stream to zero. All ranks must have the same byte order, named shapes, gradient presence and collective order. The group performs no network discovery, authentication or encryption. It owns and closes the streams. A failed collective invalidates the group. Resume from a checkpoint after a worker failure.
 
-The coordinator combines chunks of up to 65,536 FP32 values per rank using FP64 arithmetic in Blood. Transfers go through host memory. This is a centralized reduction with no optimizer sharding, direct GPU networking or fault recovery. Tests cover local processes only.
+The coordinator combines chunks of up to 65,536 FP32 values per rank using FP64 arithmetic in Blood. Transfers go through host memory. The distributed trainer can partition optimizer state and relay owner updates. The transport uses host memory and sockets. Hardware RDMA and multi-host operation have not been tested.

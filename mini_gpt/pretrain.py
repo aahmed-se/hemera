@@ -22,6 +22,8 @@ class RunPlan:
     optimizer: str = "adamw"
     muon_lr: float = 0.02
     precision: str = "float32"
+    devices: list[str] | None = None
+    shard_optimizer: bool = False
 
 
 def decoder(vocab_size: int, preset: str):
@@ -43,12 +45,22 @@ def documents(text, arrow, column):
 
 def preflight(args, cfg, batch_size, accumulation, checkpoint_blocks, optimizer, precision):
     budget = None if args.memory_mib is None else args.memory_mib * 2**20
-    hardware = hm.Hardware(args.backend, host_bytes=budget, host_reserve_bytes=args.reserve_mib * 2**20)
-    estimate = hm.plan(cfg, optimizer=optimizer, precision=precision, device=hardware, batch_size=batch_size,
-                       accumulation_steps=accumulation, checkpoint_blocks=checkpoint_blocks)
-    if args.plan_only or budget is not None:
-        print(estimate.memory_report(), flush=True)
-    estimate.validate()
+    targets = args.devices or [args.backend]
+    hardware = [hm.Hardware(d, host_bytes=budget, host_reserve_bytes=args.reserve_mib * 2**20) for d in targets]
+    options = dict(optimizer=optimizer, precision=precision, batch_size=batch_size,
+                   accumulation_steps=accumulation, checkpoint_blocks=checkpoint_blocks)
+    if len(targets) == 1:
+        estimates = [hm.plan(cfg, device=hardware[0], **options)]
+    else:
+        estimates = hm.distributed.plan(cfg, devices=hardware, shard_optimizer=args.shard_optimizer, **options)
+        slots = [p.optimizer_bytes for p in estimates]
+        print(f"{len(targets)} ranks on {', '.join(targets)}   Global batch up to "
+              f"{batch_size * accumulation * len(targets)} sequences per update", flush=True)
+        print(f"Optimizer state bytes per rank {slots}   Total {sum(slots):,}", flush=True)
+    for rank, estimate in enumerate(estimates):
+        if args.plan_only or budget is not None:
+            print(f"Rank {rank}  {estimate.memory_report()}", flush=True)
+        estimate.validate(require_available=not args.plan_only)
 
 
 def prepare(args):
@@ -78,7 +90,8 @@ def prepare(args):
     tokenizer.save(path / "tokenizer.json")
     digest = hashlib.sha256((path / "tokenizer.json").read_bytes()).hexdigest()
     plan = RunPlan(cfg.to_dict(), args.batch_size, args.accumulate, asdict(schedule),
-                   args.pack, args.checkpoint_blocks, digest, args.optimizer, args.muon_lr, args.precision)
+                   args.pack, args.checkpoint_blocks, digest, args.optimizer, args.muon_lr, args.precision,
+                   args.devices, args.shard_optimizer)
     (path / "plan.json").write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
     return plan
 
@@ -87,6 +100,14 @@ def train(args):
     root = args.out
     if args.resume:
         plan = RunPlan(**json.loads((root / "plan.json").read_text(encoding="utf-8")))
+        if plan.devices is not None:
+            if not isinstance(plan.devices, list) or not plan.devices or not all(isinstance(d, str) for d in plan.devices):
+                raise ValueError("Invalid devices in run plan")
+            if args.backend_override is not None:
+                raise ValueError("Resume uses the devices from the run plan")
+        if type(plan.shard_optimizer) is not bool or (plan.shard_optimizer and len(plan.devices or []) < 2):
+            raise ValueError("Invalid sharding in run plan")
+        args.devices, args.shard_optimizer = plan.devices, plan.shard_optimizer
         if hashlib.sha256((root / "tokenizer.json").read_bytes()).hexdigest() != plan.tokenizer_sha256:
             raise ValueError("Tokenizer differs from the saved run plan")
         preflight(args, hm.nn.DecoderConfig(**plan.config), plan.batch_size, plan.accumulation,
@@ -97,11 +118,26 @@ def train(args):
         plan = prepare(args)
         if plan is None:
             return
+    if plan.devices and len(plan.devices) > 1:
+        hm.distributed.run(_worker, args, plan, world_size=len(plan.devices), timeout=args.timeout)
+    else:
+        _worker(None, args, plan)
+
+
+def _worker(group, args, plan):
+    rank = group.rank if group else 0
+    with hm.backend(plan.devices[rank] if plan.devices else args.backend):
+        _train_rank(group, args, plan, rank)
+
+
+def _train_rank(group, args, plan, rank):
+    root = args.out
     cfg = hm.nn.DecoderConfig(**plan.config)
     dataset = hm.TokenDataset(root / "train.hmt", context_length=cfg.context_length,
                               batch_size=plan.batch_size, workers=args.workers,
-                              pack=plan.pack, shuffle=True, seed=13)
-    hm.manual_seed(7)
+                              pack=plan.pack, shuffle=True, seed=13, rank=rank,
+                              world_size=group.world_size if group else 1)
+    hm.manual_seed(7 + rank)
     model = hm.nn.CausalLM(cfg, checkpoint_blocks=plan.checkpoint_blocks)
     schedule = hm.LRSchedule(**plan.schedule)
     if plan.optimizer == "muon":
@@ -111,13 +147,18 @@ def train(args):
     else:
         raise ValueError("Invalid optimizer in training plan")
     trainer = hm.Trainer(model, optimizer, dataset, schedule=schedule,
-                         accumulation_steps=plan.accumulation, precision=plan.precision)
-    checkpoint = root / "trainer.safetensors"
+                         accumulation_steps=plan.accumulation, precision=plan.precision,
+                         group=group, shard_optimizer=plan.shard_optimizer)
+    checkpoint = root / ("trainer" if group else "trainer.safetensors")
     if args.resume:
         trainer.load(checkpoint)
-    print(f"{sum(p.numel() for p in model.parameters()):,} parameters, {dataset.token_count:,} cached IDs, "
-          f"{hm.get_backend()} CPU, {type(optimizer).__name__}, {plan.precision}, {cfg.attention} attention", flush=True)
-    if cfg.moe is not None:
+    if rank == 0:
+        print(f"{sum(p.numel() for p in model.parameters()):,} parameters, {dataset.token_count:,} cached IDs, "
+              f"{hm.get_backend()}, {type(optimizer).__name__}, {plan.precision}, {cfg.attention} attention", flush=True)
+        if group is not None:
+            print(f"Local workers over {group.transport}   FP32 gradients via host memory   "
+                  f"Optimizer state {'sharded' if trainer.shards else 'replicated'}", flush=True)
+    if cfg.moe is not None and rank == 0:
         print(f"Top-{cfg.moe.top_k} of {cfg.moe.experts} routed experts, {cfg.moe.shared_experts} shared, "
               f"{trainer.memory_plan().active_parameter_count:,} active parameters per token")
     remaining = args.steps
@@ -125,6 +166,9 @@ def train(args):
         chunk = min(remaining, args.save_every)
         losses = trainer.train(chunk)
         trainer.save(checkpoint)
+        remaining -= chunk
+        if rank:
+            continue
         rates = f"LR {optimizer.lr:.6g}"
         if isinstance(optimizer, hm.optim.MuonWithAdamW):
             rates = f"AdamW {rates}   Muon LR {optimizer.muon.lr:.6g}"
@@ -132,7 +176,8 @@ def train(args):
             rates += f"   Loss scale {trainer.scaler.scale:g}   Retries {trainer.scaler.overflows}"
         print(f"Update {trainer.step}   Targets {trainer.tokens:,}   {rates}   "
               f"Mean update loss {sum(losses) / chunk:.5f}", flush=True)
-        remaining -= chunk
+    if rank:
+        return
     if cfg.moe is not None:
         model.eval()
         with hm.no_grad():
@@ -149,12 +194,16 @@ def main(argv=None):
     p.add_argument("--out", type=Path, default=Path("runs/pretrain"))
     p.add_argument("--resume", action="store_true", help="Restore plan, token cache and training state")
     p.add_argument("--plan-only", action="store_true", help="Estimate training memory without writing any run files")
-    p.add_argument("--memory-mib", type=int, help="Reject a training estimate above this CPU budget in MiB")
+    p.add_argument("--memory-mib", type=int, help="Host memory budget per rank in MiB")
     p.add_argument("--reserve-mib", type=int, default=0, help="Set aside part of --memory-mib for other allocations")
     p.add_argument("--steps", type=int, default=20, help="Additional optimizer updates")
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--workers", type=int, default=0)
-    p.add_argument("--backend", choices=("reference", "parallel", "accelerate"), default="reference")
+    p.add_argument("--backend", dest="backend_override", help="CPU backend or GPU selector")
+    p.add_argument("--world-size", type=int, help="Local workers, using consecutive WebGPU indices")
+    p.add_argument("--devices", nargs="+", help="Backend per rank, e.g. cpu metal or nvidia:0 nvidia:1")
+    p.add_argument("--shard-optimizer", action="store_true", help="Assign optimizer slots to one rank per tensor")
+    p.add_argument("--timeout", type=float, default=120., help="Collective socket timeout in seconds")
     init = p.add_argument_group("New run options")
     source = init.add_mutually_exclusive_group()
     source.add_argument("--text", type=Path)
@@ -181,6 +230,25 @@ def main(argv=None):
     init.add_argument("--pack", action="store_true", default=None, help="Allow cross-document context")
     init.add_argument("--checkpoint-blocks", action="store_true", default=None)
     args = p.parse_args(argv)
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        p.error("Expected a positive timeout")
+    if args.resume and (args.world_size is not None or args.devices or args.shard_optimizer):
+        p.error("--resume restores rank count, devices and sharding from the saved run")
+    if args.devices and (args.world_size is not None or args.backend_override):
+        p.error("Use --devices alone to set the backend for each rank")
+    args.backend = args.backend_override or "reference"
+    if args.world_size is not None:
+        if args.world_size < 1:
+            p.error("Expected a positive world size")
+        args.devices = [args.backend] * args.world_size
+        if args.backend.partition(":")[0] in ("webgpu", "vulkan", "nvidia"):
+            try:
+                d = hm.Device(args.backend)
+            except ValueError as exc:
+                p.error(str(exc))
+            args.devices = [str(hm.Device(d.backend, d.adapter_index + r)) for r in range(args.world_size)]
+    if args.shard_optimizer and len(args.devices or []) < 2:
+        p.error("--shard-optimizer requires at least two ranks")
     if args.muon_lr is not None and args.optimizer != "muon":
         p.error("--muon-lr requires --optimizer muon")
     if args.steps < 1 or args.save_every < 1:
@@ -199,8 +267,7 @@ def main(argv=None):
         elif args.resume:
             p.error(f"--resume uses the saved {key} setting")
     try:
-        with hm.backend(args.backend):
-            train(args)
+        train(args)
     except (ValueError, OSError, TypeError, KeyError, MemoryError) as exc:
         p.error(str(exc))
 

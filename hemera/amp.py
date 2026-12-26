@@ -24,6 +24,13 @@ class GradScaler:
             raise ValueError("Expected a host loss and a nonnegative finite microbatch weight")
         return loss.backward_and_item(scale=self._scale * weight)
 
+    def _overflow(self, optimizer):
+        optimizer.zero_grad()
+        self._scale = max(1., self._scale / 2)
+        self.successes = 0
+        self.overflows += 1
+        return False
+
     def step(self, optimizer, *, max_grad_norm: float | None = None) -> bool:
         """Apply a finite step. On overflow, clear gradients and return False for retry."""
         if max_grad_norm is not None and not 0 <= max_grad_norm <= 3.40282346e38:
@@ -38,11 +45,7 @@ class GradScaler:
             # Blood checks every element before any optimizer or gradient mutation.
             norm = math.sqrt(math.fsum(_native.norm2(g) for g in grads)) / self._scale
         except ValueError:
-            optimizer.zero_grad()
-            self._scale = max(1., self._scale / 2)
-            self.successes = 0
-            self.overflows += 1
-            return False
+            return self._overflow(optimizer)
         factor = 1. / self._scale
         if max_grad_norm is not None:
             factor *= min(1., max_grad_norm / (norm + 1e-6))

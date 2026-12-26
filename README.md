@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.26 adds [mixed precision and online attention](docs/precision.md). Try `python3 -m mini_gpt.pretrain --precision bfloat16 --attention online --checkpoint-blocks --out runs/mixed --steps 20 --pack` after building. Run `python3 -m mini_gpt.compare_precision` to measure validation loss, training speed and attention memory on your CPU. FP32 remains the default.
+Version 0.28 adds [distributed mini-GPT training and optimizer sharding](docs/distributed.md). Run `python3 -m mini_gpt.pretrain --devices cpu cpu --shard-optimizer --pack --steps 20 --out runs/pair` after building. Workers exchange FP32 gradients through host memory over local sockets. Use `--resume --out runs/pair` to restore the same workers, optimizer partitions and token cursor.
+
+For [mixed precision and online attention](docs/precision.md), try `python3 -m mini_gpt.pretrain --precision bfloat16 --attention online --checkpoint-blocks --out runs/mixed --steps 20 --pack`. Run `python3 -m mini_gpt.compare_precision` to measure validation loss, training speed and attention memory on your CPU. FP32 remains the default.
 
 The [mini-MoE preset](docs/moe.md) selects two of four experts for each token. Run `python3 -m mini_gpt.pretrain --preset moe --steps 20 --pack --out runs/moe` to train with the bundled data. Use `python3 -m mini_gpt.compare_moe` to measure dense and sparse decoder performance.
 

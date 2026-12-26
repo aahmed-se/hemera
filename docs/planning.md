@@ -1,6 +1,6 @@
 # Plan a decoder training step
 
-Use the 0.26 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
+Use the 0.28 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
 
 ## Mini-GPT
 
@@ -42,6 +42,8 @@ with hm.backend("parallel"):
 ```
 
 An existing `hm.Trainer` provides `trainer.memory_plan()`. This uses the dataset shape, accumulation count, model and optimizer. The trainer uses its configured precision. Direct calls to `hm.plan` default to the active backend and autocast policy. Explicit overrides let you compare scenarios without changing execution. Use matching settings when training. Supported optimizer names are `"adamw"` (default), `"adam"` and `"sgd"`. Pass a live SGD instance to include momentum or a live optimizer to account for a subset of parameters.
+
+Use [distributed planning](distributed.md) for per-rank optimizer slots and communication buffers. The CLI accepts `--devices cpu cpu --shard-optimizer --plan-only`.
 
 ## Hardware descriptions
 

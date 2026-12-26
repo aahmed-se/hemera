@@ -1,6 +1,8 @@
 # Indexed language model training
 
-Use the 0.26 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+Use the 0.28 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+
+Start two [distributed workers](distributed.md) with `--world-size 2 --shard-optimizer`. Each worker reads its own part of the cache. Distributed snapshots live under `trainer/`. Single-worker runs write `trainer.safetensors`.
 
 Choose [mixed precision and online attention](precision.md) with `--precision bfloat16 --attention online`. FP16 training uses automatic loss scaling. Resume restores these settings from the run.
 

@@ -38,7 +38,12 @@ class _Optimizer:
         if self._resident:
             from ._reverse import step
             return step(self)
+        self._step_host()
+
+    def _step_host(self, owned=None):
         for p in self.params:
+            if owned is not None and p not in owned:
+                continue
             old = p._node
             if old.grad is None:
                 continue

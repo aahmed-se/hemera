@@ -2,6 +2,8 @@
 
 | Version | Main additions |
 |---|---|
+| 0.28 (development) | [Sharded optimizer state](docs/distributed.md), per-worker memory estimates and collective checkpoint directories with checksum validation |
+| 0.27 (development) | [Multi-device mini-GPT training](docs/distributed.md), token-weighted gradient buckets, uneven batches and synchronized FP16 retries |
 | 0.26 (development) | [Online attention](docs/precision.md) with bounded CPU score tiles, replayed gradients, resident query tiling and memory estimates |
 | 0.25 (development) | [Mixed-precision training](docs/precision.md) for FP16 and BF16 projections, FP32 optimizer state, loss scaling, overflow retries and resumable training |
 | 0.24 (development) | [Grouped matrix products](docs/moe.md) with variable row counts, CPU spans, Metal and WebGPU batches, reverse-mode gradients and paired benchmarks |
