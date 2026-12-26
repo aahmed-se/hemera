@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.44 (development) | [WebGPU inference](docs/gguf.md) across multiple local partitions with on-device sums, tiled prompt projections, compact page tables and parallel long-context attention. |
 | 0.43 (development) | [Fused WebGPU decoding](docs/gguf.md) for single-partition models, GPU residuals and RMS normalization, parallel short-batch attention, chunked vocabulary lookup and greedy token readback. |
 | 0.42 (development) | [GPU GGUF inference](docs/gguf.md) with packed embeddings, projections and output heads. Ten GGML formats run on Metal and WebGPU, with mixed CPU/GPU meshes, FP16 KV and scale validation before upload. |
 | 0.41 (development) | [GGUF inference](docs/gguf.md) for selected Llama and Qwen3 checkpoints, split files, embedded byte BPE, ten GGML block types, packed CPU tensor parallelism and explicit GPU conversion |

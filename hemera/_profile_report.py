@@ -113,7 +113,13 @@ def render(path, ranks, events, skew):
             text.append(_table(["Devices", "Input and index bytes", "Logit bytes", "Token ID bytes", "Submissions"],
                                [(", ".join(decode["devices"]), f'{decode["input_bytes"]:,}', f'{decode["logit_bytes"]:,}',
                                  f'{decode.get("token_id_bytes", 0):,}', f'{decode.get("submissions", 0):,}')]))
-            text.append("</section><p>Logical payloads during decoding. Excludes model setup, dispatch headers and driver traffic.</p>")
+            text.append("</section><p>Logical payloads during decoding. Excludes model setup and driver traffic.</p>")
+            if decode.get("partitions"):
+                text.append("<h2>GPU execution</h2><section>")
+                text.append(_table(["Local partitions", "On-device sums", "Peak attention sections", "KV-only tiles"],
+                                   [(decode["partitions"], decode["device_reductions"],
+                                     decode["peak_attention_splits"], decode["kv_only_tiles"])]))
+                text.append("</section>")
     else:
         text.append("<h2>Rank comparison</h2><section>")
         rows = []

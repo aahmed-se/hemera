@@ -1,4 +1,4 @@
-# GGUF inference in Hemera 0.43
+# GGUF inference in Hemera 0.44
 
 Run a local quantized Llama or Qwen3 text decoder with Python 3.15+ and the Blood engine. Install the matching wheel or run `make inplace` for ABI 15 in a checkout. The file contains the tokenizer, model metadata and weights. Model downloads are separate. The loader never executes model code or a chat template.
 
@@ -51,16 +51,39 @@ Install the WebGPU extra with `python3.15 -m pip install 'wgpu>=0.33,<0.34'`. Se
 - **Placement** preserves quantized blocks without a host FP32 weight copy. Scale fields are validated before upload. Dense tensors and normalization gains use FP32. The execution path below determines which activations and logits cross the device boundary.
 - **Measurements** show `weight_bytes` for logical weights and `device_weight_bytes` for the device allocations holding weights. `kv_bytes` is separate. These counters exclude allocator overhead and execution scratch. Inspect `cache.transfers` and `cache.execution_stats` to diagnose transfer and plan costs.
 
-## Single-partition WebGPU decoding
+## WebGPU decoding on one adapter
 
-In 0.43 a model with one WebGPU rank and one partition runs from token lookup through the output head in one compute pass per tile. This includes WebGPU over Metal on macOS and compatible Vulkan adapters. The model owns shared weights, including normalization gains. Each cache owns its KV pages, scratch space and a bounded collection of reusable plans. Vocabulary chunks can span multiple device buffers. They use global token IDs and write directly to the appropriate output columns.
+In 0.44 a model with one WebGPU rank runs from token lookup through the output head in one compute pass per tile. This includes WebGPU over Metal on macOS and compatible Vulkan adapters. The model owns shared weights, including normalization gains. Each cache owns its KV pages, scratch space and a bounded collection of reusable plans. Vocabulary chunks can span multiple device buffers. They use global token IDs and write directly to the appropriate output columns.
 
-The decoder fuses each residual addition with the following RMS normalization. For up to four input rows it computes 32 history scores in parallel per query head and streams the weighted values. Larger batches share KV loads across query rows. Both paths use the same visibility masks, including shared prefixes and independent tails.
+The decoder fuses each residual addition with the following RMS normalization. For up to four input rows it computes 32 history scores in parallel per query head and streams the weighted values. Larger batches share KV loads across query rows. For a single sequence the shader derives causal visibility from the position and uses a compact page table. Ragged batches keep explicit masks to isolate shared prefixes and independent tails.
+
+For longer histories, small batches divide attention into up to 64 sections per query head. Each workgroup computes a local maximum, softmax denominator and unnormalized weighted sum. A second dispatch combines the sections after rescaling them to the same maximum. Empty sections contribute zero. This avoids materializing an attention score matrix.
+
+During prompt prefill the packed projection kernel reuses each decoded weight for up to 16 input rows. Dense and INT4/INT8 projections tile both input rows and output features when dimensions permit. Intermediate prompt tiles skip the vocabulary head and readback. Only the last tile of each sequence produces a result.
 
 - `model.generate`, the batcher and the server use GPU argmax when all ready requests are greedy. A tie selects the smallest token ID. Each distinct result reads back four bytes. Identical shared prompts can reuse one result.
 - `cache.append`, `model.logits` and batches with a sampling request return full logit rows. Temperature and seeded sampling run on the host. Both paths check for nonfinite results before committing page metadata.
 - Long prompts may split into multiple tiles. `cache.execution_stats["submissions"]` counts compute submissions, excluding driver transfers. `cache.transfers["partial_bytes"]` is zero on this path. The host still schedules each tile, supplies IDs and page metadata and reads results.
-- Native `metal`, multi-rank meshes and models split into multiple projection partitions use the existing host reduction path. Check `len(model.partitions)` after loading. Vocabulary chunking alone does not require a second partition.
+- Native `metal` and meshes with multiple physical ranks use the existing host reduction path. A single WebGPU adapter sums local partition outputs on the device. Vocabulary chunking alone does not require a second partition.
+
+### Local partitions
+
+Leave `partitions` unset for automatic selection. To exercise the same path on a smaller model, specify an exact partition count. Each partition owns at least one KV head. On one WebGPU adapter, larger counts can increase dispatch overhead and duplicate boundary blocks. The full weights and KV pages still have to fit the adapter. The [tensor parallelism guide](tensor-parallel.md) covers limits and counters.
+
+```python
+import hemera as hm
+
+with hm.from_gguf("smol.gguf", device="webgpu", partitions=2) as model:
+    with model.cache(max_sequences=1, num_pages=16) as cache:
+        ids = model.tokenizer.encode("The capital of France is")
+        logits = cache.append({0: ids})
+        print(logits.shape, cache.execution_stats, cache.transfers)
+```
+
+```sh
+python3.15 -m mini_gpt.pretrained smol.gguf --mesh webgpu --partitions 2 --tokens 8
+python3.15 -m mini_gpt.benchmark_context smol.gguf --device webgpu --lengths 128 512 1024 2048 --steps 8 --repeats 3
+```
 
 ## Inspect the file
 
@@ -85,6 +108,21 @@ The mapping holds read-only file views. Descriptors expire on close. A returned 
 - F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K. Quantized rows must contain whole blocks. IQ and other unrecognized types fail explicitly.
 - Dense Llama and Qwen3 decoders with full unscaled rotary attention, RMSNorm and SiLU. The importer handles Llama’s interleaved Q/K rows, Qwen3’s split halves, per-head Q/K gains and separate vocabulary projections. Mixture-of-experts, multimodal and scaled RoPE checkpoints are outside this loader’s scope.
 - Embedded GPT-2 byte BPE with the supported GPT-2, SmolLM and Qwen2 pretokenizers. The loader requires token types and merges. Automatic BOS/EOS insertion and SentencePiece are unsupported. Only recognized SmolLM2 and Qwen3 simple text chat formats are rendered. Use plain prompts for unrecognized templates.
+
+## Context benchmarks in 0.44
+
+We ran SmolLM2-135M-Instruct Q4_K_M on a single M1 Pro using WebGPU over Metal, one automatic partition and FP32 KV. The benchmark repeats a short fixed token sequence to fill each prompt. Each run resets the KV state and reuses the plans. The table reports medians from three trials after one warm-up. Prefill includes the first greedy choice. Decode covers eight additional steps, including full logit readback and host selection. All nine token IDs matched across versions for each length.
+
+| Prompt tokens | 0.43 prefill, tokens/s | 0.44 prefill, tokens/s | 0.43 decode, tokens/s | 0.44 decode, tokens/s |
+|---:|---:|---:|---:|---:|
+| 128 | 168.17 | 621.10 | 35.10 | 57.47 |
+| 512 | 150.74 | 465.41 | 16.03 | 54.14 |
+| 1,024 | 140.87 | 403.68 | 13.26 | 45.95 |
+| 2,048 | 120.16 | 227.75 | 9.10 | 38.84 |
+
+The 2,048-token case used four prefill submissions per trial. Across all four trials, including warm-up, input and index transfers fell from 1,879,744 to 121,280 bytes. A forced two-partition run at 512 prompt tokens returned the same IDs at 401.56 prefill and 40.40 decode tokens/s. Prefer automatic selection when the model already fits.
+
+The two-partition SmolLM2 and three-partition Qwen3 checkpoints matched all 24 greedy IDs in the independent FP32 Transformers checks below. Maximum full-vocabulary logit error was below 0.000097. A synthetic Q4_0 checkpoint with a 17,301,504-element feed-forward matrix automatically split into two partitions. Its two output rows matched the Blood CPU backend within 0.000005. These results cover one physical Apple GPU. NVIDIA and Vulkan execution remain unverified.
 
 ## WebGPU verification in 0.43
 

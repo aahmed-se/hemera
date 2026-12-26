@@ -4,7 +4,7 @@ Start with a tiny byte-level decoder, watch it learn the patterns in a text file
 
 ## Run a pretrained decoder
 
-Pass a [GGUF file](../docs/gguf.md) directly to `python3.15 -m mini_gpt.pretrained ./model.gguf --prompt "Hello" --tokens 8` or start a server with `python3.15 -m mini_gpt.serve --gguf ./model.gguf`. CPU, Metal and WebGPU keep quantized projections packed by default. Add `--mesh webgpu` to keep the entire decoder on one adapter when it fits a single partition. Run `python3.15 -m mini_gpt.compare_gguf ./model.gguf --mesh webgpu --steps 32 --repeats 3` to compare full logit rows and throughput with Blood CPU.
+Pass a [GGUF file](../docs/gguf.md) directly to `python3.15 -m mini_gpt.pretrained ./model.gguf --prompt "Hello" --tokens 8` or start a server with `python3.15 -m mini_gpt.serve --gguf ./model.gguf`. CPU, Metal and WebGPU keep quantized projections packed by default. Add `--mesh webgpu` to keep the entire decoder on one adapter across local partitions. Try `python3.15 -m mini_gpt.benchmark_context ./model.gguf --device webgpu --lengths 128 512 1024` for prefill and decode timings. Run `python3.15 -m mini_gpt.compare_gguf ./model.gguf --mesh webgpu --steps 32 --repeats 3` to compare full logit rows and throughput with Blood CPU.
 
 See the [checkpoint guide](../docs/huggingface.md) for supported models and tokenizers. For a local SmolLM2-135M-Instruct directory run `python3.15 -m mini_gpt.pretrained ./smollm --mesh cpu cpu cpu --chat --prompt "What is the capital of France?" --tokens 12`. To expose it on loopback use `python3.15 -m mini_gpt.serve --hf ./smollm --mesh cpu cpu cpu`. The small demo and its training corpus are independent of these external weights.
 
@@ -44,7 +44,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.43 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.44 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

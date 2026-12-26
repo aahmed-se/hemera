@@ -18,7 +18,8 @@ def load_model(args):
     if getattr(args, "hf", None):
         mesh = hm.DeviceMesh(args.mesh or [args.device or "cpu"])
         imported = hm.from_pretrained(args.hf, mesh=mesh, dtype=args.format,
-                                      kv_dtype=args.kv_dtype, context_length=args.context_length)
+                                      kv_dtype=args.kv_dtype, context_length=args.context_length,
+                                      partitions=getattr(args, "partitions", None))
         return imported, imported.tokenizer
     if args.run:
         path = args.run
@@ -91,6 +92,7 @@ def main(argv=None):
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--adapter", type=Path, help="Byte-level LoRA or QLoRA run directory")
     mode.add_argument("--format", choices=("int8", "int4", "nf4", "float32", "gguf"), help="Weight format at startup")
+    p.add_argument("--partitions", type=int, help="Exact projection partition count for imported weights")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--batch-tokens", type=int, default=64)
     p.add_argument("--page-size", type=int, default=4)
@@ -106,6 +108,8 @@ def main(argv=None):
         p.error("Explicit float32 or gguf requires --hf or --gguf")
     if args.hf and (args.adapter or args.format=="nf4" or args.backend!="reference"):
         p.error("--hf and --gguf require the reference backend without NF4 or adapters")
+    if args.partitions is not None and not args.hf:
+        p.error("--partitions requires --hf or --gguf")
     if not args.hf and (args.mesh or args.context_length is not None):
         p.error("--mesh and --context-length require --hf or --gguf")
     if args.run and args.adapter:

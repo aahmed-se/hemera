@@ -1,8 +1,8 @@
-# GPU inference in Hemera 0.43
+# GPU inference in Hemera 0.44
 
 Run a dense, INT4 or INT8 decoder through direct generation, continuous batching or the local HTTP server. Weights and KV buffers stay on one GPU across ticks. The CPU manages page ownership and HTTP. Greedy selection runs on the GPU. Temperature sampling uses the original per-request Python random generator. All paths are CUDA-free.
 
-For [packed GGUF files](gguf.md), use `mini_gpt.pretrained` or `mini_gpt.serve --gguf`. That loader uses the mesh decoder. With one WebGPU partition, greedy generation returns only token IDs and the residual stream stays on device. Native Metal and larger meshes use host reductions. The examples below use the separate single-device path for the bundled mini-GPT.
+For [packed GGUF files](gguf.md), use `mini_gpt.pretrained` or `mini_gpt.serve --gguf`. That loader uses the mesh decoder. With one WebGPU adapter and one or more local partitions, greedy generation returns only token IDs and the residual stream stays on device. Native Metal and larger meshes use host reductions. The examples below use the separate single-device path for the bundled mini-GPT.
 
 ## Quick start
 

@@ -1,4 +1,4 @@
-# Running Hugging Face checkpoints with Hemera 0.43
+# Running Hugging Face checkpoints with Hemera 0.44
 
 For local quantized files see [GGUF inference](gguf.md).
 
@@ -39,7 +39,7 @@ with hm.models.from_pretrained("./smollm", mesh=hm.DeviceMesh.cpu(3)) as model:
 
 Text input returns completion text. Token input returns prompt and generated IDs. `generate_batch` accepts lists of token ID sequences. `logits(ids)` returns a single last-token logit row. Use `model.cache()` for incremental append, release and fork. Generation defaults to greedy and honors model EOS IDs. Set an explicit temperature, seed and top-k for sampling. Other generation settings in a repository are not applied.
 
-Single-partition WebGPU models use the [resident execution path](tensor-parallel.md) for dense, INT4 and INT8 projections. This includes separate input and output tables and Qwen3 per-head normalization.
+Models on one WebGPU adapter use the [resident execution path](tensor-parallel.md) for dense, INT4 and INT8 projections. This includes separate input and output tables and Qwen3 per-head normalization.
 
 For a model on one GPU, pass `device="metal"` or `device="webgpu:0"`. For [tensor parallelism](tensor-parallel.md), pass a mesh instead. `dtype=hm.int4` and `dtype=hm.int8` convert dense projection groups during import. The default is FP32. `kv_dtype=hm.float16` halves KV storage on an all-GPU mesh. Packed projections change the numerical model. Near-tied logits can also change greedy choices across devices.
 

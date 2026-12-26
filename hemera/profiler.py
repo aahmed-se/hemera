@@ -226,6 +226,10 @@ class Profile:
                                  input_bytes=sum(r["input_bytes"] for r in resident),
                                  logit_bytes=sum(r["output_bytes"] for r in resident if not r.get("greedy")),
                                  token_id_bytes=sum(r["output_bytes"] for r in resident if r.get("greedy")),
+                                 partitions=max(r.get("partitions", 1) for r in resident),
+                                 device_reductions=sum(r.get("device_reductions", 0) for r in resident),
+                                 peak_attention_splits=max(r.get("attention_splits", 1) for r in resident),
+                                 kv_only_tiles=sum(bool(r.get("kv_only")) for r in resident),
                                  submissions=sum(r.get("submissions", 0) for r in resident))
         branches = [e["args"] for e in events if e["cat"]=="inference" and
                     e["name"]=="tensor parallel branch" and "error" not in e["args"]]

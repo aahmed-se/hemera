@@ -43,11 +43,15 @@ The decoder partitions query heads together with their KV groups. Each rank owns
 
 ## Memory and communication
 
-With one WebGPU adapter and one partition the [resident decoder](gguf.md) keeps embeddings, attention, feed-forward projections, normalization, residuals and the output head on device. One compute submission handles a complete tile across all layers. Greedy generation returns token IDs. Explicit logit requests and sampled batches return logits.
+With one WebGPU adapter the [resident decoder](gguf.md) keeps embeddings, attention, feed-forward projections, normalization, residuals and the output head on device. One compute submission handles a complete tile across all layers. Greedy generation returns token IDs. Explicit logit requests and sampled batches return logits.
 
-Native Metal and multi-partition models use host coordination. The host manages residuals, outer RMS normalization, sampling and reductions. Packed GGUF embedding tables on GPU ranks decode only requested rows and return them to the host. Other embeddings use host lookup. Projection weights and attention history for GPU ranks stay on their devices. After each branch the coordinator waits for every rank, sums in a stable order and adds the residual once. Two reductions per block and one final vocabulary gather are required for a multi-rank forward.
+By default Hemera chooses enough partitions to keep each local projection within the native 16,777,216-element limit. You can pass `partitions=N` to `hm.tensor_parallel`, `hm.from_pretrained` or `hm.from_gguf`. The requested count must cover all ranks and fit the KV heads, feed-forward channels and vocabulary. Every local slice must fit the native limit. Partitions map to ranks in round-robin order. If one KV group alone exceeds the limit, the model is still unsupported.
 
-* `cache.execution_stats` counts ranks, sum reductions, vocabulary gathers, GPU submissions and plan reuse.
+One WebGPU rank reuses scratch buffers sized to its widest partition. It accumulates local attention and feed-forward outputs in partition order before adding each residual once. The combined model must fit GPU memory. Partitioning can change floating-point accumulation and near-tied greedy decisions.
+
+Native Metal and meshes with several physical ranks use host coordination. The host manages residuals, outer RMS normalization, sampling and reductions. Packed GGUF embedding tables on GPU ranks decode only requested rows and return them to the host. Other embeddings use host lookup. Projection weights and attention history for GPU ranks stay on their devices. After each branch the coordinator waits for every rank, sums in a stable order and adds the residual once. Two reductions per block and one final vocabulary gather are required for a multi-rank forward.
+
+* `cache.execution_stats` reports physical ranks, projection partitions, vocabulary gathers, GPU submissions and plan reuse. `device_reductions` counts local elementwise sum operations across partitions on the resident path. `all_reduces` counts cross-rank reductions.
 * `cache.transfers` separates GPU upload, input, partial-result, logit and token ID bytes. `collective_bytes` models the logical reduction and broadcast payload as twice the rank count minus two, times the FP32 activation bytes. It excludes the vocabulary gather. This logical estimate overlaps the transfer counters. Do not add them together.
 * The profiler records each resident tile with its transfer and submission counts. For staged execution it records each branch with its layer, operation and collective payload. The HTML summary shows reduction counts and logical bytes. These are host-staged operations. The device driver can issue additional internal copies.
 

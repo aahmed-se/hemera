@@ -120,7 +120,9 @@ class GPUDecoder:
     """One immutable weight snapshot and a bounded LRU of shape-specific plans."""
     min_history = 0
 
-    def _init_plans(self):
+    def _init_plans(self, partitions=1):
+        self.partition_count = partitions
+        self.reductions = 0
         self.input_bytes = self.output_bytes = self.id_bytes = 0
         self.builds = self.hits = self.submissions = 0
         self.plans = OrderedDict()
@@ -188,18 +190,21 @@ class GPUDecoder:
         limit = min(_MAX_MASK_ENTRIES, _LIMIT // self.config.heads)
         rows = array("f")
         for tile, keep in plan.split(limit):
-            result = self._run(tile, greedy)
-            if tile is plan:
-                return result
+            result = self._run(tile, greedy, emit=keep or self.device == METAL)
             if keep:
+                assert result is not None
+                if tile is plan:
+                    return result
                 rows.extend(result._read())
         return _leaf((len(plan.spans), 1 if greedy else self.config.vocab_size), rows)
 
-    def _run(self, plan, greedy):
-        positions, writes, ends, history, visible = plan.indices()
+    def _run(self, plan, greedy, *, emit=True):
+        compact = self.device != METAL and len(plan.spans) == 1
+        positions, writes, ends, history, visible = plan.indices(compact=compact)
+        history_rows = plan.spans[0].start if compact else len(history)
         n, batch = len(positions), len(ends)
         # A growing history reuses the same plan until the next bucket.
-        requested = max(self.min_history, len(history))
+        requested = max(self.min_history, history_rows)
         old = min(self.capacity, 1 << (requested-1).bit_length()) if requested else 0
         if self.device == METAL:
             if n * (old+n) * self.config.heads > _LIMIT:
@@ -208,8 +213,9 @@ class GPUDecoder:
             shape = (n, old, batch, greedy)
             inbound = 4*(n*2 + old + batch + n*(old+n))
         else:
-            shape = (n, old, batch, greedy)
-            inbound = 4*(4 + 3*n + batch + old + n*((old+n+31)//32))
+            shape = (n, old, batch, greedy, compact, emit)
+            metadata = len(history) if compact else old + n*((old+n+31)//32)
+            inbound = 4*(4 + 3*n + batch + metadata)
         executable = self.plans.pop(shape, None)
         if executable is None:
             if len(self.plans) >= 8:
@@ -218,20 +224,27 @@ class GPUDecoder:
                 executable = _MetalPlan(self, *shape)
             else:
                 from ._web_decode import WebPlan
-                executable = WebPlan(self, *shape)
+                executable = WebPlan(self, n, old, batch, greedy, compact, emit)
             self.builds += 1
         else:
             self.hits += 1
         self.plans[shape] = executable
         self.input_bytes += inbound
-        out = batch * (1 if greedy else self.config.vocab_size) * 4
+        out = batch * (1 if greedy else self.config.vocab_size) * 4 if emit else 0
+        reductions = 2 * len(self.layers) * (self.partition_count - 1)
         with profiler.record_function("resident decoder", category="inference", device=str(self.device),
+                                      partitions=self.partition_count, device_reductions=reductions,
+                                      kv_only=not emit, attention_splits=getattr(executable, "splits", 1),
                                       input_bytes=inbound, output_bytes=out, greedy=greedy,
-                                      history_rows=len(history), projections=n) as span:
+                                      history_rows=history_rows, projections=n) as span:
             result, submits = executable.run(plan, positions, writes, ends, history, visible)
             self.submissions += submits
+            self.reductions += reductions
             if span is not None:
                 span.update(submissions=submits)
+            if not emit:
+                return None
+            assert result is not None
             if greedy:
                 self.id_bytes += out
             else:

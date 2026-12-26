@@ -68,7 +68,7 @@ def _level(kind, size):
 
 
 @lru_cache(maxsize=128)
-def shader(kind, skip, rows, cols, gather, start_row=0, vocab=0):
+def shader(kind, skip, rows, cols, gather, start_row=0, vocab=0, batch_tile=1):
     """With a vocabulary slice, use global token IDs and strided logit rows."""
     if vocab and not 0 <= start_row < start_row + rows <= vocab:
         raise ValueError("Invalid GGUF vocabulary slice")
@@ -112,6 +112,8 @@ def shader(kind, skip, rows, cols, gather, start_row=0, vocab=0):
         }}
         """
         )
+    if batch_tile > 1:
+        return source + _prefill(rows, cols, start_row, vocab or rows, batch_tile)
     return (
         source
         + f"""
@@ -141,15 +143,65 @@ def shader(kind, skip, rows, cols, gather, start_row=0, vocab=0):
     )
 
 
+def _prefill(rows, cols, start_row, stride, batch_tile):
+    """Unpack each code once for a vector of prompt rows, including a short tail."""
+    if batch_tile not in (4, 8, 16):
+        raise ValueError("Invalid projection tile")
+    scratch, init, loop, reduce, emit = [], [], [], [], []
+    for i in range(batch_tile // 4):
+        scratch.append(f"var<workgroup> part{i}:array<vec4f,32>;")
+        init.append(f"var acc{i}=vec4f(0.0);")
+        inputs = []
+        for lane in range(4):
+            offset = 4 * i + lane
+            inputs.append(f"x[min(first+{offset}u,n-1u)*{cols}u+j]")
+            emit.append(f"""
+            if (first+{offset}u<n) {{
+                y[(first+{offset}u)*{stride}u+{start_row}u+row]=part{i}[0][{lane}];
+            }}""")
+        loop.append(f"acc{i}+=vec4f({','.join(inputs)})*weight;")
+        reduce.append(f"part{i}[lane]+=part{i}[lane+step];")
+    store = "".join(f"part{i}[lane]=acc{i};" for i in range(batch_tile // 4))
+    return f"""
+    {"".join(scratch)}
+    @compute @workgroup_size(32)
+    fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) grid:vec3u,
+            @builtin(local_invocation_index) lane:u32) {{
+        let idx=wg.y*grid.x+wg.x;
+        let row=idx%{rows}u;
+        let first=(idx/{rows}u)*{batch_tile}u;
+        let n=arrayLength(&y)/{stride}u;
+        if (first>=n) {{return;}}
+        {"".join(init)}
+        for (var j=lane; j<{cols}u; j+=32u) {{
+            let weight=unpack(row,j);
+            {"".join(loop)}
+        }}
+        {store}
+        for (var step=16u; step>0u; step=step/2u) {{
+            workgroupBarrier();
+            if (lane<step) {{ {"".join(reduce)} }}
+        }}
+        if (lane==0u) {{ {"".join(emit)} }}
+    }}
+    """
+
+
 def packed_step(engine, proj, n, src, dst, gather=False, *, start_row=0, vocab=0):
     from ._web_decode import _pipeline
 
-    source = shader(proj.kind - 100, proj.block, proj.rows, proj.cols, gather, start_row, vocab)
+    tile = 1 if gather else next(t for t in (16, 8, 4, 1) if n >= t)
+    source = shader(proj.kind - 100, proj.block, proj.rows, proj.cols, gather, start_row, vocab, tile)
     pipe = _pipeline(engine, source)
     bindings = (src, proj.weight._live(), dst)
     entries = [{"binding": i, "resource": {"buffer": b}} for i, b in enumerate(bindings)]
+    # Scratch is shared by uneven partitions. Restrict the view so shader
+    # bounds also reject surplus workgroups in the last dispatch row.
+    if not gather:
+        entries[0]["resource"]["size"] = n * proj.cols * 4
+        entries[2]["resource"]["size"] = n * (vocab or proj.rows) * 4
     group = engine.device.create_bind_group(layout=pipe.get_bind_group_layout(0), entries=entries)
-    count = (n * proj.cols + 63) // 64 if gather else n * proj.rows
+    count = (n * proj.cols + 63) // 64 if gather else ((n + tile - 1) // tile) * proj.rows
     width = min(count, engine.limit)
     height = (count + width - 1) // width
     if height > engine.limit:

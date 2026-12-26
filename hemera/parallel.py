@@ -247,7 +247,7 @@ class _Rank:
         self.owned = []
         self.layers = []
         self.vocab: list[tuple[int, int, Any, Any]] = []
-        self.resident = len(model.partitions) == 1 and self.device.backend == "webgpu"
+        self.resident = len(model.mesh) == 1 and self.device.backend == "webgpu"
         cfg = model.config
         for i in range(cfg.layers):
             prefix = f"model.layers.{i}."
@@ -282,7 +282,8 @@ class _Rank:
                 emb = dest if cfg.tie_embeddings else self.put((b - a, cfg.width), emb)
             self.vocab.append((a, b, emb, dest))
 
-        if self.resident:
+        # The first partition owns the shared outer gains for this device.
+        if self.resident and first == 0:
             self.norms = [
                 (self.put((cfg.width,), attn), self.put((cfg.width,), ffn)) for attn, ffn in model._norms
             ]
@@ -301,17 +302,23 @@ class _Rank:
         self.vocab.clear()
 
 
-def _partition(c, mesh):
+def _partition(c, mesh, partitions=None):
     if len(mesh) > c.kv_heads or c.hidden < len(mesh) or c.vocab_size < len(mesh):
         raise ValueError("Each rank requires a KV head, a feed-forward channel and a vocabulary row")
     # If a matrix is too large, subdivide a physical rank into successive
     # local head groups. All groups contribute to the same two reductions.
-    count = len(mesh)
+    if partitions is not None and (
+        type(partitions) is not int or not len(mesh) <= partitions <= min(c.kv_heads, c.vocab_size, c.hidden)
+    ):
+        raise ValueError("Partition count must cover the mesh and fit the KV heads, vocabulary and hidden size")
+    count = len(mesh) if partitions is None else partitions
     while count <= c.kv_heads:
         units = (c.kv_heads + count - 1) // count
         hidden = (c.hidden * units + c.kv_heads - 1) // c.kv_heads
         if max(hidden, units * (c.heads // c.kv_heads) * c.head_dim) * c.width <= _LIMIT:
             break
+        if partitions is not None:
+            raise ValueError("Requested partition count is too small for the native matrix limit")
         count += 1
     if count > c.kv_heads or count > c.vocab_size:
         raise ValueError("Even a single KV group exceeds the native matrix limit")
@@ -335,7 +342,7 @@ def _partition(c, mesh):
 class ParallelLM:
     """Frozen sharded weights. Independent caches own their own KV state."""
 
-    def __init__(self, cfg, weights, mesh, dtype, block_size, kv_dtype, tokenizer=None, eos_ids=()):
+    def __init__(self, cfg, weights, mesh, dtype, block_size, kv_dtype, tokenizer=None, eos_ids=(), *, partitions=None):
         if not isinstance(mesh, DeviceMesh):
             raise TypeError("Expected DeviceMesh")
         if dtype == "gguf" and not isinstance(weights.get("model.embed_tokens.weight"), GGUFTensor):
@@ -352,7 +359,7 @@ class ParallelLM:
         self.tokenizer, self.eos_ids = tokenizer, tuple(eos_ids)
         self._closed = False
         self._lock = RLock()
-        self.partitions = tuple(_partition(cfg, mesh))
+        self.partitions = tuple(_partition(cfg, mesh, partitions))
         self._ranks = []
         self._norms = [
             (
@@ -417,7 +424,7 @@ class ParallelLM:
         self.close()
 
 
-def tensor_parallel(model, mesh, *, dtype=None, block_size=64, kv_dtype="float32"):
+def tensor_parallel(model, mesh, *, dtype=None, block_size=64, kv_dtype="float32", partitions=None):
     """Partition an existing dense or INT4/INT8 Hemera decoder."""
     if type(model) not in (nn.CausalLM, nn.QuantizedLM) or model.config.moe is not None:
         raise ValueError("Expected a built-in dense decoder without adapters")
@@ -456,7 +463,10 @@ def tensor_parallel(model, mesh, *, dtype=None, block_size=64, kv_dtype="float32
             if proj.bias is not None:
                 raise ValueError("Projection biases are unsupported")
             weights[base + key + "_proj.weight"] = proj.weight
-    return ParallelLM(spec, weights, mesh, dtype if dtype is not None else "float32", block_size, kv_dtype)
+    return ParallelLM(
+        spec, weights, mesh, dtype if dtype is not None else "float32", block_size, kv_dtype,
+        partitions=partitions,
+    )
 
 
 class _RankState:
@@ -635,7 +645,7 @@ class MeshState:
             if self.ranks[0].rank.resident:
                 from ._mesh_gpu import ResidentWebDecoder
 
-                self.decoder = ResidentWebDecoder(self.ranks[0])
+                self.decoder = ResidentWebDecoder(self.ranks)
         n = len(model.mesh)
         self.groups = [self.ranks[i::n] for i in range(n)]
         self.pool = ThreadPoolExecutor(n, thread_name_prefix="hemera-tp") if n > 1 else None
@@ -673,6 +683,8 @@ class MeshState:
             all_reduces=self.reductions,
             vocab_gathers=self.gathers,
             ranks=len(self.groups),
+            partitions=len(self.ranks),
+            device_reductions=self.decoder.reductions if self.decoder else 0,
         )
 
     def forward(self, plan, greedy=False):

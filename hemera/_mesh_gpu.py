@@ -22,32 +22,43 @@ class ResidentWebDecoder(GPUDecoder):
 
     min_history = 32
 
-    def __init__(self, state):
-        rank = state.rank
-        cfg, p = rank.spec, rank.part
+    def __init__(self, states):
+        first = states[0]
+        rank = first.rank
+        cfg = rank.spec
         self.device = rank.device
-        self.layout = state.layout
-        self.capacity = state.capacity
-        self.half = state.half
-        self.kv = p.kv
+        self.layout = first.layout
+        self.capacity = first.capacity
+        self.half = first.half
         self.eps = cfg.eps
         self.model_width = cfg.width
+        # Reuse the same scratch across unequal partitions. Each shader
+        # addresses only its local shape, including the last partial group.
+        parts = [state.rank.part for state in states]
+        self.kv = max(p.kv for p in parts)
         self.config = SimpleNamespace(
-            width=p.width, hidden=p.hidden, heads=p.heads, kv_heads=p.kv_heads,
+            width=max(p.width for p in parts), hidden=max(p.hidden for p in parts),
+            heads=max(p.heads for p in parts), kv_heads=max(p.kv_heads for p in parts),
             vocab_size=cfg.vocab_size, rope_base=cfg.rope_base,
         )
-        self.vocab = rank.vocab
-        first = self.vocab[0][2]
-        self.embedding = first.weight if isinstance(first, Projection) else first
+        self.vocab = [chunk for state in states for chunk in state.rank.vocab]
+        embedding = self.vocab[0][2]
+        self.embedding = embedding.weight if isinstance(embedding, Projection) else embedding
         self.norm = rank.final
-        self.layers = []
-        for (attn, ffn), norms, (keys, values) in zip(rank.layers, rank.norms, state.pool, strict=True):
-            q, k, v, out = attn.projections
-            gate, up, down = ffn.projections
-            self.layers.append(
-                Block(norms[0], q, k, v, out, norms[1], gate, up, down, keys, values, tuple(attn.gains))
-            )
-        self._init_plans()  # Rank and cache lifetimes cover all borrowed buffers.
+        self.shards = []
+        for state in states:
+            layers = []
+            for (attn, ffn), norms, (keys, values) in zip(
+                state.rank.layers, rank.norms, state.pool, strict=True
+            ):
+                q, k, v, out = attn.projections
+                gate, up, down = ffn.projections
+                layers.append(
+                    Block(norms[0], q, k, v, out, norms[1], gate, up, down, keys, values, tuple(attn.gains))
+                )
+            self.shards.append((state.rank.part, layers))
+        self.layers = self.shards[0][1]
+        self._init_plans(len(self.shards))
 
 
 class MeshWebPlan(WebPlan):
@@ -62,7 +73,7 @@ class MeshWebPlan(WebPlan):
         self.n = layout[9]
         self.ffn = stage.ffn
         keys, values = state.pool[layer]
-        self.pools = [] if stage.ffn else [keys._live(), values._live()]
+        self.pools = [] if stage.ffn else [(keys._live(), self.stride), (values._live(), self.stride)]
         # Attention width is local, residual width is global.
         config = SimpleNamespace(
             width=p.width,
@@ -93,6 +104,7 @@ class MeshWebPlan(WebPlan):
                 result, submits = self._dispatch(plan, array("I", [self.n, 0, 0, self.capacity]))
             else:
                 result, submits = super().run(plan, *indices)
+            assert result is not None
             return result._read(), submits, self.header.size
 
 

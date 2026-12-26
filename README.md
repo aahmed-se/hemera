@@ -6,12 +6,13 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.43 runs the complete transformer on a single WebGPU adapter when the decoder fits one partition. [GGUF](docs/gguf.md) blocks stay compressed. Each tile uses one compute submission and greedy generation reads back four bytes per unique result. The same path supports dense and INT4 or INT8 [SafeTensors imports](docs/huggingface.md). Use Python 3.15+ and Blood ABI 15. No CUDA runtime is required.
+Version 0.44 keeps transformer layers on a single WebGPU adapter even when projections need multiple partitions. Batched projections share work during prefill and long contexts use parallel attention over the KV history. [GGUF](docs/gguf.md) blocks stay compressed. Each tile uses one compute submission and greedy generation reads back four bytes per unique result. The same path supports dense and INT4 or INT8 [SafeTensors imports](docs/huggingface.md). Use Python 3.15+ and Blood ABI 15. No CUDA runtime is required.
 
 ```sh
 make inplace
 python3.15 -m mini_gpt.pretrained ./model.gguf --mesh cpu cpu cpu --prompt "The capital of France is" --tokens 8
 python3.15 -m mini_gpt.pretrained ./model.gguf --mesh webgpu --kv-dtype float16 --prompt "The capital of France is" --tokens 8
+python3.15 -m mini_gpt.benchmark_context ./model.gguf --device webgpu --lengths 128 512 1024
 python3.15 -m mini_gpt.serve --gguf ./model.gguf --port 8000
 ```
 

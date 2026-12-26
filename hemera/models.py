@@ -152,6 +152,7 @@ def from_pretrained(
     mesh=None,
     device=None,
     parallelism="tensor",
+    partitions=None,
     dtype=None,
     kv_dtype="float32",
     block_size=64,
@@ -176,6 +177,7 @@ def from_pretrained(
             kv_dtype=kv_dtype,
             block_size=block_size,
             context_length=context_length,
+            partitions=partitions,
         )
     if dtype is None:
         dtype = "float32"
@@ -200,7 +202,7 @@ def from_pretrained(
             raise ValueError("Mismatched tokenizer and model EOS")
         if tok.bos_token_id is not None and bos is not None and tok.bos_token_id != bos:
             raise ValueError("Mismatched tokenizer and model BOS")
-        return ParallelLM(cfg, weights, mesh, dtype, block_size, kv_dtype, tok, eos)
+        return ParallelLM(cfg, weights, mesh, dtype, block_size, kv_dtype, tok, eos, partitions=partitions)
 
 
 _GGUF_LAYERS = {
@@ -294,7 +296,8 @@ def _gguf_spec(file, limit):
 
 
 def from_gguf(
-    source, *, mesh=None, device=None, dtype=None, kv_dtype="float32", block_size=64, context_length=None
+    source, *, mesh=None, device=None, dtype=None, kv_dtype="float32", block_size=64, context_length=None,
+    partitions=None,
 ) -> ParallelLM:
     """Load a local GGUF decoder. All devices preserve quantized blocks by default."""
     if mesh is not None and device is not None:
@@ -311,4 +314,4 @@ def from_gguf(
         _validate(weights, spec)
         tok = HFTokenizer.from_gguf(file.metadata, vocab_size=spec.vocab_size)
         eos = () if tok.eos_token_id is None else (tok.eos_token_id,)
-        return ParallelLM(spec, weights, mesh, dtype, block_size, kv_dtype, tok, eos)
+        return ParallelLM(spec, weights, mesh, dtype, block_size, kv_dtype, tok, eos, partitions=partitions)

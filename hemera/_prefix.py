@@ -127,8 +127,21 @@ class PagePlan:
                 pos += count
                 yield tile, pos == stop
 
-    def indices(self):
+    def indices(self, *, compact=False):
         """Map each query to visible rows, gathering a shared history only once."""
+        if compact:
+            # A single causal span is fully described by its page table.
+            # Do not construct one growing tuple of ancestors per token.
+            (span,) = self.spans
+            stop = span.start + span.count
+            positions = list(range(span.start, stop))
+            writes = [
+                self.capacity * self.block if span.readonly
+                else span.pages[pos // self.block] * self.block + pos % self.block
+                for pos in positions
+            ]
+            pages = span.pages[:(stop + self.block - 1) // self.block]
+            return positions, writes, [span.count - 1], pages, None
         old = {}
         pending = {}
         positions, writes, ends, visible = [], [], [], []

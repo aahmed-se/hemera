@@ -25,6 +25,7 @@ def main(argv=None):
     )
     p.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
     p.add_argument("--context-length", type=int)
+    p.add_argument("--partitions", type=int, help="Exact projection partition count, default automatic")
     p.add_argument("--prompt", default="The capital of France is")
     p.add_argument("--chat", action="store_true")
     p.add_argument("--tokens", type=int, default=8)
@@ -40,6 +41,7 @@ def main(argv=None):
             dtype=args.format,
             kv_dtype=args.kv_dtype,
             context_length=args.context_length,
+            partitions=args.partitions,
             revision=args.revision,
             cache_dir=args.cache_dir,
             download=args.download,
