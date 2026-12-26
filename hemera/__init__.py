@@ -27,10 +27,12 @@ from .trainer import Trainer, LRSchedule
 from .planning import Hardware, TrainingPlan, plan
 from .streams import Stream, StreamTensor, StreamStats, Event
 
+from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.34.0.dev0"
-__all__ = ["ExpertParallel", "ExpertStats", "BatchStats", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
+__version__ = "0.35.0.dev0"
+__all__ = ["compile", "GraphCompiler", "CompileStats", "CompiledFunction",
+           "ExpertParallel", "ExpertStats", "BatchStats", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
            "quantize", "QuantizedWeight", "profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",
            "DType", "float32", "float16", "bfloat16", "int32", "int64", "uint8", "bool",
            "from_buffer", "from_numpy", "from_dlpack", "profile_storage", "clear_workspace", "Tensor", "Shape", "ShapeError", "check_shapes", "tensor", "ones", "zeros", "randn", "backend", "get_backend",

@@ -177,6 +177,17 @@ priv fn graph_expr(g: Object, op: i32, x: [Object], p: [f32], shape: Object)
             let b = MetalGraphSys.mul(g, x[1], constants[1], none)
             return MetalGraphSys.add(g, a, b, none)
         }
+        if op >= 24 && op <= 26 {
+            let s = MetalGraphSys.sigmoid(g, x[0], none)
+            if op == 25 {
+                let dy = MetalGraphSys.mul(g, x[2], x[1], none)
+                let slope = MetalGraphSys.sub(g, s, MetalGraphSys.mul(g, s, s, none), none)
+                let term = MetalGraphSys.mul(g, MetalGraphSys.mul(g, dy, x[0], none), slope, none)
+                return MetalGraphSys.add(g, MetalGraphSys.mul(g, dy, s, none), term, none)
+            }
+            // Forward multiplies SiLU by up. The up adjoint multiplies it by dY.
+            return MetalGraphSys.mul(g, MetalGraphSys.mul(g, x[0], s, none), x[1], none)
+        }
         if op == 2 { return MetalGraphSys.mul(g, x[0], x[1], none) }
         if op == 3 { return MetalGraphSys.mul(g, x[0], constants[0], none) }
         if op == 4 { return MetalGraphSys.sigmoid(g, x[0], none) }
@@ -233,14 +244,14 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
     let _ = count([rows, cols])?
     let (inputs, params) = match op {
         1 => (2u64, 2u64),
-        2 | 18 => (2u64, 0u64),
+        2 | 18 | 24 | 26 => (2u64, 0u64),
         14 | 16 | 17 => (2u64, 1u64),
         3 | 13 | 22 | 23 => (1u64, 1u64),
         4 | 5 | 6 | 7 | 9 | 11 | 12 => (1u64, 0u64),
         8 => (0u64, 1u64),
         10 => (3u64, 4u64),
         15 => (1u64, 3u64),
-        19 => (3u64, 0u64),
+        19 | 25 => (3u64, 0u64),
         20 => (1u64, 2u64),
         _ => { fail Error.Shape }
     }
@@ -287,7 +298,7 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         let x: Vec<Object> = []
         for i in 0..handles.len() {
             let raw = handles[i]
-            let ids = op >= 16 && i == 1
+            let ids = op >= 16 && op <= 19 && i == 1
             let r = if op == 11 { 1u64 } else if op == 16 && i == 0 { vocab } else { rows }
             let c = if op == 9 || ids || (op == 19 && i == 2) { 1u64 } else { cols }
             let dtype = if ids { 0x20000020u32 } else { 0x10000020u32 }
@@ -298,7 +309,7 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
             bind_graph(feeds, tensor, buf, in_shape, dtype)?
             x.push(tensor)
         }
-        let y = if op <= 12 { graph_expr(g, op, x, p, out_shape)? }
+        let y = if op <= 12 || op >= 24 { graph_expr(g, op, x, p, out_shape)? }
                 else if op == 20 { graph_muon(g, x[0], rows, cols, p[0], p[1].to_u64())? }
                 else { decoder_expr(g, op, x, p, rows, cols, out_shape)? }
         let out = if dst == 0 { require_object(MetalSys.output(device, a * b * 4, 0))? } else { Object { raw: dst } }

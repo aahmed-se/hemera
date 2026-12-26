@@ -58,9 +58,10 @@ def check():
             runs.append(("reference", ("cpu", device)))
     if len(hm.webgpu.adapters()) >= 2:
         runs.append(("reference", ("webgpu:0", "webgpu:1")))
-    for backend, devices in runs:
+    for backend, devices, compiled in [(b, d, flag) for b, d in runs for flag in (False, True)]:
         worst, n = 0., 0
-        with hm.backend(backend):
+        compilation = hm.GraphCompiler().activate() if compiled else nullcontext()
+        with hm.backend(backend), compilation:
             for case, references in zip(cases, expected, strict=True):
                 hm.manual_seed(41 + case["k"])
                 layer = hm.nn.MoE(8, 12, hm.nn.MoEConfig(top_k=case["k"], shared_experts=1))
@@ -77,7 +78,8 @@ def check():
                                 raise AssertionError((backend, case["k"], a, b))
                             worst = max(worst, abs(a - b))
                         n += 1
-        print(f"{devices or backend} passed {n} comparisons with PyTorch {version}, max absolute error {worst:.3g}")
+        mode = "compiled" if compiled else "eager"
+        print(f"{mode} {devices or backend} passed {n} comparisons with PyTorch {version}, max absolute error {worst:.3g}")
 
 
 if __name__ == "__main__":

@@ -70,6 +70,17 @@ def scale(x, factor):
     return apply(x._stream, Op.SCALE, x.shape, (x,), (factor,))
 
 
+def swiglu(gate, up, compiler):
+    if compiler is None:
+        return gate.silu() * up
+    require_same_device(gate, up)
+    if gate.shape != up.shape:
+        raise ValueError("SwiGLU requires matching shapes")
+    out = apply(gate._stream, Op.SWIGLU, gate.shape, (gate, up))
+    compiler._stream_gate()
+    return out
+
+
 def rms_norm(x, weight, eps):
     if not c_float(eps).value > 0.0:
         raise ValueError("RMSNorm requires a positive FP32 epsilon")
@@ -138,6 +149,12 @@ def _edges(y, g):
             for t, coef in zip(node.parents, node.params, strict=True):
                 if t.requires_grad:
                     yield t, scale(g, coef)
+        case Op.SWIGLU:
+            b, = rest
+            if a.requires_grad:
+                yield a, apply(s, Op.SWIGLU_GATE, a.shape, (a, b, g))
+            if b.requires_grad:
+                yield b, apply(s, Op.SWIGLU_UP, b.shape, (a, g))
         case Op.MUL:
             b, = rest
             if a.requires_grad:

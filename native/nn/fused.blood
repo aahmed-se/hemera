@@ -1,5 +1,11 @@
 namespace hemera
 
+/// Full sum or mean of squares without allocating the elementwise square.
+pub fn Tape.square_reduce(mut t: Tape, x: Tensor, mean: bool = false) -> Tensor
+        needs { Compute } fails { Error } {
+    record(mut t, .SquareReduce(mean), x, x, 0, [])?
+}
+
 // Fused decoder operations keep the tape differentiable without constructing
 // broadcast indices or saving intermediate tensors for each arithmetic step.
 @inline
@@ -80,4 +86,28 @@ priv fn residual_sum(base: Matrix, branch: Matrix, probability: f32, seed: u64) 
         out.data[i] = base.data[i] + branch.data[i] * out.data[i]
     }
     move out
+}
+
+// CPU stream dispatch. The forward and up adjoint both multiply SiLU by
+// a second operand. Only the gate adjoint supplies a third buffer.
+@export("hm_stream_swiglu")
+pub fn stream_swiglu(gate: [f32], other: [f32], seed: [f32], mut dst: [f32]) -> i32 {
+    let n = gate.len()
+    if n == 0 || n > MAX_ITEMS || other.len() != n || dst.len() != n ||
+            (seed.len() != 0 && seed.len() != n) { return 1 }
+    provide { Reference } {
+        try {
+            gate_sigmoid(mut dst, gate)?
+            if seed.len() == 0 {
+                for i in 0..n { dst[i] = gate[i] * dst[i] * other[i] }
+            } else {
+                for i in 0..n {
+                    let dy = seed[i] * other[i]
+                    let s = dst[i]
+                    dst[i] = dy * s + (dy * gate[i]) * (s - s * s)
+                }
+            }
+            0
+        } catch { err => status(err) }
+    }
 }

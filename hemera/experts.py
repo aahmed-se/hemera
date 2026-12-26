@@ -8,7 +8,7 @@ from math import prod
 from threading import Lock
 from typing import Self
 
-from . import _native, profiler
+from . import _native, _reverse, profiler
 from .devices import CPU, Device, DeviceError
 from .dtypes import bfloat16, float16
 from .nn.modules import Module
@@ -133,6 +133,7 @@ class _Job:
         self.params = params
         self.precision = (False, float16, bfloat16)[precision]
         self.backward = backward
+        self.compiler = None
         self.saved = {}
         self.grads = {}
         self.owners = binding.owners
@@ -194,7 +195,7 @@ class _Job:
                     x = stream.upload(host, requires_grad=self.backward)
                     gate = x.matmul(weights[0], transpose_right=True)
                     up = x.matmul(weights[1], transpose_right=True)
-                    y = (gate.silu() * up).matmul(weights[2], transpose_right=True)
+                    y = _reverse.swiglu(gate, up, self.compiler).matmul(weights[2], transpose_right=True)
                     if self.backward:
                         self.saved[e] = x, y, weights
                     reads.append((e, start, end, y.cpu_async(), ()))

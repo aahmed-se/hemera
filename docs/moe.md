@@ -1,10 +1,10 @@
-# Mixture of Experts in Hemera 0.34
+# Mixture of Experts in Hemera 0.35
 
 The mini-MoE decoder routes each token to two of four SwiGLU experts in each block. Its total weight count is 47% larger than the dense mini-GPT while its active weight count per token is within 1%. Dense mini-GPT still trains faster on the reference CPU in this experiment.
 
 ## Train and resume
 
-Use the matching Python 3.15+ wheel or run `make inplace` in the source checkout. Version 0.34 uses native ABI 9.
+Use the matching Python 3.15+ wheel or run `make inplace` in the source checkout. Version 0.35 uses native ABI 10.
 
 ```sh
 python3.15 -m mini_gpt.pretrain --preset moe --plan-only --optimizer muon

@@ -1,6 +1,6 @@
 namespace hemera
 
-// ABI 9. Code 47 dispatches packed expert rows. Paged inference uses caller-owned buffers. Code 46 carries a packed projection. Decoder flags above dropout bits select precision and attention. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
+// ABI 10. Codes 48–51 are fused graph instructions. Code 47 dispatches packed expert rows. Paged inference uses caller-owned buffers. Code 46 carries a packed projection. Decoder flags above dropout bits select precision and attention. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
 // Code 31 is FP16-input matmul. Leaves are (0, rank, dims...), reshapes (18, src, rank, dims...).
 // Windows carry kernel, stride and padding, swaps carry two axes. Other
 // instructions are (op, src, rhs_or_axis). References index previous
@@ -34,6 +34,12 @@ priv fn dispatch(mut t: Tape, code: u64, a: Tensor, b: Tensor) -> Tensor needs {
         26 => t.gather(a, b)?
         28 => t.mask_keys(a, b)?
         29 => t.token_loss(a, b)?
+        48 => t.swiglu(a, b)?
+        49 => record(mut t, .WeightedRms, a, b, 0, [])?
+        50 | 51 => {
+            if a.id != b.id { fail Error.InvalidProgram }
+            t.square_reduce(a, code == 51)?
+        }
         39 => record(mut t, .Projection(0), a, b, 0, [])?
         _ => fail Error.InvalidProgram
     }
@@ -229,7 +235,7 @@ priv fn evaluate_plan(program: [u64], weights: [u64], data: [f32], seed: [f32], 
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 9 }
+pub fn abi_version() -> i32 { 10 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }

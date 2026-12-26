@@ -1,4 +1,4 @@
-# Distributed training with Hemera 0.34
+# Distributed training with Hemera 0.35
 
 Run the indexed mini-GPT trainer with a process per device. Each worker, also called a rank, keeps a copy of the model and computes gradients on a different subset of tokens. The optional sharded optimizer assigns each parameter's state to one rank. It works with the regular host trainer, including its CPU, Metal and WebGPU matrix backends.
 

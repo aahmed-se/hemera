@@ -6,7 +6,15 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.34 adds [single-host expert parallelism](docs/experts.md). A Blood CPU router sends selected rows to independent worker streams. Run the portable check on two CPU workers or use `--expert-devices nvidia:0 nvidia:1` with two NVIDIA Vulkan adapters and the WebGPU extra.
+Version 0.35 adds [graph compilation and kernel fusion](docs/compiler.md). Wrap a tensor function with `hm.compile` or use `--compile` for mini-GPT. Execution plans reuse Blood bytecode across batches. The compiler can fuse SwiGLU, weighted RMSNorm and square reductions, including reverse-mode gradients.
+
+```sh
+make inplace
+python3.15 -m mini_gpt.compare_compile
+python3.15 -m mini_gpt.pretrain --preset moe --compile --steps 5 --pack --out runs/compiled
+```
+
+Version 0.34 added [single-host expert parallelism](docs/experts.md). A Blood CPU router sends selected rows to independent worker streams. Run the portable check on two CPU workers or use `--expert-devices nvidia:0 nvidia:1` with two NVIDIA Vulkan adapters and the WebGPU extra.
 
 ```sh
 make inplace

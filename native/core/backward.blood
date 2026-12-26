@@ -72,6 +72,13 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
             let Matrix { data, .. } = transform_heads(node.value.dims, grad, kv, groups, b, node.axis == 1)?
             ga = move data
         }
+        .SquareReduce(mean) => {
+            let seed = if mean { grad[0] / a.data.len().to_f32() } else { grad[0] }
+            for i in 0..a.data.len() {
+                let delta = a.data[i] * seed
+                ga[i] = delta + delta
+            }
+        }
         .WeightedRms => {
             gb = Vec.filled(b.data.len(), 0.0f32)
             rms_backward(a.data, b.data, grad, mut ga.view_of_mut(), mut gb.view_of_mut())

@@ -116,6 +116,11 @@ def swiglu(gate, up):
     require_same_device(gate, up)
     if gate.shape != up.shape:
         raise ShapeError("SwiGLU needs two matching projections")
+    from ..streams import StreamTensor
+    if isinstance(gate, StreamTensor):
+        from .. import _reverse
+        from ..tensor import _compiler
+        return _reverse.swiglu(gate, up, _compiler.get())
     return gate.silu() * up
 
 

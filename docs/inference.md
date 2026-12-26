@@ -1,10 +1,10 @@
 # Paged KV caching and continuous batching
 
-Hemera 0.34 runs multiple independent prompts in one Blood CPU pass per scheduler tick. The decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
+Hemera 0.35 runs multiple independent prompts in one Blood CPU pass per scheduler tick. The decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
 
 ## Try mini-GPT
 
-Use Python 3.15 or newer. In a source checkout run `make inplace` to build native ABI 9. With the extracted starter, install its local wheel using the README. The included checkpoint is a 26,784-parameter model with a 24-byte context. It demonstrates inference mechanics and produces fragments of text.
+Use Python 3.15 or newer. In a source checkout run `make inplace` to build native ABI 10. With the extracted starter, install its local wheel using the README. The included checkpoint is a 26,784-parameter model with a 24-byte context. It demonstrates inference mechanics and produces fragments of text.
 
 ```sh
 python3.15 -m mini_gpt.generate --format nf4 --prompt "The model " --prompt "Train " --tokens 12 --stream

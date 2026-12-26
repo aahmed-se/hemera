@@ -34,11 +34,16 @@ class Op(IntEnum):
     MUON = 20   # Metal computes the whole direction as one graph.
     CAUSAL = 22
     ROUND16 = 23
+    SWIGLU = 24
+    SWIGLU_GATE = 25
+    SWIGLU_UP = 26
     UNIT = 21   # CPU and WebGPU use existing stream products after normalization.
 
 
 def _reference(op, rows, cols, x, p):
     match op:
+        case Op.SWIGLU | Op.SWIGLU_GATE | Op.SWIGLU_UP:
+            return _leaf(x[0].shape, _native.stream_swiglu(*(t._read() for t in x)))
         case Op.CAUSAL:
             data = x[0]._read()[:]
             for i in range(rows):
@@ -153,6 +158,14 @@ def _body(op):
         Op.REPEAT: "x[i % p.cols]",
         Op.ADAM: "p.a * x[i] - p.b * y[i] / (sqrt(p.c * z[i]) + p.d)",
     }
+    if op in (Op.SWIGLU, Op.SWIGLU_UP):
+        return "let s = 1.0 / (1.0 + exp(-x[i])); dst[i] = (x[i] * s) * y[i];"
+    if op == Op.SWIGLU_GATE:
+        return """
+        let s = 1.0 / (1.0 + exp(-x[i]));
+        let dy = z[i] * y[i];
+        dst[i] = dy * s + (dy * x[i]) * (s - s * s);
+        """
     if op in expressions:
         return f"dst[i] = {expressions[op]};"
     if op == Op.CAUSAL:

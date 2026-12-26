@@ -153,7 +153,7 @@ def _external(args, plan):
                                 master_port=args.master_port, local_addr=args.local_addr,
                                 transport=args.transport, job_id=args.job_id, timeout=args.timeout) as group:
         group.barrier(tag="launch", layout=[args.devices, args.steps, args.save_every, args.resume,
-                                           args.shard_optimizer, bool(args.profile)])
+                                           args.shard_optimizer, bool(args.profile), args.compile])
         if not args.resume:
             if group.rank == 0:
                 plan = prepare(args)
@@ -220,8 +220,14 @@ def _train_rank(group, args, plan, rank):
         print(f"Top-{cfg.moe.top_k} of {cfg.moe.experts} routed experts, {cfg.moe.shared_experts} shared, "
               f"{trainer.memory_plan().active_parameter_count:,} active parameters per token")
     placement = hm.ExpertParallel(model, args.expert_devices) if args.expert_devices else nullcontext()
-    with placement as experts:
+    compiler = hm.GraphCompiler() if args.compile else None
+    with placement as experts, (compiler.activate() if compiler else nullcontext()):
         _updates(args, trainer, optimizer, checkpoint, rank)
+    if compiler and rank == 0:
+        summary = compiler.stats
+        print(f"Graph plans {summary.plans}   Hits {summary.hits}   Misses {summary.misses}   "
+              f"Fallbacks {summary.fallbacks}   SwiGLU {summary.swiglu}   RMSNorm {summary.weighted_rms}   "
+              f"Square reductions {summary.square_reduce}   Stream SwiGLU {summary.stream_swiglu}")
     if experts:
         for stats in experts.stats:
             print(f"Layer {stats.layer} worker {stats.worker}   Training rows {stats.rows:,}   "
@@ -270,6 +276,7 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--backend", dest="backend_override", help="CPU backend or GPU selector")
     p.add_argument("--world-size", type=int, help="Total workers. Local launches use consecutive WebGPU indices")
+    p.add_argument("--compile", action="store_true", help="Reuse Blood graph plans and fuse eligible kernels for this invocation")
     p.add_argument("--expert-devices", nargs="+", help="Place routed experts on local streams for this invocation, e.g. nvidia:0 nvidia:1")
     p.add_argument("--devices", nargs="+", help="Backend per rank, e.g. cpu metal or nvidia:0 nvidia:1")
     p.add_argument("--shard-optimizer", action="store_true", help="Assign optimizer slots to one rank per tensor")

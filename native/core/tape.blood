@@ -132,6 +132,12 @@ priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix 
             cached_projection(round_matrix(a, true)?, round_matrix(b, true)?, 0, false, true)?
         } else { cached_projection(a, b, handle, axis == 1, true)? }
         .Heads { kv, groups } => transform_heads(a.dims, a.data, kv, groups, b, axis == 1)?
+        .SquareReduce(mean) => {
+            let total = 0.0f32
+            for x in a.data { total += x * x }
+            if mean { total = total / a.data.len().to_f32() }
+            Matrix { dims: [], data: [total] }
+        }
         .WeightedRms => weighted_rms(a, b)?
         .SwiGlu => gated_product(a, b)?
         .Residual(bits) => residual_sum(a, b, std.f32.from_bits(bits), axis)?

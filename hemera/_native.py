@@ -26,6 +26,7 @@ for _key, _signature in {
     "hm_decoder_memory": _us * 2,
     "hm_resident_plan": _us * 2 + [_i, ct.POINTER(ct.c_uint32), _n],
     "hm_abi": [], "hm_has_metal": [], "hm_has_accelerate": [], "hm_run": [_i] + _us + _fs * 4,
+    "hm_stream_swiglu": _fs * 4,
     "hm_run_experts": [_i, _u] + _us + _fs * 4,
     "hm_run_webgpu": [_u] + _us * 2 + _fs * 4,
     "hm_pack16": [_i] + _fs + _halves,
@@ -81,7 +82,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 9:
+if _call(_lib.hm_abi) != 10:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -299,6 +300,13 @@ def metal_read(handle, count, half):
     values = zeros(count)
     _checked(_lib.hm_metal_read, handle, half, *_slice(values))
     return values
+
+
+def stream_swiglu(gate, other, seed=None):
+    result = zeros(len(gate))
+    _checked(_lib.hm_stream_swiglu, *_slice(gate), *_slice(other),
+             *_slice(seed if seed is not None else zeros(0)), *_slice(result))
+    return result
 
 
 def metal_graph(op, rows, cols, buffers, params, dest=0):

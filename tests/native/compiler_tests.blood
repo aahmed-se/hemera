@@ -1,0 +1,24 @@
+namespace hemera
+
+test "square reduction accepts arbitrary rank and scaled reverse seeds" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.nd([1, 2, 2], [-3.0f32, 0.0f32, 1.0f32, 2.0f32])?
+        let sum = t.square_reduce(x)?
+        let mean = t.square_reduce(x, true)?
+        assert t.item(sum)? == 14.0f32 && t.item(mean)? == 3.5f32
+        t.backward_with(mean, [-2.0f32])?
+        assert t.grad(x)?[0] == 3.0f32 && t.grad(x)?[3] == -2.0f32
+    }
+}
+
+test "fused instructions reject malformed references and shapes" {
+    let result = Vec.filled(1, 0.0f32)
+    let g = Vec.filled(0, 0.0f32)
+    assert run_graph(0, [0,0, 0,0, 51,0,1], [1.0f32, 2.0f32], [],
+                     mut result.view_of_mut(), mut g.view_of_mut()) == 7
+    assert run_graph(0, [0,0, 0,1,1, 48,0,1], [1.0f32, 2.0f32], [],
+                     mut result.view_of_mut(), mut g.view_of_mut()) == 1
+    assert run_graph(0, [0,0, 49,0,0], [1.0f32], [],
+                     mut result.view_of_mut(), mut g.view_of_mut()) == 1
+}
