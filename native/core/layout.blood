@@ -1,0 +1,115 @@
+namespace hemera
+
+/// Checked metadata, independent of element type. Steps and offset count
+/// elements, not bytes. The owner must outlive all uses of the layout.
+pub struct Layout {
+    priv shape: Vec<u64>,
+    priv steps: Vec<u64>,
+    priv start: u64,
+    priv capacity: u64
+}
+
+pub fn Layout.dense(shape: [u64]) -> Layout fails { Error } {
+    let n = count(shape)?
+    let steps = Vec.filled(shape.len(), 1u64)
+    let stride = 1u64
+    for k in 0..shape.len() {
+        let i = shape.len() - 1 - k
+        steps[i] = stride
+        stride *= shape[i]
+    }
+    Layout { shape: dimensions(shape), steps: move steps, start: 0, capacity: n }
+}
+
+pub fn Layout.dims(v: Layout) -> [u64] from { v } { v.shape.view_of() }
+pub fn Layout.strides(v: Layout) -> [u64] from { v } { v.steps.view_of() }
+pub fn Layout.offset(v: Layout) -> u64 { v.start }
+
+pub fn Layout.contiguous(v: Layout) -> bool {
+    let stride = 1u64
+    for k in 0..v.shape.len() {
+        let i = v.shape.len() - 1 - k
+        if v.shape[i] > 1 && v.steps[i] != stride { return false }
+        stride *= v.shape[i]
+    }
+    true
+}
+
+pub fn Layout.reshape(v: Layout, shape: [u64]) -> Layout fails { Error } {
+    if !v.contiguous() || count(shape)? != count(v.shape)? { fail Error.Shape }
+    let out = Layout.dense(shape)?
+    out.start = v.start
+    out.capacity = v.capacity
+    move out
+}
+
+pub fn Layout.swap(v: Layout, x: u64, y: u64) -> Layout fails { Error } {
+    if x >= v.shape.len() || y >= v.shape.len() { fail Error.Shape }
+    let out = Layout { shape: v.shape.clone(), steps: v.steps.clone(), start: v.start, capacity: v.capacity }
+    out.shape[x] = v.shape[y]
+    out.shape[y] = v.shape[x]
+    out.steps[x] = v.steps[y]
+    out.steps[y] = v.steps[x]
+    move out
+}
+
+pub fn Layout.slice(v: Layout, axis: u64, first: u64, length: u64, step: u64 = 1) -> Layout fails { Error } {
+    if axis >= v.shape.len() || first >= v.shape[axis] || length == 0 ||
+        step == 0 || length - 1 > (v.shape[axis] - 1 - first) / step { fail Error.Shape }
+    let out = Layout { shape: v.shape.clone(), steps: v.steps.clone(),
+        start: v.start + first * v.steps[axis], capacity: v.capacity }
+    out.shape[axis] = length
+    if length > 1 { out.steps[axis] = v.steps[axis] * step }
+    move out
+}
+
+pub fn Layout.index(v: Layout, flat: u64) -> u64 fails { Error } {
+    if flat >= count(v.dims())? { fail Error.Shape }
+    let i = v.offset() + project(v.dims(), v.strides(), flat)
+    if i >= v.capacity { fail Error.Shape }
+    i
+}
+
+/// Materialize a view only when entering a dense tape.
+pub fn Tape.from_view(mut t: Tape, layout: Layout, data: [f32]) -> Tensor fails { Error } {
+    if data.len() != layout.capacity { fail Error.Shape }
+    let out = zeros(layout.shape.clone())?
+    for i in 0..out.data.len() { out.data[i] = data[layout.index(i)?] }
+    append_leaf(mut t, move out)
+}
+
+@derive(Copy, Eq)
+priv struct SliceSpec { axis: u64, first: u64, length: u64, step: u64, reverse: bool }
+
+/// Slice parameters refer to one logical axis. Backward scatters the same
+/// blocks. Separate tape edges accumulate when two slices overlap.
+priv fn sliced(a: Matrix, spec: SliceSpec, grad: [f32]) -> Matrix fails { Error } {
+    let SliceSpec { axis, first, length, step, reverse } = spec
+    if axis >= a.dims.len() || length == 0 || step == 0 { fail Error.Shape }
+    let width = a.dims[axis]
+    if first >= width { fail Error.Shape }
+    let room = if reverse { first } else { width - 1 - first }
+    if length - 1 > room / step { fail Error.Shape }
+    let dims = a.dims.clone()
+    if grad.len() == 0 { dims[axis] = length }
+    let out = zeros(move dims)?
+    let inner = count(a.dims[axis + 1..a.dims.len()])?
+    for batch in 0..(a.data.len() / (width * inner)) {
+        for i in 0..length {
+            let pos = if reverse { first - step * i } else { first + step * i }
+            let src = (batch * width + pos) * inner
+            let dst = (batch * length + i) * inner
+            for j in 0..inner {
+                if grad.len() == 0 { out.data[dst + j] = a.data[src + j] }
+                else { out.data[src + j] = grad[dst + j] }
+            }
+        }
+    }
+    move out
+}
+
+pub fn Tape.slice(mut t: Tape, x: Tensor, axis: u64, first: u64, length: u64,
+        step: u64 = 1, reverse: bool = false) -> Tensor needs { Compute } fails { Error } {
+    let spec = SliceSpec { axis, first, length, step, reverse }
+    record(mut t, .Slice(spec), x, x, 0, [])?
+}

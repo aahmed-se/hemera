@@ -114,17 +114,17 @@ class ProcessGroup:
     def broadcast_parameters(self, model):
         """Start every replica from rank zero's weights before building a graph."""
         params = list(model.named_parameters())
-        layout = [(name, p.shape) for name, p in params]
+        layout = [(name, p.shape, p.dtype) for name, p in params]
         buffers = [p._read() if not self.rank else _native.zeros(p.numel()) for _, p in params]
         self._exchange("broadcast", layout, buffers, 1.0)
         if self.rank:
-            model.load_state_dict({name: _leaf(p.shape, buf) for (name, p), buf in zip(params, buffers)})
+            model.load_state_dict({name: _leaf(p.shape, buf).to(p.dtype) for (name, p), buf in zip(params, buffers)})
         model.zero_grad()
 
     def average_gradients(self, model, *, weight=1.0):
         """Average local mean gradients, optionally weighted by valid token counts."""
         params = list(model.named_parameters())
-        layout = [(name, p.shape, p._node.grad is not None) for name, p in params]
+        layout = [(name, p.shape, p.dtype, p._node.grad is not None) for name, p in params]
         grads = [p._node.grad for _, p in params if p._node.grad is not None]
         self._exchange("gradients", layout, grads, float(weight))
 

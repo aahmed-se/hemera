@@ -1,0 +1,40 @@
+namespace hemera
+
+/// Each consecutive pair in merges defines the token 256 + rank. Only
+/// earlier tokens can be referenced. The output prefix holds the final IDs.
+pub fn bpe_encode(data: [u8], merges: [u64], mut ids: [u64]) -> u64 fails { Error } {
+    if ids.len() < data.len() || merges.len() % 2 != 0 { fail Error.Shape }
+    let n = data.len()
+    for i in 0..n { ids[i] = data[i].to_u64() }
+    for rank in 0..merges.len() / 2 {
+        let left = merges[rank * 2]
+        let right = merges[rank * 2 + 1]
+        let token = 256 + rank
+        if left >= token || right >= token { fail Error.InvalidProgram }
+        // A replacement can only introduce pairs containing its new ID.
+        // No earlier rule can become applicable again.
+        let read = 0u64
+        let written = 0u64
+        while read < n {
+            if ids[read] == left && read + 1 < n && ids[read + 1] == right {
+                ids[written] = token
+                read += 2
+            } else {
+                ids[written] = ids[read]
+                read += 1
+            }
+            written += 1
+        }
+        n = written
+    }
+    n
+}
+
+@export("hm_bpe")
+pub fn encode_bytes(data: [u8], merges: [u64], mut ids: [u64], mut size: [u64]) -> i32 {
+    if size.len() != 1 { return 1 }
+    try {
+        size[0] = bpe_encode(data, merges, mut ids)?
+        0
+    } catch { err => status(err) }
+}

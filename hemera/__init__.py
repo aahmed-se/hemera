@@ -1,18 +1,27 @@
 """Hemera. A compact training engine implemented in Blood."""
 import sys
 if sys.version_info < (3, 15):
-    raise ImportError("Hemera 0.9 requires Python 3.15 or newer")
+    raise ImportError("Hemera requires Python 3.15 or newer")
 
+from .dtypes import DType, float32, float16, bfloat16, int32, int64, uint8, bool_ as bool
 from .shapes import Shape, ShapeError, check_shapes
-from .tensor import (Tensor, tensor, ones, zeros, randn, backend, get_backend,
+from .tensor import (Tensor, tensor, from_buffer, from_numpy, ones, zeros, randn, backend, get_backend,
                      available_backends, manual_seed, no_grad, autocast)
 from . import autograd, nn, optim, metal, distributed, webgpu
+from .storage import profile_storage
+from .dlpack import from_dlpack
 from .autograd import gradcheck
 from .data import TensorDataset, DataLoader
 from .text import ByteTokenizer, ByteCorpus
+from .bpe import BPETokenizer
+from . import arrow
+from .streaming import StreamingDataset
+from .safetensors import load_safetensors, save_safetensors, safetensors_metadata
 from .checkpoint import save, load, save_checkpoint, load_checkpoint
 
-__version__ = "0.9.0"
-__all__ = ["Tensor", "Shape", "ShapeError", "check_shapes", "tensor", "ones", "zeros", "randn", "backend", "get_backend",
+__version__ = "0.12.0.dev0"
+__all__ = ["load_safetensors", "save_safetensors", "safetensors_metadata",
+           "DType", "float32", "float16", "bfloat16", "int32", "int64", "uint8", "bool",
+           "from_buffer", "from_numpy", "from_dlpack", "profile_storage", "Tensor", "Shape", "ShapeError", "check_shapes", "tensor", "ones", "zeros", "randn", "backend", "get_backend",
            "available_backends", "manual_seed", "no_grad", "autocast", "autograd", "gradcheck", "nn", "optim", "metal", "distributed", "webgpu",
-           "ByteTokenizer", "ByteCorpus", "TensorDataset", "DataLoader", "save", "load", "save_checkpoint", "load_checkpoint"]
+           "BPETokenizer", "arrow", "StreamingDataset", "ByteTokenizer", "ByteCorpus", "TensorDataset", "DataLoader", "save", "load", "save_checkpoint", "load_checkpoint"]

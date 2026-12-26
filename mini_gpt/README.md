@@ -2,6 +2,10 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## Train on streamed documents
+
+Run `make inplace` followed by `python3 -m mini_gpt.stream --steps 20 --out runs/stream`. The [streaming example](../docs/streaming.md) uses a separate BPE vocabulary and saves weights in Safetensors. Supply `--text my.txt` for newline-separated documents or `--arrow docs.arrow --column text` for an existing IPC dataset. Choose a fresh output directory for each run. Score the result with `python3 -m mini_gpt.score_stream runs/stream`. Scores are in nats per BPE token and depend on the vocabulary.
+
 ## Run the demo
 
 From the root of the [Hemera repository](https://github.com/aahmed-se/hemera), run `make mini-gpt` with Blood 0.0.22 and Python 3.15+. This builds Hemera and runs `python3 -m mini_gpt.evaluate`.

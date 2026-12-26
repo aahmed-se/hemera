@@ -1,0 +1,65 @@
+namespace hemera
+
+priv fn arrow_name(name: [u8]) -> str fails { arrow.Error } {
+    try { std.text.from_utf8_slice(name)? } catch { _ => fail arrow.Error.InvalidUtf8 }
+}
+
+priv fn arrow_error(err: arrow.Error) -> i32 {
+    match err {
+        .UnsupportedCompression | .UnsupportedType => 21
+        _ => 20
+    }
+}
+
+// Return offsets into the original input. No pointers outlive the call.
+// out = next cursor, rows, type, primary offset/length, secondary offset/length.
+@export("hm_arrow_column")
+pub fn arrow_column(src: [u8], cursor: u64, file: i32, name: [u8], mut out: [u64]) -> i32 {
+    if out.len() != 7 { return 1 }
+    try {
+        let label = arrow_name(name)?
+        let (batch, next) = ipc_layout(src, cursor, file == 1)?
+        out[0] = next
+        let .Some(layout) = move batch else { out[2] = 0; return 0 }
+        let schema = layout.schema()
+        let .Some(index) = schema.index_of(label) else { return 22 }
+        for i in 0..schema.num_fields() {
+            if i != index && schema.fields[i].name == label { return 22 }
+        }
+        let span = layout.column_span(index)
+        if span.null_count != 0 { return 23 }
+        out[1] = layout.num_rows()
+        out[2] = match schema.fields[index].data_type {
+            .Float32 => 1u64
+            .Int32 => 2u64
+            .Int64 => 3u64
+            .UInt8 => 4u64
+            .Boolean => 5u64
+            .Utf8 => 6u64
+            .LargeUtf8 => 7u64
+            _ => return 21
+        }
+        out[3] = span.buf1_start
+        out[4] = span.buf1_len
+        out[5] = span.buf2_start
+        out[6] = span.buf2_len
+        0
+    } catch { err => arrow_error(err) }
+}
+
+@export("hm_arrow_text")
+pub fn arrow_text(name: [u8], data: [u8], offsets: [u64], mut out: [u8], mut info: [u64]) -> i32 {
+    if info.len() != 2 { return 1 }
+    try {
+        let label = arrow_name(name)?
+        let wire = text_ipc(label, data, offsets)?
+        let bytes = wire.view_of()
+        let .Some(schema) = arrow.parse_encapsulated_message(bytes, 0, arrow.IpcReadOptions {})? else { return 20 }
+        info[0] = bytes.len()
+        info[1] = schema.next_pos
+        if out.len() >= bytes.len() {
+            for i in 0..bytes.len() { out[i] = bytes[i] }
+        }
+        0
+    } catch { err => arrow_error(err) }
+}

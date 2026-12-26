@@ -1,0 +1,31 @@
+namespace hemera
+
+test "Arrow stream layout points into the original UTF8 batch" {
+    let wire = text_ipc("text", [97u8, 98u8, 99u8], [0u64, 1u64, 1u64, 3u64])?
+    let (first, next) = ipc_layout(wire.view_of(), 0, false)?
+    let .Some(layout) = move first else { fail Error.Shape }
+    assert layout.num_rows() == 3
+    let span = layout.column_span(0)
+    assert span.buf2_len == 3 && wire.view_of()[span.buf2_start + 2] == 99u8
+    let (last, end) = ipc_layout(wire.view_of(), next, false)?
+    assert last is .None && end == next
+    assert (try text_ipc("text", [97u8], [0u64, 2u64, 1u64])) is .Err(arrow.Error.InvalidOffset)
+}
+
+test "byte pair merges consume nonoverlapping pairs in rank order" {
+    let ids = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let size = bpe_encode([97u8, 97u8, 97u8, 97u8, 97u8], [97u64, 97u64, 256u64, 256u64], mut ids)?
+    assert size == 2 && ids[0] == 257 && ids[1] == 97
+    assert (try bpe_encode([97u8], [256u64, 97u64], mut ids)) is .Err(Error.InvalidProgram)
+}
+
+test "native Safetensors preserves model keys and rejects truncated data" {
+    let ck = Checkpoint.new()
+    ck.put("a.weight", [1, 2], [1.0f32, -3.25f32])?
+    ck.put("scale", [], [0.5f32])?
+    let bytes = ck.to_safetensors()?
+    let restored = Checkpoint.from_safetensors(bytes.view_of())?
+    assert restored.get("a.weight", [1, 2])?[1] == -3.25f32
+    assert restored.get("scale", [])?[0] == 0.5f32
+    assert (try Checkpoint.from_safetensors(bytes.view_of()[0..bytes.len() - 1])) is .Err(Error.Shape)
+}

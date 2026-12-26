@@ -13,9 +13,16 @@ _lib = ct.CDLL(str(_path))
 _i, _f, _u, _n = ct.c_int32, ct.c_float, ct.c_uint64, ct.c_size_t
 _fs = [ct.POINTER(_f), _n]
 _us = [ct.POINTER(_u), _n]
+_bytes = [ct.POINTER(ct.c_uint8), _n]
+_halves = [ct.POINTER(ct.c_uint16), _n]
 for _key, _signature in {
+    "hm_arrow_column": _bytes + [_u, _i] + _bytes + _us,
+    "hm_arrow_text": _bytes * 2 + _us + _bytes + _us,
+    "hm_bpe": _bytes + _us * 3,
     "hm_abi": [], "hm_has_metal": [], "hm_has_accelerate": [], "hm_run": [_i] + _us + _fs * 4,
     "hm_run_webgpu": [_u] + _us * 2 + _fs * 4,
+    "hm_pack16": [_i] + _fs + _halves,
+    "hm_unpack16": [_i] + _halves + _fs,
     "hm_pack_half": _fs + [ct.POINTER(ct.c_uint16), _n],
     "hm_run_metal": _us * 2 + _fs * 4,
     "hm_metal_upload": _us + _fs + [_i] + _us,
@@ -39,10 +46,12 @@ _lib.blood_thread_leave.restype = None
 _lib.blood_last_trap_msg.argtypes = []
 _lib.blood_last_trap_msg.restype = ct.c_char_p
 _ERRORS = {
+    20: "Invalid Arrow IPC data", 21: "Unsupported Arrow IPC type or compression",
+    22: "Missing or ambiguous Arrow column", 23: "Arrow column contains nulls",
     1: "incompatible shape or buffer length", 2: "tensor exceeds 16,777,216 elements",
     3: "unrelated tape", 4: "missing gradient", 5: "loss must have one element",
     11: "Nonfinite generation logits",
-    10: "nonfinite value or FP16 overflow in matrix input",
+    10: "nonfinite value or FP16/BF16 overflow in matrix input",
     6: "backend unavailable", 7: "invalid graph", 8: "invalid optimizer configuration",
 }
 
@@ -74,6 +83,34 @@ def _slice(buf):
     # A view of element zero pins the whole array for the synchronous call.
     # ctypes passes it by reference for the typed pointer argument.
     return (kind.from_buffer(buf) if buf else None, len(buf))
+
+
+def _octets(buf):
+    return (ct.c_uint8.from_buffer(buf) if len(buf) else None, len(buf))
+
+
+def arrow_column(src, cursor, file, name):
+    out = array("Q", [0]) * 7
+    _checked(_lib.hm_arrow_column, *_octets(src), cursor, file, *_octets(name), *_slice(out))
+    return out
+
+
+def arrow_text(name, data, offsets):
+    info = array("Q", [0, 0])
+    out = bytearray(len(data) + 4 * len(offsets) + len(name) + 1024)
+    while True:
+        _checked(_lib.hm_arrow_text, *_octets(name), *_octets(data), *_slice(offsets),
+                 *_octets(out), *_slice(info))
+        if info[0] <= len(out):
+            return memoryview(out)[:info[0]], info[1]
+        out = bytearray(info[0])
+
+
+def bpe(data, merges):
+    ids = array("Q", [0]) * len(data)
+    size = array("Q", [0])
+    _checked(_lib.hm_bpe, *_octets(data), *_slice(merges), *_slice(ids), *_slice(size))
+    return ids[:size[0]].tolist()
 
 
 def _checked(fn, *args):
@@ -159,6 +196,18 @@ def metal_product(a, ad, b, bd, flags, alpha, beta, shape, dest):
 def weighted_mean(values, weights, out):
     coeffs = (ct.c_double * len(weights))(*weights)
     _checked(_lib.hm_weighted_mean, *_slice(values), coeffs, len(weights), *_slice(out))
+
+
+def pack16(data, bfloat):
+    out = array("H", [0]) * len(data)
+    _checked(_lib.hm_pack16, bfloat, *_slice(data), ct.c_uint16.from_buffer(out), len(out))
+    return out
+
+
+def unpack16(data, bfloat):
+    out = zeros(len(data))
+    _checked(_lib.hm_unpack16, bfloat, ct.c_uint16.from_buffer(data), len(data), *_slice(out))
+    return out
 
 
 def pack_half(data):

@@ -113,6 +113,8 @@ priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix 
         .Add | .Sub | .Mul | .Div | .Bce => binary(op, a, b)?
         .Relu | .Tanh | .Sigmoid | .Exp | .Log | .Rsqrt => unary(op, a)?
         .Sum | .Mean | .SumDim | .MeanDim => reduce(op, a, axis)?
+        .Slice(spec) => sliced(a, spec, [])?
+        .Rounded(bf) => round_matrix(a, bf)?
         .Transpose => transpose_of(a)?
         .Windowed(w) => windows(a, w, [])?
         .Swap { x, y } => swap_axes(a.dims, a.data, x, y)?
@@ -278,4 +280,8 @@ pub fn Tape.bce_with_logits(mut t: Tape, logits: Tensor, targets: Tensor) -> Ten
     if !same(t.dims(logits)?, t.dims(targets)?) { fail Error.Shape }
     let entries = t.apply(.Bce, logits, targets)?
     t.mean(entries)?
+}
+
+priv fn append_leaf(mut t: Tape, move value: Matrix) -> Tensor {
+    t.append(move value, Op.Leaf, 0, 0, 0)
 }

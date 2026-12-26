@@ -72,7 +72,8 @@ def verify(directory, t):
         if (metadata["Name"] != PROJECT["name"] or metadata["Version"] != VERSION
                 or metadata["License-Expression"] != PROJECT["license"]
                 or metadata.get_all("License-File") != PROJECT["license-files"]
-                or wheel.read(f"{info}/licenses/LICENSE") != (targets.ROOT / "LICENSE").read_bytes()
+                or any(wheel.read(f"{info}/licenses/{name}") != (targets.ROOT / name).read_bytes()
+                       for name in PROJECT["license-files"])
                 or metadata["Requires-Python"] != PROJECT["requires-python"]
                 or wheel_info.get_all("Tag") != [tag] or wheel_info["Root-Is-Purelib"] != "false"):
             raise ValueError(f"{path} has inconsistent metadata")

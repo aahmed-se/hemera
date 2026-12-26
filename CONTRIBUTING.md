@@ -25,6 +25,12 @@ make test-wheel
 | [Makefile](Makefile), [mk](mk/) and [tools](tools/) | Local builds, cross compilation, PEP 517 packaging and wheel checks |
 | [docs](docs/) | [User guide](docs/guide.md), [language models](docs/language-models.md) and [verification](docs/CHECKS.md) |
 
+## Implementation languages
+
+Write new Hemera code in pure Python (3.15+) or Blood only. This applies to kernels, bindings, data loaders, tests and tooling. Keep native implementations in Blood, including any glue needed by the Python API.
+
+Do not add handwritten or generated C or C++ code, or introduce dependencies that implement Hemera features in C or C++. This rule applies to new work and leaves the existing build toolchain and optional acceleration backends in place.
+
 ## Making a change
 
 - For a kernel, add a small forward example and a gradient check. Cover both APIs when they share the operation.

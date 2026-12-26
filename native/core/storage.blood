@@ -1,0 +1,91 @@
+namespace hemera
+
+/// Typed owners can supply many independent layouts. The CPU tape computes
+/// and accumulates in FP32. Discrete inputs must fit its exact index range.
+pub enum Storage {
+    Float32(Vec<f32>), Float16(Vec<u16>), BFloat16(Vec<u16>),
+    Int32(Vec<i32>), Int64(Vec<i64>), UInt8(Vec<u8>), Bool(Vec<bool>)
+}
+
+pub fn Storage.len(s: Storage) -> u64 {
+    match s {
+        .Float32(v) => v.len()
+        .Float16(v) => v.len()
+        .BFloat16(v) => v.len()
+        .Int32(v) => v.len()
+        .Int64(v) => v.len()
+        .UInt8(v) => v.len()
+        .Bool(v) => v.len()
+    }
+}
+
+pub fn Storage.at_f32(s: Storage, i: u64) -> f32 fails { Error } {
+    if i >= s.len() { fail Error.Shape }
+    match s {
+        .Float32(v) => v[i]
+        .Float16(v) => std.f16.to_f32(std.f16.from_bits(v[i]))
+        .BFloat16(v) => expand_bfloat(v[i])
+        .Int32(v) => exact_index(v[i].to_i64())?
+        .Int64(v) => exact_index(v[i])?
+        .UInt8(v) => v[i].to_f32()
+        .Bool(v) => if v[i] { 1.0f32 } else { 0.0f32 }
+    }
+}
+
+priv fn exact_index(x: i64) -> f32 fails { Error } {
+    if x > 16777216 || x < -16777216 { fail Error.PrecisionOverflow }
+    x.to_f32()
+}
+
+pub fn Tape.from_storage(mut t: Tape, layout: Layout, data: Storage) -> Tensor fails { Error } {
+    if data.len() != layout.capacity { fail Error.Shape }
+    let out = zeros(layout.shape.clone())?
+    for i in 0..out.data.len() {
+        out.data[i] = data.at_f32(layout.index(i)?)?
+    }
+    append_leaf(mut t, move out)
+}
+
+/// Round a finite FP32 value to nearest BF16 with ties to even.
+pub fn bfloat_bits(x: f32) -> u16 fails { Error } {
+    if !x.is_finite() { fail Error.PrecisionOverflow }
+    let bits = std.f32.to_bits(x)
+    let word = (bits + 32767u32 + ((bits >> 16) & 1)) >> 16
+    if (word & 32640) == 32640 { fail Error.PrecisionOverflow }
+    word.to_u16()
+}
+
+pub fn expand_bfloat(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16)
+}
+
+priv fn round_matrix(a: Matrix, bf: bool) -> Matrix fails { Error } {
+    if !bf { return rounded(a)? }
+    let out = zeros(a.dims.clone())?
+    for i in 0..a.data.len() { out.data[i] = expand_bfloat(bfloat_bits(a.data[i])?) }
+    move out
+}
+
+pub fn Tape.round16(mut t: Tape, x: Tensor, bfloat: bool) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Rounded(bfloat), x, x, 0, [])?
+}
+
+@export("hm_pack16")
+pub fn pack16(bf: i32, data: [f32], mut out: [u16]) -> i32 {
+    if data.len() == 0 || data.len() > MAX_ITEMS || out.len() != data.len() { return 1 }
+    try {
+        for i in 0..data.len() {
+            out[i] = if bf == 1 { bfloat_bits(data[i])? } else { std.f16.to_bits(narrow(data[i])?) }
+        }
+        0
+    } catch { err => status(err) }
+}
+
+@export("hm_unpack16")
+pub fn unpack16(bf: i32, data: [u16], mut out: [f32]) -> i32 {
+    if data.len() == 0 || data.len() > MAX_ITEMS || out.len() != data.len() { return 1 }
+    for i in 0..data.len() {
+        out[i] = if bf == 1 { expand_bfloat(data[i]) } else { std.f16.to_f32(std.f16.from_bits(data[i])) }
+    }
+    0
+}

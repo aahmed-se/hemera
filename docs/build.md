@@ -4,6 +4,8 @@ From the repository root, run `make help` to list commands and `make doctor` to 
 
 ## Local development
 
+Blood resolves its first-party Arrow and LZ4 packages from [package.lock](../package.lock). A fresh build needs access to the pinned Blood repository or an existing package cache. Run `blood pkg fetch` once to populate the cache and `blood pkg fetch --offline` to verify it. The [MIT license](../LICENSE-BLOOD) for these packages ships with the wheels. Wheel users do not need a compiler or a separate Arrow installation.
+
 Use GNU Make 3.81 or newer and [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) with its matching standard library. The Python package requires Python 3.15 or newer. On macOS, install the Xcode command line tools. On Windows use a developer shell with the Windows SDK and LLVM installed.
 
 ```sh

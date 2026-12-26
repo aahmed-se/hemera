@@ -46,11 +46,13 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         files["hemera/matmul.wgsl"] = (ROOT / "hemera" / "matmul.wgsl").read_bytes()
         files[f"hemera/{libname}"] = lib.read_bytes()
         urls = "".join(f"Project-URL: {label}, {url}\n" for label, url in PROJECT["urls"].items())
-        files[f"{info}/licenses/LICENSE"] = (ROOT / "LICENSE").read_bytes()
+        licenses = "".join(f"License-File: {name}\n" for name in PROJECT["license-files"])
+        for license_file in PROJECT["license-files"]:
+            files[f"{info}/licenses/{license_file}"] = (ROOT / license_file).read_bytes()
         files[f"{info}/METADATA"] = (
             f"Metadata-Version: 2.4\nName: {PROJECT['name']}\nVersion: {VERSION}\n"
             f"Summary: {PROJECT['description']}\n"
-            f"License-Expression: {PROJECT['license']}\nLicense-File: LICENSE\n{urls}"
+            f"License-Expression: {PROJECT['license']}\n{licenses}{urls}"
             f"Requires-Python: {PROJECT['requires-python']}\nProvides-Extra: webgpu\n"
             f"Requires-Dist: {PROJECT['optional-dependencies']['webgpu'][0]}; extra == 'webgpu'\n"
             "Description-Content-Type: text/markdown\n\n"

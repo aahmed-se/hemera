@@ -4,6 +4,7 @@ import operator
 from pathlib import Path
 import random
 
+from .dtypes import int32
 from .tensor import _shape, _leaf
 
 
@@ -36,7 +37,7 @@ class ByteCorpus:
             raise ValueError("Step must be nonnegative")
         batch_size, width = self.shape
         rng = random.Random(self.seed + step)
-        inputs, targets = array("f"), array("f")
+        inputs, targets = array("i"), array("i")
         starts = [rng.randrange(self.length - width) for _ in range(batch_size)]
 
         def append(block):
@@ -53,4 +54,4 @@ class ByteCorpus:
                 for start in starts:
                     stream.seek(start)
                     append(stream.read(width + 1))
-        return _leaf(self.shape, inputs), _leaf(self.shape, targets)
+        return _leaf(self.shape, inputs, dtype=int32), _leaf(self.shape, targets, dtype=int32)

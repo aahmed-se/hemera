@@ -1,0 +1,50 @@
+namespace hemera
+
+/// The file cursor is a record number. The stream cursor is a byte offset.
+/// Pass zero for the first batch. Only flat uncompressed layouts are borrowed.
+pub fn ipc_layout(src: [u8], cursor: u64, file: bool)
+        -> (Option<arrow.BatchLayout>, u64) fails { arrow.Error } {
+    if file {
+        let reader = arrow.FileReader.new(src)?
+        if cursor == reader.num_batches() { return (.None, cursor) }
+        return (.Some(reader.read_batch_layout(src, cursor)?), cursor + 1)
+    }
+    let opts = arrow.IpcReadOptions {}
+    let reader = arrow.StreamReader.new(src)?
+    let .Some(header) = arrow.parse_encapsulated_message(src, 0, opts)? else {
+        fail arrow.Error.InvalidHeader
+    }
+    let pos = if cursor == 0 { header.next_pos } else { cursor }
+    if pos < header.next_pos || pos > src.len() { fail arrow.Error.OutOfBounds }
+    let .Some(msg) = arrow.parse_encapsulated_message(src, pos, opts)? else {
+        if pos < src.len() {
+            let marker = if std.bytes.load_u32_le(src, pos) == 0xffffffffu32 { 8u64 } else { 4u64 }
+            if src.len() - pos != marker { fail arrow.Error.InvalidHeader }
+        }
+        return (.None, pos)
+    }
+    if msg.header_type != 3 { fail arrow.Error.UnsupportedType }
+    let root = arrow.FbTable.root(src[msg.fb_start..msg.fb_start + msg.fb_len])?
+    let .Some(rb) = root.get_table(8)? else { fail arrow.Error.InvalidBatch }
+    let layout = arrow.decode_batch_layout_ipc(reader.schema(), rb, src, msg.body_start, msg.body_len)?
+    (.Some(move layout), msg.next_pos)
+}
+
+/// Construct a single standard Arrow IPC text batch. Multiple batches may
+/// share the first schema and the final end-of-stream marker.
+pub fn text_ipc(name: str, data: [u8], offsets: [u64]) -> std.bytes.Bytes fails { arrow.Error } {
+    if offsets.len() == 0 || offsets[0] != 0 || offsets[offsets.len() - 1] != data.len() {
+        fail arrow.Error.InvalidOffset
+    }
+    let builder = arrow.StringBuilder.new()
+    for i in 1..offsets.len() {
+        let lo = offsets[i - 1]
+        let hi = offsets[i]
+        if hi < lo || hi > data.len() { fail arrow.Error.InvalidOffset }
+        let text = try { std.text.from_utf8_slice(data[lo..hi])? } catch { _ => fail arrow.Error.InvalidUtf8 }
+        builder.append(text)?
+    }
+    let schema = arrow.Schema.new([arrow.Field.new(name, .Utf8, false)])
+    let batch = arrow.RecordBatch.new(schema.clone(), [builder.finish()])?
+    arrow.write_stream(schema, [move batch])?
+}

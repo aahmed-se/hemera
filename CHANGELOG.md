@@ -2,6 +2,9 @@
 
 | Version | Main additions |
 |---|---|
+| 0.12 (development) | Arrow IPC datasets, byte-pair tokenization, streaming language-model batches and Safetensors weights |
+| 0.11 (development) | Integer, Boolean, FP16 and BF16 storage, dtype contracts, CPU DLPack and mixed-type Python checkpoints |
+| 0.10 (development) | Buffer ingestion, storage accounting, shared CPU views and differentiable slices |
 | 0.9 | Native greedy decoding with a per-call KV cache, tiled CPU attention, SIMD matrix multiplication, fused decoder operations and reproducible PyTorch benchmarks |
 | 0.8 | Offline mini-GPT starter, row-wise attention with recomputed gradients, FP16 matrix inputs, persistent Metal and WebGPU buffers, Vulkan support for NVIDIA and synchronous data parallelism |
 | 0.7 | Causal decoder, rotary positions, grouped-query attention, RMSNorm, SwiGLU, tied embeddings, byte batches and sampling |

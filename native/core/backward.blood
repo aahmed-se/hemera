@@ -112,7 +112,11 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
                 }
             }
         }
-        .Reshape => { ga = grad.clone() }
+        .Reshape | .Rounded(_) => { ga = grad.clone() }
+        .Slice(spec) => {
+            let Matrix { data, .. } = sliced(a, spec, grad)?
+            ga = move data
+        }
         .Windowed(w) => {
             let Matrix { data, .. } = windows(a, w, grad)?
             ga = move data

@@ -103,6 +103,8 @@ def tensor(data, *, dtype="float32") -> MetalTensor:
     if dtype not in ("float16", "float32"):
         raise ValueError("Expected float16 or float32")
     x = _as_tensor(data)
+    if not x.dtype.is_floating_point:
+        raise TypeError("GPU uploads require floating-point values")
     if x.requires_grad:
         raise ValueError("Use detach() before moving a tracked tensor to manual Metal execution")
     half = dtype == "float16"

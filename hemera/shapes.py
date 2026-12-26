@@ -6,6 +6,7 @@ import inspect
 from typing import (Annotated, Any, Callable, Protocol, Literal, TypeVar, TypeVarTuple,
                     Unpack, get_args, get_origin, get_type_hints, overload)
 
+from .dtypes import DType
 from .tensor import Tensor
 
 
@@ -18,7 +19,10 @@ class Shape:
     """Shape("batch 3 height width"), or Shape("*batch", "tokens", 64)."""
     axes: tuple[str | int, ...]
 
-    def __init__(self, *axes: str | int):
+    dtype: DType | None
+
+    def __init__(self, *axes: str | int, dtype: DType | str | None = None):
+        object.__setattr__(self, "dtype", DType(dtype) if dtype is not None else None)
         if len(axes) == 1 and isinstance(axes[0], str):
             axes = tuple(axes[0].split())
         normalized = []
@@ -46,6 +50,8 @@ class Shape:
     def _check(self, value, where, bindings):
         if not isinstance(value, Tensor):
             raise ShapeError(f"{where} expected a Tensor, got {type(value).__name__}")
+        if self.dtype is not None and self.dtype != value.dtype:
+            raise ShapeError(f"{where} expected dtype {self.dtype}, got {value.dtype}")
         dims = value.shape
         variable = any(str(axis).startswith("*") for axis in self.axes)
         minimum = len(self.axes) - int(variable)

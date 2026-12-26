@@ -2,6 +2,8 @@
 
 [Mini-GPT walkthrough](../mini_gpt/) · [Python trainer](../mini_gpt/train.py) · [Blood example](../examples/native/language.blood) · [Test results](CHECKS.md)
 
+For a streaming BPE decoder with Arrow inputs and Safetensors weights, see [streaming training](streaming.md).
+
 For an offline example with data and a trained checkpoint, run `make mini-gpt` in the checkout. The [starter](../mini_gpt/) uses the same trainer as `examples.train_lm`. The latter defaults to repeating colors and writes a checkpoint only when requested.
 
 ## Run on your own text

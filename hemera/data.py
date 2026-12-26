@@ -32,14 +32,14 @@ class TensorDataset:
             raise ValueError("Expected one sample")
         result = []
         for field in self.tensors:
-            data = field._read()
+            data = field._packed()
             width = field.numel() // len(self)
             dims = (() if single else (len(indices),)) + field.shape[1:]
             shape = _shape(dims)
-            values = array("f")
+            values = array(field.dtype.typecode)
             for i in indices:
                 values.extend(data[i * width:(i + 1) * width])
-            result.append(_leaf(shape, values))
+            result.append(_leaf(shape, values, dtype=field.dtype))
         return tuple(result)
 
 

@@ -10,6 +10,10 @@ python3 -m benchmarks.cpu_control
 
 The first command after the build compares eager PyTorch CPU with the portable Blood backend and, on macOS, Apple Accelerate. The second writes `cpu_control.json`. It interleaves PyTorch at its default thread count (`cpu`) and at one intra-op thread (`one`) with both available Hemera CPU paths. The `graph` entry measures lazy validation on Accelerate when available, otherwise on the portable backend. No Hemera thread limit is imposed. Both scripts warm up twice, shuffle the order in each round and report median time, quartiles and individual samples in milliseconds. The main run uses nine rounds. The thread comparison uses eleven.
 
+## Tensor construction
+
+Run `python3 -m benchmarks.storage` to compare an explicit Python list conversion, bulk FP32 copying and borrowing a contiguous input. This test uses only Hemera and the Python standard library. It checks the input bytes and shape before measuring 11 interleaved rounds after two warmups. Each number is the median per construction. No forward pass or training step runs in this benchmark.
+
 ## What runs inside the timer
 
 - **Training** runs 20 AdamW updates on 1,920 next-byte predictions. Each update uses two microbatches of two sequences of length 24, gradient accumulation, global norm clipping at 1 and 5% dropout. Data preparation, model initialization and optimizer construction are outside the timer. First-step optimizer state allocation is included.

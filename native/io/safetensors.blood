@@ -1,0 +1,90 @@
+namespace hemera
+
+@derive(std.Json)
+priv struct SafeEntry { dtype: str, shape: Vec<u64>, data_offsets: Vec<u64> }
+
+/// The native Checkpoint stores dense, finite FP32 parameters.
+pub fn Checkpoint.to_safetensors(ck: Checkpoint) -> std.bytes.Bytes fails { Error } {
+    let header = std.bytes.Bytes.with_capacity(256)
+    header.push_str("{")
+    let start = 0u64
+    for entry in ck.tensors {
+        if entry.name == "__metadata__" { fail Error.InvalidProgram }
+        if start > 0 { header.push_str(",") }
+        let end = start + entry.values.len() * 4
+        let info = SafeEntry { dtype: "F32", shape: entry.shape.clone(), data_offsets: [start, end] }
+        header.push_str(std.json.encode(entry.name))
+        header.push_str(":")
+        header.push_str(std.json.encode(info))
+        start = end
+    }
+    header.push_str("}")
+    while header.len() % 8 != 0 { header.push_str(" ") }
+    if header.len() > 100000000 { fail Error.TooLarge }
+    let out = std.bytes.Bytes.with_capacity(8 + header.len() + start)
+    out.push_u64_le(header.len())
+    out.push_bytes(header.view_of())
+    for entry in ck.tensors {
+        for v in entry.values { out.push_u32_le(std.f32.to_bits(v)) }
+    }
+    move out
+}
+
+priv fn safe_keys(obj: std.json.Value, metadata: bool) fails { Error } {
+    let .Object { keys, values } = obj else { fail Error.InvalidProgram }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        if !seen.insert(keys[i].clone()) || (metadata && !values[i].is_str()) {
+            fail Error.InvalidProgram
+        }
+    }
+}
+
+/// Accept FP32 weights from Hemera or a compatible Safetensors producer.
+/// Validate all byte ranges before decoding any tensor data.
+pub fn Checkpoint.from_safetensors(src: [u8]) -> Checkpoint fails { Error } {
+    if src.len() < 9 || src[8] != 123u8 { fail Error.InvalidProgram }
+    let n = std.bytes.load_u64_le(src, 0)
+    if n == 0 || n > 100000000 || n > src.len() - 8 { fail Error.InvalidProgram }
+    let root = try { std.json.Value.parse_bytes(src[8..8 + n])? } catch { _ => fail Error.InvalidProgram }
+    safe_keys(root, false)?
+    let .Object { keys, values } = move root else { fail Error.InvalidProgram }
+    let size = src.len() - 8 - n
+    let spans = Map.new<u64, u64>()
+    let entries: Vec<SafeEntry> = []
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] == "__metadata__" {
+            safe_keys(values[i], true)?
+            continue
+        }
+        safe_keys(values[i], false)?
+        let entry = try { std.json.decode<SafeEntry>(values[i].encode())? } catch { _ => fail Error.InvalidProgram }
+        if keys[i] == "" || entry.dtype != "F32" || entry.data_offsets.len() != 2 { fail Error.InvalidProgram }
+        let start = entry.data_offsets[0]
+        let end = entry.data_offsets[1]
+        if end > size || start >= end || end - start != count(entry.shape)? * 4 { fail Error.Shape }
+        spans.insert(start, end)
+        entries.push(move entry)
+        names.push(keys[i].clone())
+    }
+    let cursor = 0u64
+    for _ in 0..entries.len() {
+        cursor = try { spans.get(cursor)? } catch { _ => fail Error.InvalidProgram }
+    }
+    if cursor != size { fail Error.InvalidProgram }
+    let ck = Checkpoint.new()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let start = 8 + n + entry.data_offsets[0]
+        let len = count(entry.shape)?
+        let data: Vec<f32> = Vec.with_capacity(len)
+        for j in 0..len {
+            let value = std.f32.from_bits(std.bytes.load_u32_le(src, start + j * 4))
+            if !value.is_finite() { fail Error.InvalidProgram }
+            data.push(value)
+        }
+        ck.tensors.push(Entry { name: names[i].clone(), shape: entry.shape.clone(), values: move data })
+    }
+    move ck
+}

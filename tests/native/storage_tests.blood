@@ -1,0 +1,45 @@
+namespace hemera
+
+test "typed storage with borrowed views, offsets, and bounded strides" {
+    let owner = Storage.Int32([0i32, 1i32, 2i32, 3i32, 4i32, 5i32])
+    let grid = Layout.dense([2, 3])?
+    let cols = grid.slice(1, 0, 2, 2)?
+    let v = cols.swap(0, 1)?
+    assert v.index(1)? == 3 && v.index(2)? == 2
+    assert (try v.reshape([4])) is .Err(Error.Shape)
+    assert (try grid.slice(0, 1, 2, 1)) is .Err(Error.Shape)
+    let t = Tape.new()
+    let x = t.from_storage(v, owner)?
+    assert t.values(x)?[3] == 5.0f32
+    let row = grid.slice(0, 1, 1)?
+    let vec = row.reshape([3])?
+    assert vec.offset() == 3 && vec.contiguous()
+    let big = Storage.Int64([16777217i64])
+    assert (try big.at_f32(0)) is .Err(Error.PrecisionOverflow)
+}
+
+test "slices record reverse mode scatter and reject invalid bounds" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.nd([2, 3], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])?
+        let y = t.slice(x, 1, 2, 2, 2, true)?
+        assert t.values(y)?[0] == 3.0f32 && t.values(y)?[3] == 4.0f32
+        let loss = t.sum(y)?
+        t.backward(loss)?
+        assert t.grad(x)?[0] == 1.0f32 && t.grad(x)?[1] == 0.0f32
+        assert t.gradcheck(loss, x)?
+        assert (try t.slice(x, 1, 1, 2, 2, true)) is .Err(Error.Shape)
+    }
+}
+
+test "bfloat ties round to even with FP32 gradients" {
+    assert expand_bfloat(bfloat_bits(1.00390625f32)?) == 1.0f32
+    assert expand_bfloat(bfloat_bits(1.01171875f32)?) == 1.015625f32
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.scalar(2.01f32)?
+        let y = t.round16(x, true)?
+        t.backward(y)?
+        assert t.grad(x)?[0] == 1.0f32
+    }
+}

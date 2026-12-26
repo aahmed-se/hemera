@@ -19,7 +19,7 @@ priv enum Op {
     Leaf, Add, Sub, Mul, Div, Matmul, Transpose, Relu, Tanh, Sigmoid, Exp, Log,
     Sum, Mean, SumDim, MeanDim, LogSoftmax, Reshape, Bce,
     Windowed(Window), Swap { x: u64, y: u64 }, Rsqrt, Causal, Gather, Rope, MaskKeys, TokenLoss, Attention(AttentionSpec), Projection(u64),
-    WeightedRms, SwiGlu, Heads { kv: u64, groups: u64 }
+    Slice(SliceSpec), Rounded(bool), WeightedRms, SwiGlu, Heads { kv: u64, groups: u64 }
 }
 
 // Dense row-major storage. GEMM treats leading dimensions as batch axes.

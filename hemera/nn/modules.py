@@ -82,6 +82,8 @@ class Module:
         updates = []
         for key, p in current.items():
             fresh = Parameter(state[key])
+            if fresh.dtype != p.dtype:
+                raise TypeError(f"Incorrect dtype for {key}: expected {p.dtype}, got {fresh.dtype}")
             if fresh.shape != p.shape:
                 raise ValueError(f"Incorrect shape for {key}")
             updates.append((p, fresh._node))

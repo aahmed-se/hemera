@@ -1,13 +1,14 @@
-"""Versioned JSON checkpoints with no executable objects or code imports."""
+"""Versioned JSON training checkpoints and Safetensors model weights."""
 from array import array
 from dataclasses import asdict
 import json
 import math
-import os
 import random
 from pathlib import Path
-import tempfile
 
+from ._files import atomic_write
+from .safetensors import load_safetensors, save_safetensors
+from . import dtypes as dt
 from .optim import Adam, AdamW, SGD
 from .nn.decoder import CausalLM
 from .tensor import Tensor, _shape, _leaf, _rng
@@ -18,21 +19,18 @@ def _records(state):
     for name, t in state.items():
         if not isinstance(name, str) or not name or not isinstance(t, Tensor):
             raise ValueError("Expected named tensors")
-        result.append({"name": name, "shape": list(t.shape), "values": t._read().tolist()})
+        entry = {"name": name, "shape": list(t.shape), "values": t._read().tolist()}
+        if t.dtype != dt.float32:
+            entry["dtype"] = str(t.dtype)
+        result.append(entry)
     return result
 
 
 def _write(path, record):
-    path = Path(path)
-    tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
-    try:
-        with tmp:
-            json.dump(record, tmp, allow_nan=False, separators=(",", ":"))
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp.name, path)
-    finally:
-        Path(tmp.name).unlink(missing_ok=True)
+    if any("dtype" in entry for entry in record["tensors"]):
+        record["version"] = 2
+    with atomic_write(path, binary=False) as stream:
+        json.dump(record, stream, allow_nan=False, separators=(",", ":"))
 
 
 def _floats(values, n):
@@ -47,7 +45,7 @@ def _floats(values, n):
 def _read(path):
     with open(path, encoding="utf-8") as file:
         record = json.load(file)
-    if not isinstance(record, dict) or record.get("version") != 1 or not isinstance(record.get("tensors"), list):
+    if not isinstance(record, dict) or record.get("version") not in (1, 2) or not isinstance(record.get("tensors"), list):
         raise ValueError("Unsupported Hemera checkpoint")
     state = {}
     for entry in record["tensors"]:
@@ -59,17 +57,31 @@ def _read(path):
         if any(type(dim) is not int for dim in entry["shape"]):
             raise ValueError("Invalid tensor dimensions")
         shape = _shape(entry["shape"])
-        state[name] = _leaf(shape, _floats(entry.get("values"), math.prod(shape)))
+        if record["version"] == 1 and "dtype" in entry:
+            raise ValueError("Version 1 only supports float32")
+        dtype = dt.DType(entry.get("dtype", "float32"))
+        values = entry.get("values")
+        if dtype.is_floating_point:
+            data = _floats(values, math.prod(shape))
+        else:
+            if not isinstance(values, list) or len(values) != math.prod(shape) or any(type(i) is not int for i in values):
+                raise ValueError("Malformed integer data")
+            data = values
+        state[name] = _leaf(shape, dt.encode(data, dtype), dtype=dtype)
     return state, record
 
 
 def save(state, path):
     """Save a named tensor mapping, such as model.state_dict()."""
+    if Path(path).suffix.lower() == ".safetensors":
+        return save_safetensors(state, path)
     _write(path, {"version": 1, "tensors": _records(state)})
 
 
 def load(path):
     """Load independent tensors from a model or training checkpoint."""
+    if Path(path).suffix.lower() == ".safetensors":
+        return load_safetensors(path, copy=True)
     return _read(path)[0]
 
 
@@ -100,6 +112,8 @@ def _optimizer_record(model, optimizer):
 
 def save_checkpoint(path, model, optimizer=None, *, epoch=0):
     """Store weights, optional optimizer state and the next epoch number."""
+    if Path(path).suffix.lower() == ".safetensors":
+        raise ValueError("Use save() for Safetensors weights. Training checkpoints require JSON")
     if type(epoch) is not int or epoch < 0:
         raise ValueError("Expected a nonnegative integer epoch")
     record = {"version": 1, "tensors": _records(model.state_dict()), "epoch": epoch}
@@ -141,6 +155,8 @@ def _restore_optimizer(record, model, optimizer):
 
 def load_checkpoint(path, model, optimizer=None):
     """Validate before mutating either object. Return the saved epoch."""
+    if Path(path).suffix.lower() == ".safetensors":
+        raise ValueError("Use load() for Safetensors weights. Training checkpoints require JSON")
     state, record = _read(path)
     if "decoder_config" in record and (
             not isinstance(model, CausalLM) or asdict(model.config) != record["decoder_config"]):

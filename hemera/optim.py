@@ -3,7 +3,7 @@ from array import array
 from ctypes import c_float
 import math
 
-from . import _native
+from . import _native, dtypes
 from .tensor import Tensor, _Node
 
 
@@ -34,9 +34,11 @@ class _Optimizer:
             if old.grad is None:
                 continue
             # Old expressions still describe their original forward values.
-            values = old.values[:]
+            values = old.values[:] if old.values is not None else old.compute()[:]
             self._update(p, values, old.grad)
-            new = _Node(p.shape, values, True)
+            if old.dtype is not dtypes.float32:
+                values = dtypes.encode(values, old.dtype)
+            new = _Node(old.shape, values, True, dtype=old.dtype)
             new.grad = old.grad
             old.retired = True
             p._node = new
@@ -125,5 +127,5 @@ def clip_grad_norm_(parameters, max_norm: float) -> float:
     except ValueError as error:
         raise ValueError("Cannot clip non-finite gradients") from error
     for node, start in nodes:
-        node.grad = packed[start:start + len(node.values)]
+        node.grad = packed[start:start + math.prod(node.shape)]
     return norm

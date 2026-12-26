@@ -2,6 +2,8 @@
 
 See the [language model training guide](language-models.md) for decoder configuration, training and generation.
 
+See [typed storage and views](storage.md) and [streaming data and weights](streaming.md) for the development build. Use `make inplace` to rebuild the native engine before importing the Python package.
+
 ## Start with the wheel
 
 On Apple Silicon with macOS 15 or later and a native Python 3.15+ interpreter, run these commands in the directory containing the wheel, outside the source checkout.
@@ -140,7 +142,7 @@ with TemporaryDirectory() as directory:
 
 Training snapshots store the next epoch, parameters, optimizer settings, moments or velocities, and Adam step counts. Restore into the same architecture with the same optimizer class and parameter order. Resume at an epoch boundary with the original loader seed. Training snapshots also record the Hemera RNG for dropout and the configuration of a `CausalLM`. They do not include a partially consumed iterator, input text, or external random number generators.
 
-Use `hm.save(model.state_dict(), path)` and `model.load_state_dict(hm.load(path))` for portable model weights. The versioned JSON holds names, shapes and finite float32 values. It is intended for small models. Native `Checkpoint.encode` and `Checkpoint.decode` read and write that same model-only format. Python training snapshots add optimizer fields. Native `Sequential` numbers each activation as its own Python layer, so equivalent architectures share parameter keys.
+Use `hm.save(model.state_dict(), path)` and `model.load_state_dict(hm.load(path))` for portable model weights. Version 1 JSON holds names, shapes and finite float32 values. Python writes version 2 for mixed storage types, including an explicit dtype on non-FP32 entries. It is intended for small models. Native `Checkpoint.encode` and `Checkpoint.decode` support the version 1 model-only format. Python training snapshots add optimizer fields. Native `Sequential` numbers each activation as its own Python layer, so equivalent architectures share parameter keys.
 
 Image tensors use [batch, channels, height, width] and filters use [out, in, kernel, kernel]. Kernels are square. Stride and zero padding are scalar. Max pooling routes ties to the first maximum and ignores padded cells. Average pooling counts the padding in its divisor. Convolution materializes patches, so the per-tensor limit also applies to that temporary.
 
@@ -274,8 +276,8 @@ SGD defaults to zero momentum. Adam defaults to betas (0.9, 0.999) and epsilon 1
 
 ## Execution and limits
 
-- Dense contiguous FP32 host tensors and optional FP16 or FP32 Metal or WebGPU buffers, up to 32 axes and 16,777,216 elements per tensor. Each axis must be nonempty. Total graph memory can be much larger. Reshapes and transposes allocate copies. Softmax operates on the last axis.
+- Typed host tensors and optional FP16 or FP32 Metal or WebGPU buffers, up to 32 axes and 16,777,216 elements per tensor. Each axis must be nonempty. Total graph memory can be much larger. Stored tensors share memory for transposes, basic slices and contiguous reshapes. The FP32 execution tape materializes its inputs. Softmax operates on the last axis.
 - Native operations run eagerly. Python records expressions, packs each unique leaf once and asks Blood to run the tape on `item()`, `tolist()`, `numpy()`, `detach()` or `backward()`. Reading a loss and then backpropagating runs its forward pass twice. Use `loss.backward_and_item()` for a single evaluation. `no_grad()` materializes detached outputs as operations are called.
 - Backpropagation computes first derivatives. Outputs with more than one element require an explicit gradient. Python accumulates gradients on tracked leaves until `zero_grad()`. Native `Tape.backward` replaces the tape's gradients. Rebuild the expression after updating parameters. Old expressions preserve their forward values and reject backward through changed parameters.
-- Packed inputs and outputs cross a synchronous C ABI by copy. The Metal and WebGPU bridges also own process-local buffers. `numpy()` is an optional copy. Independent graphs can run on different threads. Do not mutate the same model from multiple threads.
+- Packed inputs and outputs cross a synchronous C ABI by copy. The Metal and WebGPU bridges also own process-local buffers. `numpy()` copies by default. Use `numpy(copy=False)` on compatible CPU storage to request a read-only view. Independent graphs can run on different threads. Do not mutate the same model from multiple threads.
 - Initializers in Python and Blood use different random streams. Higher derivatives, model sharding and PyTorch file compatibility are outside this release.

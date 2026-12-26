@@ -23,7 +23,7 @@ def cross_entropy(logits, target):
             raise ValueError("Class indices cannot require gradients")
         rows = []
         for label in target._read():
-            if not label.is_integer() or not 0 <= label < classes:
+            if not 0 <= label < classes or int(label) != label:
                 raise ValueError("Class index outside the output range")
             row = [0.0] * classes
             row[int(label)] = 1.0
