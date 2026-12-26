@@ -1,0 +1,24 @@
+namespace hemera
+
+// Only decoder internals are private to a checkpoint. Block outputs and
+// parameters may have other consumers and must stay alive.
+priv fn checkpoint_block(mut t: Tape, start: u64, end: u64) {
+    t.nodes[end].replay_start = start
+    for i in start..end {
+        if t.nodes[i].op != Op.Leaf { t.nodes[i].value.data = [] }
+    }
+}
+
+priv fn replay_block(mut t: Tape, start: u64, end: u64) needs { Compute } fails { Error } {
+    for i in start..end {
+        let a = t.nodes[i].a
+        let b = t.nodes[i].b
+        let op = t.nodes[i].op
+        if op == Op.Leaf { continue }
+        let value = match op {
+            .Attention(spec) => stream_attention(t, a, b, spec)?
+            _ => forward(op, t.nodes[a].value, t.nodes[b].value, t.nodes[i].axis, t.nodes[i].value.dims)?
+        }
+        t.nodes[i].value = move value
+    }
+}

@@ -77,7 +77,7 @@ def main(argv=None, *, toy=False):
     parser.add_argument("--epochs", type=int, default=3, help=f"Additional epochs of {STEPS} updates")
     parser.add_argument("--world-size", type=int, default=1, help="Synchronous local data-parallel replicas")
     parser.add_argument("--precision", choices=("float32", "float16"), default="float32")
-    parser.add_argument("--backend", choices=("reference", "accelerate", "metal", "webgpu", "vulkan", "nvidia"),
+    parser.add_argument("--backend", choices=("reference", "parallel", "accelerate", "metal", "webgpu", "vulkan", "nvidia"),
                         default="reference")
     parser.add_argument("--device-index", type=int, default=0, help="First WebGPU adapter in backend order")
     parser.add_argument("--checkpoint", type=Path, default=None if toy else Path("runs/mini-gpt.json"),

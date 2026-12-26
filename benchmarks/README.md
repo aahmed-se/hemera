@@ -10,6 +10,18 @@ python3 -m benchmarks.cpu_control
 
 The first command after the build compares eager PyTorch CPU with the portable Blood backend and, on macOS, Apple Accelerate. The second writes `cpu_control.json`. It interleaves PyTorch at its default thread count (`cpu`) and at one intra-op thread (`one`) with both available Hemera CPU paths. The `graph` entry measures lazy validation on Accelerate when available, otherwise on the portable backend. No Hemera thread limit is imposed. Both scripts warm up twice, shuffle the order in each round and report median time, quartiles and individual samples in milliseconds. The main run uses nine rounds. The thread comparison uses eleven.
 
+## Decoder training
+
+Use a Python 3.15+ checkout built with `make inplace`. The standalone Hemera runs need no external Python packages. The comparison uses the existing NumPy and PyTorch benchmark environment. Set `TORCH_PYTHON` to that environment's Python executable when it differs from your default interpreter.
+
+```sh
+python3 -m benchmarks.llm parallel --steps 5
+python3 -m benchmarks.llm compare --steps 5 > llm-results.json
+python3 -m benchmarks.llm parallel --steps 5 --checkpoint
+```
+
+The fixed FP32 workload has 10,367,680 parameters, 7 layers, 8 query heads, 4 KV heads, width 320, hidden width 832 and a tied 8,192-token vocabulary. One 512-token sequence with synthetic IDs is reused for each step. Dropout is disabled. Timings cover zeroing, forward, token loss, backward and AdamW. The first update warms up the model. Each engine runs in a fresh process, including stock PyTorch using its default CPU thread count. Comparisons check the loss at every step and three final gradient samples per parameter against the single-threaded Blood reference before emitting JSON. The tolerance is 2e-5 absolute or 2e-4 relative. Peak RSS is the process high-water mark including initialization. It varies with allocator behavior. Results measure this specific CPU training workload.
+
 ## Tensor construction
 
 Run `python3 -m benchmarks.storage` to compare an explicit Python list conversion, bulk FP32 copying and borrowing a contiguous input. This test uses only Hemera and the Python standard library. It checks the input bytes and shape before measuring 11 interleaved rounds after two warmups. Each number is the median per construction. No forward pass or training step runs in this benchmark.

@@ -83,7 +83,7 @@ priv fn self_attention(mut t: Tape, x: Tensor, p: [Tensor], cfg: DecoderConfig,
 
 /// Supply a fresh seed per training step. Omitting the seed disables dropout.
 pub fn BoundLM.forward(net: BoundLM, mut t: Tape, ids: Tensor, padding: Option<Tensor> = .None,
-        training_seed: Option<u64> = .None) -> Tensor needs { Compute } fails { Error } {
+        training_seed: Option<u64> = .None, checkpoint_blocks: bool = false) -> Tensor needs { Compute } fails { Error } {
     let cfg = net.config
     if t.dims(ids)?.len() != 2 || t.dims(ids)?[1] > cfg.context_length { fail Error.Shape }
     let seed = match training_seed { .Some(v) => v, .None => 0u64 }
@@ -96,31 +96,35 @@ pub fn BoundLM.forward(net: BoundLM, mut t: Tape, ids: Tensor, padding: Option<T
             seeds.push(rng.next())
         }
     }
-    decoder_forward(mut t, cfg, net.params, ids, padding, seeds)?
+    decoder_forward(mut t, cfg, net.params, ids, padding, seeds, checkpoint_blocks)?
 }
 
 // Both native and Python callers use the same tape. The caller owns the
 // dropout seeds so replaying a lazy graph also replays the same masks.
 priv fn decoder_forward(mut t: Tape, cfg: DecoderConfig, params: [Tensor], ids: Tensor,
-        padding: Option<Tensor>, seeds: [u64]) -> Tensor needs { Compute } fails { Error } {
+        padding: Option<Tensor>, seeds: [u64], checkpoint_blocks: bool) -> Tensor needs { Compute } fails { Error } {
     let training = seeds.len() > 0
     let phases = rotation_table(t.dims(ids)?[1], cfg.width / cfg.heads, cfg.rope_base)?
     let table = t.nd(phases.dims, phases.data)?
     let x = t.gather(params[0], ids)?
     for i in 0..cfg.layers {
+        let boundary = t.nodes.len()
         let start = 1 + i * 9
         let p = params[start..start + 9]
         let h = record(mut t, .WeightedRms, x, p[0], 0, [])?
         let attn = self_attention(mut t, h, p[1..5], cfg, padding, table)?
-        let residual = if training { t.dropout(attn, cfg.dropout, seeds[2 * i])? } else { attn }
-        x = t.add(x, residual)?
+        x = if training {
+            record(mut t, .Residual(std.f32.to_bits(cfg.dropout)), x, attn, seeds[2 * i], [])?
+        } else { t.add(x, attn)? }
         let y = record(mut t, .WeightedRms, x, p[5], 0, [])?
         let gate = project_tokens(mut t, y, p[6])?
         let up = project_tokens(mut t, y, p[7])?
         let hidden = t.swiglu(gate, up)?
         let down = project_tokens(mut t, hidden, p[8])?
-        let ff = if training { t.dropout(down, cfg.dropout, seeds[2 * i + 1])? } else { down }
-        x = t.add(x, ff)?
+        x = if training {
+            record(mut t, .Residual(std.f32.to_bits(cfg.dropout)), x, down, seeds[2 * i + 1], [])?
+        } else { t.add(x, down)? }
+        if checkpoint_blocks { checkpoint_block(mut t, boundary, x.id) }
     }
     let features = record(mut t, .WeightedRms, x, params[params.len() - 1], 0, [])?
     project_tokens(mut t, features, params[0])?

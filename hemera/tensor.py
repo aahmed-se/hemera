@@ -9,7 +9,7 @@ import random
 from typing import Any
 from . import _native as native
 from . import dtypes as dt
-from .storage import Storage, strides, contiguous, _profile
+from .storage import Storage, strides, contiguous, _profile, acquire_grad, release_grad
 
 _backend = ContextVar("hemera_backend", default="reference")
 _mixed: ContextVar[dt.DType | bool] = ContextVar("hemera_mixed", default=False)
@@ -22,11 +22,11 @@ _ADD, _SUB, _MUL, _DIV, _MM, _T, _RELU, _TANH, _SIGMOID, _EXP, _LOG, _SUM, _MEAN
 _UNFOLD, _MAXPOOL, _AVGPOOL, _SWAP, _RSQRT, _CAUSAL, _GATHER = range(20, 27)
 _ROPE, _MASK_KEYS, _TOKEN_LOSS, _ATTENTION, _MM16 = range(27, 32)
 _DECODER, _GREEDY = 34, 35
-_SLICE, _ROUND = 36, 37
+_SLICE, _ROUND, _CHECKPOINT_DECODER = 36, 37, 38
 
 
 def available_backends():
-    names = ["reference"]
+    names = ["reference", "parallel"]
     if native.HAS_ACCELERATE:
         names.append("accelerate")
     if native.HAS_METAL:
@@ -228,7 +228,7 @@ def _run(root, backward=False, seed=None, only=None):
         # Linear and the tied vocabulary head use x @ weight.T. Keep each
         # immutable weight version in its original orientation across microbatches.
         parents = node.parents
-        projected = (gpu and node.op in (_MM, _MM16) and len(parents[0].shape) >= 2 and
+        projected = ((gpu or node.op == _MM) and node.op in (_MM, _MM16) and len(parents[0].shape) >= 2 and
                      parents[1].op == _T and len(parents[1].shape) == 2 and
                      not parents[1].parents[0].op and parents[1].parents[0].track and
                      parents[1].parents[0].values is not None and
@@ -242,14 +242,16 @@ def _run(root, backward=False, seed=None, only=None):
         indices[node] = len(indices)
         if node.op:
             src = indices[node.parents[0]]
-            if projected:
+            if projected and not gpu:
+                plan.extend((39, src, indices[parents[1]]))
+            elif projected:
                 if get_backend() == "metal":
                     from .metal import _weight_buffer
                 else:
                     from .webgpu import _weight_buffer
                 residents.append(_weight_buffer(parents[1], node.op == _MM16))
                 plan.extend((33 if node.op == _MM16 else 32, src, indices[parents[1]]))
-            elif node.op in (_DECODER, _GREEDY):
+            elif node.op in (_DECODER, _GREEDY, _CHECKPOINT_DECODER):
                 plan.extend((node.op, src, len(parents) - 1, *node.axis[:4]))
                 plan.extend(indices[p] for p in parents[1:])
                 plan.extend(node.axis[4:])
@@ -279,7 +281,9 @@ def _run(root, backward=False, seed=None, only=None):
 
     if (stats := _profile.get()) is not None:
         stats.tape_input_bytes += len(inputs) * inputs.itemsize
-    out, grads = native.evaluate(plan, inputs, math.prod(root.shape), backward, get_backend(), seed, residents)
+    workspace = acquire_grad(len(inputs)) if backward else None
+    out, grads = native.evaluate(plan, inputs, math.prod(root.shape), backward, get_backend(), seed, residents,
+                                 workspace=workspace)
     if not backward:
         if borrowed:
             root.saved = borrowed
@@ -287,20 +291,21 @@ def _run(root, backward=False, seed=None, only=None):
     # A microbatch often updates many small parameters. The packed inputs
     # have served their purpose after the synchronous call. Reuse their space
     # for the previous gradients and make a single trip across the ABI.
-    if (len(leaves) >= 4 and all(node.grad is not None for node, _, _ in leaves)
+    if (len(inputs) < 65536 and len(leaves) >= 4 and all(node.grad is not None for node, _, _ in leaves)
             and sum(n for _, _, n in leaves) * 2 >= len(inputs)):
         for node, start, count in leaves:
             inputs[start:start + count] = node.grad
         native.accumulate(inputs, grads)
         for node, start, count in leaves:
             node.grad = inputs[start:start + count]
-        return out
-    for leaf, start, count in leaves:
-        delta = grads[start:start + count]
-        if leaf.grad is None:
-            leaf.grad = delta
-        else:
-            native.accumulate(leaf.grad, delta)
+    else:
+        for leaf, start, count in leaves:
+            if leaf.grad is None:
+                leaf.grad = grads[start:start + count]
+            else:
+                native.accumulate(leaf.grad, grads, start)
+    # Only independent leaf slices escape to Python.
+    release_grad(grads)
     return out
 
 
@@ -333,7 +338,7 @@ def _op(code, shape, *operands, axis=None, dtype=dt.float32):
     for i, p in enumerate(parents):
         if p.dtype is dt.float32 or p.dtype.is_floating_point:
             continue
-        if ((code in (_GATHER, _TOKEN_LOSS) and i == 1 or code in (_DECODER, _GREEDY) and i == 0)
+        if ((code in (_GATHER, _TOKEN_LOSS) and i == 1 or code in (_DECODER, _GREEDY, _CHECKPOINT_DECODER) and i == 0)
                 and p.dtype in (dt.int32, dt.int64, dt.uint8)):
             continue
         if (code == _MASK_KEYS and i == 1 or code == _ATTENTION and i == 3) and p.dtype == dt.bool_:
@@ -511,13 +516,15 @@ class Tensor[*Dims]:
     def zero_grad(self):
         self._node.grad = None
 
-    def backward_and_item(self) -> float:
-        """Accumulate gradients and return the scalar value from the same forward pass."""
+    def backward_and_item(self, *, scale: float = 1.0) -> float:
+        """Accumulate scaled gradients and return the unscaled scalar from one forward pass."""
         if self.numel() != 1:
             raise ValueError("backward_and_item() needs a scalar loss")
         if not self.requires_grad:
             raise RuntimeError("No gradient-tracked input in this expression")
-        return _run(self._node, True)[0]
+        if not math.isfinite(scale) or abs(scale) > 3.40282346e38:
+            raise ValueError("Gradient scale must be finite and representable in FP32")
+        return _run(self._node, True, None if scale == 1 else array("f", [scale]))[0]
 
     def backward(self, gradient=None):
         if not self.requires_grad:

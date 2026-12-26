@@ -1,0 +1,43 @@
+namespace hemera
+
+test "checkpointed blocks discard internals and replay dropout for repeated gradients" {
+    provide { Reference } {
+        let cfg = DecoderConfig { vocab_size: 9, context_length: 4, width: 8, layers: 2,
+            heads: 2, kv_heads: 1, hidden: 13, dropout: 0.15f32 }
+        let model = CausalLM.new(cfg, 33)?
+        let t = Tape.new()
+        let net = model.bind(mut t)?
+        let ids = t.nd([1, 4], [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+        let full = net.forward(mut t, ids, .None, .Some(73))?
+        let loss = t.token_loss(full, ids)?
+        t.backward(loss)?
+        let ref_grad = t.grads[net.params[0].id].clone()
+        let compact = net.forward(mut t, ids, .None, .Some(73), true)?
+        let missing = 0u64
+        for node in t.nodes {
+            if node.value.data.len() == 0 { missing += 1 }
+        }
+        assert missing > 20
+        let second = t.token_loss(compact, ids)?
+        assert t.item(loss)? == t.item(second)?
+        for _ in 0..2 {
+            t.backward(second)?
+            let grad = t.grad(net.params[0])?
+            for i in 0..grad.len() { assert grad[i] == ref_grad[i] }
+        }
+    }
+}
+
+test "parallel panels handle partial row chunks and both projection derivatives" {
+    provide { std.tasks.PoolTasks, Parallel } {
+        let t = Tape.new()
+        let a = t.ones([131, 128])?
+        let b = t.full([128, 80], 0.5f32)?
+        let output = t.matmul(a, b)?
+        let loss = t.sum(output)?
+        t.backward(loss)?
+        for value in t.values(output)? { assert value == 64.0f32 }
+        for value in t.grad(a)? { assert value == 40.0f32 }
+        for value in t.grad(b)? { assert value == 131.0f32 }
+    }
+}

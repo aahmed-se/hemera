@@ -1,6 +1,7 @@
 namespace hemera
 
-// ABI 3. Code 31 is FP16-input matmul. Leaves are (0, rank, dims...), reshapes (18, src, rank, dims...).
+// ABI 4. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
+// Code 31 is FP16-input matmul. Leaves are (0, rank, dims...), reshapes (18, src, rank, dims...).
 // Windows carry kernel, stride and padding, swaps carry two axes. Other
 // instructions are (op, src, rhs_or_axis). References index previous
 // instructions, independent of the number of primitive nodes each creates.
@@ -30,6 +31,7 @@ priv fn dispatch(mut t: Tape, code: u64, a: Tensor, b: Tensor) -> Tensor needs {
         26 => t.gather(a, b)?
         28 => t.mask_keys(a, b)?
         29 => t.token_loss(a, b)?
+        39 => record(mut t, .Projection(0), a, b, 0, [])?
         _ => fail Error.InvalidProgram
     }
 }
@@ -59,6 +61,7 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
     let tape = if blocked_attention { Tape.tiled() } else { Tape.new() }
     let tensors: Vec<Tensor> = []
     let leaves: Vec<Tensor> = []
+    let prepared: Vec<f32> = []
     let projection = 0u64
     let offset = 0u64
     let pc = 0u64
@@ -81,15 +84,24 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
             if a >= tensors.len() || pc == program.len() { fail Error.InvalidProgram }
             let b = program[pc]
             pc += 1
-            if code == 34 || code == 35 {
+            if code == 29 && pc == program.len() && grads.len() != 0 {
+                if b >= tensors.len() || result.len() != 1 { fail Error.InvalidProgram }
+                let logits = tensors[a].id
+                let labels = tensors[b].id
+                let scale = if seed.len() == 0 { 1.0f32 } else { seed[0] }
+                let (matrix, mean) = token_objective(tape.nodes[logits].value, tape.nodes[labels].value, [scale])?
+                let Matrix { data: adjoint, .. } = move matrix
+                prepared = move adjoint
+                tensors.push(append_objective(mut tape, mean, logits, labels))
+            } else if code == 34 || code == 35 || code == 38 {
                 // Parameter count, four config words, refs, then dropout
-                // seeds (34) or window size, step count and EOS (35).
+                // seeds (34/38) or window size, step count and EOS (35).
                 if code == 35 && grads.len() != 0 { fail Error.InvalidProgram }
                 if b < 11 || (b - 2) % 9 != 0 || b > program.len() - pc { fail Error.InvalidProgram }
                 let extra = if code == 35 { 3u64 } else { 2 * ((b - 2) / 9) }
                 let words = 4 + b + extra
                 if words > program.len() - pc { fail Error.InvalidProgram }
-                let decoded = decode_graph(mut tape, tensors, tensors[a], program[pc..pc + words], b, code == 35)?
+                let decoded = decode_graph(mut tape, tensors, tensors[a], program[pc..pc + words], b, code == 35, code == 38)?
                 tensors.push(decoded)
                 pc += words
             } else if code == 36 {
@@ -153,7 +165,10 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
     if values.len() != result.len() { fail Error.Shape }
     for i in 0..values.len() { result[i] = values[i] }
     if grads.len() > 0 {
-        if seed.len() == 0 { tape.backward(last)? } else { tape.backward_with(last, seed)? }
+        if seed.len() == 0 {
+            if result.len() != 1 { fail Error.NonScalar }
+            reverse_pass(mut tape, last, [1.0f32], true, move prepared)?
+        } else { reverse_pass(mut tape, last, seed, true, move prepared)? }
         let dest = 0u64
         for leaf in leaves {
             let g = tape.grad(leaf)?
@@ -164,7 +179,7 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 3 }
+pub fn abi_version() -> i32 { 4 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }
@@ -174,6 +189,10 @@ pub fn run_graph(mode: i32, program: [u64], data: [f32], seed: [f32], mut result
     try {
         if mode == 0 {
             provide { Reference } { evaluate(program, [], data, seed, mut result, mut grads, true)? }
+        } else if mode == 3 {
+            provide { std.tasks.PoolTasks, Parallel } {
+                evaluate(program, [], data, seed, mut result, mut grads, true)?
+            }
         } else if mode == 1 && std.os.macos() {
             provide { Apple, Accelerate } { evaluate(program, [], data, seed, mut result, mut grads, true)? }
         } else if mode == 2 && std.os.macos() {
@@ -215,7 +234,7 @@ pub fn run_resident_graph(program: [u64], weights: [u64], data: [f32], seed: [f3
     }
 }
 
-priv fn decode_graph(mut t: Tape, tensors: [Tensor], ids: Tensor, args: [u64], n: u64, greedy: bool)
+priv fn decode_graph(mut t: Tape, tensors: [Tensor], ids: Tensor, args: [u64], n: u64, greedy: bool, checkpoint_blocks: bool)
         -> Tensor needs { Compute } fails { Error } {
     let heads = args[0]
     let kv_heads = args[1]
@@ -248,7 +267,7 @@ priv fn decode_graph(mut t: Tape, tensors: [Tensor], ids: Tensor, args: [u64], n
         return t.nd([steps], values)?
     }
     let start = if dropout == 0.0f32 { args.len() } else { 4 + n }
-    decoder_forward(mut t, cfg, params, ids, .None, args[start..args.len()])?
+    decoder_forward(mut t, cfg, params, ids, .None, args[start..args.len()], checkpoint_blocks)?
 }
 
 @export("hm_accumulate")

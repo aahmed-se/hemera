@@ -6,6 +6,18 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
+The 0.16 checkout adds [indexed data and resumable training](docs/pretraining.md). Build with Python 3.15+ and Blood 0.0.22, then train on the bundled corpus.
+
+```sh
+make inplace
+python3 -m mini_gpt.pretrain --out runs/demo --steps 20 --pack --accumulate 2 --backend parallel
+python3 -m mini_gpt.pretrain --out runs/demo --resume --steps 10 --backend parallel
+python3 -m mini_gpt.score_stream runs/demo
+```
+
+The parallel CPU backend is pure Blood. It distributes large matrix products across worker threads. Use `--checkpoint-blocks` to exchange additional computation for lower activation storage. [Run the 10M-parameter benchmark](benchmarks/README.md#decoder-training).
+
+
 Run `make inplace` in the checkout for [typed buffers, shared views and DLPack](docs/storage.md) and the [streaming training example](docs/streaming.md). The published 0.9.0 wheels predate these features.
 
 ```sh

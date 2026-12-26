@@ -92,7 +92,7 @@ def _names(model, optimizer):
     return [names[p] for p in optimizer.params]
 
 
-def _optimizer_record(model, optimizer):
+def _optimizer_record(model, optimizer, *, store=lambda values: values.tolist()):
     optimizer._validate()
     if isinstance(optimizer, Adam):
         options = dict(lr=optimizer.lr, betas=optimizer.betas, eps=optimizer.eps)
@@ -101,10 +101,10 @@ def _optimizer_record(model, optimizer):
         slots = []
         for p in optimizer.params:
             state = optimizer.moments.get(p)
-            slots.append(None if state is None else [state[0].tolist(), state[1].tolist(), state[2]])
+            slots.append(None if state is None else [store(state[0]), store(state[1]), state[2]])
     elif isinstance(optimizer, SGD):
         options = dict(lr=optimizer.lr, momentum=optimizer.momentum)
-        slots = [optimizer.velocity[p].tolist() if p in optimizer.velocity else None for p in optimizer.params]
+        slots = [store(optimizer.velocity[p]) if p in optimizer.velocity else None for p in optimizer.params]
     else:
         raise TypeError("Unsupported optimizer")
     return dict(kind=type(optimizer).__name__, options=options, slots=slots, names=_names(model, optimizer))
@@ -125,7 +125,7 @@ def save_checkpoint(path, model, optimizer=None, *, epoch=0):
     _write(path, record)
 
 
-def _restore_optimizer(record, model, optimizer):
+def _restore_optimizer(record, model, optimizer, *, read=_floats):
     if (not isinstance(record, dict) or record.get("kind") != type(optimizer).__name__
             or record.get("names") != _names(model, optimizer)):
         raise ValueError("Optimizer type or parameter order mismatch")
@@ -144,12 +144,12 @@ def _restore_optimizer(record, model, optimizer):
             if (not isinstance(slot, list) or len(slot) != 3 or type(slot[2]) is not int
                     or not 0 < slot[2] < 2**64 - 1):
                 raise ValueError("Invalid Adam state")
-            second = _floats(slot[1], n)
+            second = read(slot[1], n)
             if any(v < 0 for v in second):
                 raise ValueError("Negative Adam second moment")
-            fresh.moments[p] = [_floats(slot[0], n), second, slot[2]]
+            fresh.moments[p] = [read(slot[0], n), second, slot[2]]
         elif isinstance(fresh, SGD):
-            fresh.velocity[p] = _floats(slot, n)
+            fresh.velocity[p] = read(slot, n)
     return fresh
 
 

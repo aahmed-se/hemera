@@ -7,7 +7,7 @@ import random
 import struct
 
 from ..shapes import ShapeError, check_shapes
-from ..tensor import (Tensor, _op, _ROPE, _DECODER, _GREEDY, _LIMIT, _leaf, _shape, _mixed, _rng, _record,
+from ..tensor import (Tensor, _op, _ROPE, _DECODER, _CHECKPOINT_DECODER, _GREEDY, _LIMIT, _leaf, _shape, _mixed, _rng, _record,
                       get_backend, ones, no_grad)
 from .modules import Module, Parameter, Linear, Dropout
 from .attention import Embedding, scaled_dot_product_attention
@@ -120,8 +120,11 @@ def _stock(module, expected):
 
 class CausalLM(Module):
     """Batch-first decoder. The target at [b,t] is the token following input [b,t]."""
-    def __init__(self, config: DecoderConfig):
+    def __init__(self, config: DecoderConfig, *, checkpoint_blocks: bool = False):
         self.config = config
+        if type(checkpoint_blocks) is not bool:
+            raise TypeError("checkpoint_blocks must be a bool")
+        self.checkpoint_blocks = checkpoint_blocks
         self.embedding = Embedding(config.vocab_size, config.width, std=0.02)
         self.blocks = [DecoderBlock(config) for _ in range(config.layers)]
         self.norm = RMSNorm(config.width)
@@ -130,7 +133,7 @@ class CausalLM(Module):
     def _decoder_parameters(self):
         """Lower the built-in tied decoder only. Custom modules keep their own forward."""
         cfg = self.config
-        if (self.head is not None or _mixed.get() or get_backend() not in ("reference", "accelerate")
+        if (self.head is not None or _mixed.get() or get_backend() not in ("reference", "parallel", "accelerate")
                 or len(self.blocks) != cfg.layers or not _stock(self.embedding, Embedding)
                 or not _stock(self.norm, RMSNorm) or self.norm.eps != 1e-6
                 or self.embedding.weight.shape != (cfg.vocab_size, cfg.width)
@@ -171,7 +174,8 @@ class CausalLM(Module):
         p = cfg.dropout if self.training else 0.0
         bits = int.from_bytes(struct.pack("<f", p), "little")
         seeds = tuple(_rng.getrandbits(64) for _ in range(2 * cfg.layers)) if p else (0,) * (2 * cfg.layers)
-        return _op(_DECODER, _shape((*ids.shape, cfg.vocab_size)), ids, *params,
+        code = _CHECKPOINT_DECODER if self.training and self.checkpoint_blocks else _DECODER
+        return _op(code, _shape((*ids.shape, cfg.vocab_size)), ids, *params,
                    axis=(cfg.heads, cfg.kv_heads, cfg.rope_base, bits, *seeds))
 
     @check_shapes
@@ -183,6 +187,8 @@ class CausalLM(Module):
             logits = self._decoder(ids)
             if logits is not None:
                 return logits
+        if self.training and self.checkpoint_blocks:
+            raise ValueError("Checkpointing requires the built-in tied FP32 CPU decoder without a padding mask")
         x = self.embedding(ids)
         for block in self.blocks:
             x = block(x, key_padding_mask=key_padding_mask)

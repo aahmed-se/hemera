@@ -1,0 +1,141 @@
+"""Cache training tokens once and resume AdamW at an exact update boundary."""
+import argparse
+from dataclasses import asdict, dataclass, replace
+import hashlib
+import json
+import math
+from pathlib import Path
+
+import hemera as hm
+from .model import CONFIG, TRAIN
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    config: dict
+    batch_size: int
+    accumulation: int
+    schedule: dict
+    pack: bool
+    checkpoint_blocks: bool
+    tokenizer_sha256: str
+
+
+def decoder(vocab_size: int, preset: str):
+    if preset == "mini":
+        return replace(CONFIG, vocab_size=vocab_size)
+    # Tied embedding, two RMSNorm vectors, GQA and three SwiGLU matrices per layer.
+    layers = max(1, math.ceil((10_000_000 - (vocab_size + 1) * 320) / 1_106_560))
+    return hm.nn.DecoderConfig(vocab_size=vocab_size, width=320, hidden=832, heads=8,
+                               kv_heads=4, context_length=512, layers=layers, dropout=0.05)
+
+
+def documents(text, arrow, column):
+    if arrow is not None:
+        yield from hm.arrow.iter_text(arrow, column=column)
+    else:
+        with text.open(encoding="utf-8", newline="") as lines:
+            yield from lines
+
+
+def prepare(args):
+    path = args.out
+    if path.exists() and any(path.iterdir()):
+        raise ValueError("Choose an empty output directory or use --resume")
+    if args.accumulate < 1 or args.batch_size < 1 or not 0 <= args.workers <= 64:
+        raise ValueError("Invalid batch size, accumulation or worker count")
+    schedule = hm.LRSchedule(args.lr, args.total_steps, args.warmup, minimum=args.lr / 10)
+    if not 256 <= args.vocab_size <= 8192:
+        raise ValueError("Choose a vocabulary size from 256 to 8192")
+    tokenizer = hm.BPETokenizer.train(documents(args.text, args.arrow, args.column),
+                                      vocab_size=args.vocab_size, max_bytes=65536)
+    cfg = decoder(tokenizer.vocab_size, args.preset)
+    path.mkdir(parents=True, exist_ok=True)
+    hm.prepare_tokens(path / "train.hmt", documents(args.text, args.arrow, args.column),
+                      tokenizer=tokenizer, workers=args.workers)
+    tokenizer.save(path / "tokenizer.json")
+    digest = hashlib.sha256((path / "tokenizer.json").read_bytes()).hexdigest()
+    plan = RunPlan(asdict(cfg), args.batch_size, args.accumulate, asdict(schedule),
+                   args.pack, args.checkpoint_blocks, digest)
+    (path / "plan.json").write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
+    return plan
+
+
+def train(args):
+    root = args.out
+    if args.resume:
+        plan = RunPlan(**json.loads((root / "plan.json").read_text(encoding="utf-8")))
+        if hashlib.sha256((root / "tokenizer.json").read_bytes()).hexdigest() != plan.tokenizer_sha256:
+            raise ValueError("Tokenizer differs from the saved run plan")
+    else:
+        plan = prepare(args)
+    cfg = hm.nn.DecoderConfig(**plan.config)
+    dataset = hm.TokenDataset(root / "train.hmt", context_length=cfg.context_length,
+                              batch_size=plan.batch_size, workers=args.workers,
+                              pack=plan.pack, shuffle=True, seed=13)
+    hm.manual_seed(7)
+    model = hm.nn.CausalLM(cfg, checkpoint_blocks=plan.checkpoint_blocks)
+    schedule = hm.LRSchedule(**plan.schedule)
+    optimizer = hm.optim.AdamW(model.parameters(), lr=schedule.peak, betas=(0.9, 0.95))
+    trainer = hm.Trainer(model, optimizer, dataset, schedule=schedule,
+                         accumulation_steps=plan.accumulation)
+    checkpoint = root / "trainer.safetensors"
+    if args.resume:
+        trainer.load(checkpoint)
+    print(f"{sum(p.numel() for p in model.parameters()):,} parameters, {dataset.token_count:,} cached IDs, "
+          f"{hm.get_backend()} CPU", flush=True)
+    remaining = args.steps
+    while remaining:
+        chunk = min(remaining, args.save_every)
+        losses = trainer.train(chunk)
+        trainer.save(checkpoint)
+        print(f"Update {trainer.step}   Targets {trainer.tokens:,}   LR {optimizer.lr:.6g}   "
+              f"Mean update loss {sum(losses) / chunk:.5f}", flush=True)
+        remaining -= chunk
+    hm.save_safetensors(dict(model.named_parameters()), root / "model.safetensors",
+                        metadata={"tokenizer": "tokenizer.json", "vocab_size": str(cfg.vocab_size)})
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", type=Path, default=Path("runs/pretrain"))
+    p.add_argument("--resume", action="store_true", help="Restore plan, token cache and training state")
+    p.add_argument("--steps", type=int, default=20, help="Additional optimizer updates")
+    p.add_argument("--save-every", type=int, default=50)
+    p.add_argument("--workers", type=int, default=0)
+    p.add_argument("--backend", choices=("reference", "parallel", "accelerate"), default="reference")
+    init = p.add_argument_group("New run options")
+    source = init.add_mutually_exclusive_group()
+    source.add_argument("--text", type=Path)
+    source.add_argument("--arrow", type=Path)
+    init.add_argument("--column")
+    init.add_argument("--preset", choices=("mini", "10m"))
+    init.add_argument("--vocab-size", type=int)
+    init.add_argument("--batch-size", type=int)
+    init.add_argument("--accumulate", type=int)
+    init.add_argument("--lr", type=float)
+    init.add_argument("--total-steps", type=int, help="Length of warmup and cosine decay together")
+    init.add_argument("--warmup", type=int)
+    init.add_argument("--pack", action="store_true", default=None, help="Allow cross-document context")
+    init.add_argument("--checkpoint-blocks", action="store_true", default=None)
+    args = p.parse_args(argv)
+    if args.steps < 1 or args.save_every < 1:
+        p.error("Expected positive steps and save interval")
+    defaults = dict(text=TRAIN, arrow=None, column="text", preset="mini", vocab_size=320,
+                    batch_size=1 if args.preset == "10m" else 2, accumulate=1,
+                    lr=0.0003 if args.preset == "10m" else 0.003,
+                    total_steps=500, warmup=5, pack=False, checkpoint_blocks=False)
+    for key, value in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+        elif args.resume:
+            p.error(f"--resume uses the saved {key} setting")
+    try:
+        with hm.backend(args.backend):
+            train(args)
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        p.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

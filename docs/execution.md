@@ -2,9 +2,13 @@
 
 Hemera supports CUDA-free GPU execution, mixed-precision matrix inputs, streaming attention and synchronous data parallelism. The host tape, FP32 master parameters, normalization, attention, loss and AdamW still run in Blood on the CPU. GPU backends handle matrix products. Each worker holds a whole model and optimizer. Plan memory for both the host and device copies.
 
+## CPU execution
+
+The default `reference` layer is single-threaded. The optional `parallel` backend uses Blood's CPU pool for sufficiently large shared matrix products. Both support decoder activation checkpointing. Apple systems can also choose `accelerate`. See [pretraining](pretraining.md) for selection and limits.
+
 ## NVIDIA via Vulkan
 
-Use a machine with an NVIDIA GPU exposed through a [Vulkan-capable driver](https://developer.nvidia.com/vulkan-driver) and a working Vulkan loader. The optional [wgpu backend](https://wgpu-py.readthedocs.io/en/stable/backends.html) compiles the [matrix shader](../hemera/matmul.wgsl). Hemera requires no CUDA SDK, cuBLAS, cuDNN or NCCL. The device path uses a synchronous Blood callback to wgpu in Python. A standalone Blood executable has the reference, Accelerate and Metal providers.
+Use a machine with an NVIDIA GPU exposed through a [Vulkan-capable driver](https://developer.nvidia.com/vulkan-driver) and a working Vulkan loader. The optional [wgpu backend](https://wgpu-py.readthedocs.io/en/stable/backends.html) compiles the [matrix shader](../hemera/matmul.wgsl). Hemera requires no CUDA SDK, cuBLAS, cuDNN or NCCL. The device path uses a synchronous Blood callback to wgpu in Python. A standalone Blood executable has the reference, parallel, Accelerate and Metal providers.
 
 With Python 3.15 or newer, install the Linux x86-64 glibc wheel outside the checkout. The optional extra downloads wgpu and its dependencies. The base wheel can run without them.
 

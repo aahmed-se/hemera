@@ -29,14 +29,15 @@ STEPS, GENERATED, WIDTH = 20, 32, CFG.context_length
 
 class TorchGPT(nn.Module):
     """Same decoder, with native RMSNorm, causal SDPA, SiLU and a tied output."""
-    def __init__(self, weights, device):
+    def __init__(self, weights, device, cfg=CFG):
         super().__init__()
+        self.cfg = cfg
         self.weights = nn.ParameterList([nn.Parameter(torch.from_numpy(x).to(device))
                                          for x in weights.values()])
         self.p = dict(zip(weights.keys(), self.weights))
-        d = CFG.width // CFG.heads
-        freq = CFG.rope_base ** (-torch.arange(0, d, 2, dtype=torch.float32) / d)
-        phase = torch.outer(torch.arange(WIDTH, dtype=torch.float32), freq)
+        d = self.cfg.width // self.cfg.heads
+        freq = self.cfg.rope_base ** (-torch.arange(0, d, 2, dtype=torch.float32) / d)
+        phase = torch.outer(torch.arange(self.cfg.context_length, dtype=torch.float32), freq)
         self.cs, self.sn = phase.cos().to(device), phase.sin().to(device)
 
     def rotate(self, x, start=0):
@@ -47,32 +48,32 @@ class TorchGPT(nn.Module):
 
     def forward(self, ids, *, last_only=False):
         batch, length = ids.shape
-        d = CFG.width // CFG.heads
+        d = self.cfg.width // self.cfg.heads
         p = self.p
         embed = p["embedding.weight"]
         x = F.embedding(ids, embed)
-        for i in range(CFG.layers):
+        for i in range(self.cfg.layers):
             prefix = f"blocks.{i}."
             a = prefix + "attention."
-            h = F.rms_norm(x, (CFG.width,), p[prefix + "attn_norm.weight"], 1e-6)
-            last = last_only and i == CFG.layers - 1
+            h = F.rms_norm(x, (self.cfg.width,), p[prefix + "attn_norm.weight"], 1e-6)
+            last = last_only and i == self.cfg.layers - 1
             query = h[:, -1:] if last else h
-            q = F.linear(query, p[a + "q.weight"]).view(batch, query.size(1), CFG.heads, d).transpose(1, 2)
-            k = F.linear(h, p[a + "k.weight"]).view(batch, length, CFG.kv_heads, d).transpose(1, 2)
-            v = F.linear(h, p[a + "v.weight"]).view(batch, length, CFG.kv_heads, d).transpose(1, 2)
+            q = F.linear(query, p[a + "q.weight"]).view(batch, query.size(1), self.cfg.heads, d).transpose(1, 2)
+            k = F.linear(h, p[a + "k.weight"]).view(batch, length, self.cfg.kv_heads, d).transpose(1, 2)
+            v = F.linear(h, p[a + "v.weight"]).view(batch, length, self.cfg.kv_heads, d).transpose(1, 2)
             # The final position sees the whole prefix. A one-row causal
             # mask would select only the first key.
             if last:
                 x = x[:, -1:]
             y = F.scaled_dot_product_attention(self.rotate(q, length - 1 if last else 0), self.rotate(k), v,
                                                is_causal=not last, enable_gqa=True)
-            y = y.transpose(1, 2).reshape(batch, query.size(1), CFG.width)
-            x = x + F.dropout(F.linear(y, p[a + "out.weight"]), CFG.dropout, self.training)
-            h = F.rms_norm(x, (CFG.width,), p[prefix + "ffn_norm.weight"], 1e-6)
+            y = y.transpose(1, 2).reshape(batch, query.size(1), self.cfg.width)
+            x = x + F.dropout(F.linear(y, p[a + "out.weight"]), self.cfg.dropout, self.training)
+            h = F.rms_norm(x, (self.cfg.width,), p[prefix + "ffn_norm.weight"], 1e-6)
             f = prefix + "ffn."
             h = F.silu(F.linear(h, p[f + "gate.weight"])) * F.linear(h, p[f + "up.weight"])
-            x = x + F.dropout(F.linear(h, p[f + "down.weight"]), CFG.dropout, self.training)
-        return F.linear(F.rms_norm(x, (CFG.width,), p["norm.weight"], 1e-6), embed)
+            x = x + F.dropout(F.linear(h, p[f + "down.weight"]), self.cfg.dropout, self.training)
+        return F.linear(F.rms_norm(x, (self.cfg.width,), p["norm.weight"], 1e-6), embed)
 
     def loss(self, x, y):
         return F.cross_entropy(self(x).flatten(0, 1), y.flatten())

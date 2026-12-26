@@ -2,6 +2,10 @@
 
 | Version | Main additions |
 |---|---|
+| 0.16 (development) | Parallel Blood matrix products, SIMD AdamW, transposed CPU projections and a 10M-parameter training comparison |
+| 0.15 (development) | Decoder block replay, fused residual dropout and token loss, gradient workspace reuse and lower-copy clipping |
+| 0.14 (development) | Token-weighted gradient accumulation, warmup schedules and exact update-boundary resume |
+| 0.13 (development) | Memory-mapped token caches, ordered parallel preparation, packed sequences and seekable shards |
 | 0.12 (development) | Arrow IPC datasets, byte-pair tokenization, streaming language-model batches and Safetensors weights |
 | 0.11 (development) | Integer, Boolean, FP16 and BF16 storage, dtype contracts, CPU DLPack and mixed-type Python checkpoints |
 | 0.10 (development) | Buffer ingestion, storage accounting, shared CPU views and differentiable slices |

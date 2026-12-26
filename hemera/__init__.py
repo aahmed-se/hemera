@@ -8,7 +8,7 @@ from .shapes import Shape, ShapeError, check_shapes
 from .tensor import (Tensor, tensor, from_buffer, from_numpy, ones, zeros, randn, backend, get_backend,
                      available_backends, manual_seed, no_grad, autocast)
 from . import autograd, nn, optim, metal, distributed, webgpu
-from .storage import profile_storage
+from .storage import profile_storage, clear_workspace
 from .dlpack import from_dlpack
 from .autograd import gradcheck
 from .data import TensorDataset, DataLoader
@@ -16,12 +16,15 @@ from .text import ByteTokenizer, ByteCorpus
 from .bpe import BPETokenizer
 from . import arrow
 from .streaming import StreamingDataset
+from .tokens import TokenDataset, prepare_tokens
 from .safetensors import load_safetensors, save_safetensors, safetensors_metadata
 from .checkpoint import save, load, save_checkpoint, load_checkpoint
+from .trainer import Trainer, LRSchedule
 
-__version__ = "0.12.0.dev0"
+__version__ = "0.16.0.dev0"
 __all__ = ["load_safetensors", "save_safetensors", "safetensors_metadata",
            "DType", "float32", "float16", "bfloat16", "int32", "int64", "uint8", "bool",
-           "from_buffer", "from_numpy", "from_dlpack", "profile_storage", "Tensor", "Shape", "ShapeError", "check_shapes", "tensor", "ones", "zeros", "randn", "backend", "get_backend",
+           "from_buffer", "from_numpy", "from_dlpack", "profile_storage", "clear_workspace", "Tensor", "Shape", "ShapeError", "check_shapes", "tensor", "ones", "zeros", "randn", "backend", "get_backend",
            "available_backends", "manual_seed", "no_grad", "autocast", "autograd", "gradcheck", "nn", "optim", "metal", "distributed", "webgpu",
-           "BPETokenizer", "arrow", "StreamingDataset", "ByteTokenizer", "ByteCorpus", "TensorDataset", "DataLoader", "save", "load", "save_checkpoint", "load_checkpoint"]
+           "BPETokenizer", "arrow", "StreamingDataset", "TokenDataset", "prepare_tokens", "ByteTokenizer", "ByteCorpus", "TensorDataset", "DataLoader", "save", "load", "save_checkpoint", "load_checkpoint",
+           "Trainer", "LRSchedule"]

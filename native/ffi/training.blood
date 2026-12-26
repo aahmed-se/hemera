@@ -44,3 +44,16 @@ pub fn weighted_mean(values: [f32], weights: [f64], mut out: [f32]) -> i32 {
     }
     0
 }
+
+@export("hm_norm2")
+pub fn gradient_norm2(g: [f32], mut result: [f64]) -> i32 {
+    if result.len() != 1 { return 1 }
+    try { result[0] = squared_norm(g)?; 0 } catch { err => status(err) }
+}
+
+@export("hm_scale_grad")
+pub fn scale_gradient(mut g: [f32], factor: f32) -> i32 {
+    if !factor.is_finite() || factor < 0.0f32 { return 8 }
+    for v in mut g { v *= factor }
+    0
+}

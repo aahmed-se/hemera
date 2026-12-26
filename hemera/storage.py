@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+from threading import local
 
 from .dtypes import decode, as_compute, float32
 
@@ -16,6 +17,8 @@ class StorageStats:
     borrowed_bytes: int = 0
     views: int = 0
     tape_input_bytes: int = 0
+    workspace_allocated_bytes: int = 0
+    workspace_reused_bytes: int = 0
 
 
 _profile: ContextVar[StorageStats | None] = ContextVar("hemera_storage", default=None)
@@ -30,6 +33,34 @@ def profile_storage():
         yield stats
     finally:
         _profile.reset(token)
+
+
+_workspace = local()
+
+
+def clear_workspace() -> None:
+    """Release this thread's idle packed gradient buffer."""
+    _workspace.grad = None
+
+
+def acquire_grad(n):
+    # The engine overwrites every element on success. A checked-out array
+    # is absent from the cache, including during reentrant execution.
+    buf = getattr(_workspace, "grad", None)
+    clear_workspace()
+    stats = _profile.get()
+    if buf is not None and len(buf) == n:
+        if stats is not None:
+            stats.workspace_reused_bytes += 4 * n
+        return buf
+    if stats is not None:
+        stats.workspace_allocated_bytes += 4 * n
+    return array("f", [0]) * n
+
+
+def release_grad(buf):
+    if len(buf) <= 16_777_216:
+        _workspace.grad = buf
 
 
 @lru_cache(maxsize=512)

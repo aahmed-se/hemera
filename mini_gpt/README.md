@@ -2,6 +2,18 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## Resume a run at an optimizer step
+
+Use the [indexed starter](../docs/pretraining.md) in the 0.16 development checkout. Run `make inplace` once. The bundled text is the default.
+
+```sh
+python3 -m mini_gpt.pretrain --out runs/indexed --workers 2 --pack --accumulate 2 --steps 20
+python3 -m mini_gpt.pretrain --out runs/indexed --resume --steps 10
+python3 -m mini_gpt.score_stream runs/indexed
+```
+
+Use `--preset 10m --backend parallel --checkpoint-blocks` for a larger model on the Blood CPU backend. With `--pack`, each sequence can span multiple lines. Omit that flag for document isolation.
+
 ## Train on streamed documents
 
 Run `make inplace` followed by `python3 -m mini_gpt.stream --steps 20 --out runs/stream`. The [streaming example](../docs/streaming.md) uses a separate BPE vocabulary and saves weights in Safetensors. Supply `--text my.txt` for newline-separated documents or `--arrow docs.arrow --column text` for an existing IPC dataset. Choose a fresh output directory for each run. Score the result with `python3 -m mini_gpt.score_stream runs/stream`. Scores are in nats per BPE token and depend on the vocabulary.

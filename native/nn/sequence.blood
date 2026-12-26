@@ -69,6 +69,13 @@ priv fn centered_logits(mut shifted: [f32], row: [f32], scale: f32 = 1.0f32) -> 
 // Cross entropy over the last axis. Skip -100 labels entirely. One row of
 // logits is reduced at a time, without materializing one-hot or log-prob tables.
 priv fn token_loss(x: Matrix, ids: Matrix, seed: [f32]) -> Matrix needs { Compute } fails { Error } {
+    let (result, _) = token_objective(x, ids, seed)?
+    move result
+}
+
+// The ABI can request the scalar and its logits adjoint in a single
+// traversal, sharing the row maximum, exponentials and normalization.
+priv fn token_objective(x: Matrix, ids: Matrix, seed: [f32]) -> (Matrix, f32) needs { Compute } fails { Error } {
     let rank = x.dims.len()
     if rank < 2 || !same(x.dims[0..rank - 1], ids.dims) { fail Error.Shape }
     let classes = x.dims[rank - 1]
@@ -113,12 +120,12 @@ priv fn token_loss(x: Matrix, ids: Matrix, seed: [f32]) -> Matrix needs { Comput
                 for j in start..(start + classes) { out.data[j] *= norm }
             }
             out.data[target] -= scale
-        } else {
-            total += (top - x.data[target]).to_f64() + std.f64.ln(z)
         }
+        total += (top - x.data[target]).to_f64() + std.f64.ln(z)
     }
-    if !reverse { out.data[0] = (total / live.to_f64()).to_f32() }
-    move out
+    let mean = (total / live.to_f64()).to_f32()
+    if !reverse { out.data[0] = mean }
+    (move out, mean)
 }
 
 pub fn Tape.rope(mut t: Tape, x: Tensor, base: u64 = 10000) -> Tensor needs { Compute } fails { Error } {

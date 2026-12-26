@@ -34,6 +34,8 @@ for _key, _signature in {
     "hm_dropout_mask": _fs + [_f, _u],
     "hm_mm_accelerate": _fs * 3 + [_u, _u, _u],
     "hm_accumulate": _fs * 2,
+    "hm_norm2": _fs + [ct.POINTER(ct.c_double), _n],
+    "hm_scale_grad": _fs + [_f],
     "hm_clip": _fs + [_f, ct.POINTER(ct.c_double), _n],
     "hm_adam": _fs * 4 + [_u, _f, _f, _f, _f],
     "blood_last_trap_code": [], "blood_thread_enter": [], "blood_thread_leave": [],
@@ -70,7 +72,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 3:
+if _call(_lib.hm_abi) != 4:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -126,9 +128,9 @@ def zeros(n):
     return _ZERO * n
 
 
-def evaluate(program, inputs, count, backward, backend, seed=None, residents=()):
+def evaluate(program, inputs, count, backward, backend, seed=None, residents=(), *, workspace=None):
     out = zeros(count)
-    grad = zeros(len(inputs) if backward else 0)
+    grad = workspace if workspace is not None else zeros(len(inputs) if backward else 0)
     buffers = (*_slice(inputs), *_slice(seed if seed is not None else zeros(0)), *_slice(out), *_slice(grad))
     if backend in ("webgpu", "nvidia", "vulkan"):
         from .webgpu import _evaluate
@@ -137,7 +139,7 @@ def evaluate(program, inputs, count, backward, backend, seed=None, residents=())
         handles = array("Q", (obj._handle() for obj in residents))
         _checked(_lib.hm_run_metal, *_slice(program), *_slice(handles), *buffers)
     else:
-        _checked(_lib.hm_run, {"reference": 0, "accelerate": 1, "metal": 2}[backend], *_slice(program), *buffers)
+        _checked(_lib.hm_run, {"reference": 0, "accelerate": 1, "metal": 2, "parallel": 3}[backend], *_slice(program), *buffers)
     return out, grad
 
 
@@ -162,6 +164,16 @@ def dropout_mask(n, probability, seed):
     out = zeros(n)
     _checked(_lib.hm_dropout_mask, *_slice(out), probability, seed)
     return out
+
+
+def norm2(grad):
+    result = ct.c_double()
+    _checked(_lib.hm_norm2, *_slice(grad), ct.byref(result), 1)
+    return result.value
+
+
+def scale_grad(grad, factor):
+    _checked(_lib.hm_scale_grad, *_slice(grad), factor)
 
 
 def clip(grad, limit):
@@ -216,8 +228,13 @@ def pack_half(data):
     return packed
 
 
-def accumulate(grad, delta):
-    _checked(_lib.hm_accumulate, *_slice(grad), *_slice(delta))
+def accumulate(grad, delta, start=None):
+    if start is None:
+        _checked(_lib.hm_accumulate, *_slice(grad), *_slice(delta))
+        return
+    if not 0 <= start <= len(delta) - len(grad) or delta.typecode != "f":
+        raise ValueError("Invalid gradient range")
+    _checked(_lib.hm_accumulate, *_slice(grad), _f.from_buffer(delta, start * 4), len(grad))
 
 
 def mm_accelerate(a, b, m, k, n):

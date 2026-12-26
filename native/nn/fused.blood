@@ -69,3 +69,15 @@ priv fn gated_product(a: Matrix, b: Matrix) -> Matrix needs { Compute } fails { 
     for i in 0..a.data.len() { y.data[i] = a.data[i] * y.data[i] * b.data[i] }
     move y
 }
+
+// Store a seed instead of a full dropout mask. Replay the original random
+// stream both when reconstructing a block and in the reverse pass.
+priv fn residual_sum(base: Matrix, branch: Matrix, probability: f32, seed: u64) -> Matrix fails { Error } {
+    if !same(base.dims, branch.dims) { fail Error.Shape }
+    let out = zeros(base.dims.clone())?
+    dropout_mask(mut out.data.view_of_mut(), probability, seed)?
+    for i in 0..base.data.len() {
+        out.data[i] = base.data[i] + branch.data[i] * out.data[i]
+    }
+    move out
+}

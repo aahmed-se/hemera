@@ -7,7 +7,7 @@ from hemera import nn, _native
 
 
 def backends():
-    return ("reference", "accelerate") if _native.HAS_ACCELERATE else ("reference",)
+    return ("reference", "parallel", "accelerate") if _native.HAS_ACCELERATE else ("reference", "parallel")
 
 
 class CpuKernels(unittest.TestCase):

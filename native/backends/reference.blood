@@ -47,7 +47,7 @@ priv fn multiply_batches(p: Product, a: [f32], b: [f32], ta: bool, mut out: [f32
             let i = r * 4
             for col in 0..(p.n / 8) {
                 let j = col * 8
-                tile4x8(a, x + i * rs, rs, ks, b, y + j, p.k, p.n, mut out, z + i * p.n + j)
+                tile4x8(a, x + i * rs, rs, ks, b, y + j, p.k, p.n, p.n, mut out, z + i * p.n + j)
             }
         }
         // Narrow matrices and partial tiles never load past a row.
@@ -65,7 +65,7 @@ priv fn multiply_batches(p: Product, a: [f32], b: [f32], ta: bool, mut out: [f32
 // One lane per column, accumulating in the original k order. The four
 // rows share each pair of contiguous loads and write back only once.
 priv fn tile4x8(a: [f32], x: u64, rs: u64, ks: u64, b: [f32], y: u64,
-        k: u64, n: u64, mut out: [f32], z: u64) {
+        k: u64, bn: u64, n: u64, mut out: [f32], z: u64) {
     let zero = std.simd.f32x4.splat(0.0f32)
     let c0 = zero
     let c1 = zero
@@ -77,8 +77,8 @@ priv fn tile4x8(a: [f32], x: u64, rs: u64, ks: u64, b: [f32], y: u64,
     let c7 = zero
     for t in 0..k {
         let pos = x + t * ks
-        let lo = std.simd.f32x4.load_slice(b, y + t * n)
-        let hi = std.simd.f32x4.load_slice(b, y + t * n + 4)
+        let lo = std.simd.f32x4.load_slice(b, y + t * bn)
+        let hi = std.simd.f32x4.load_slice(b, y + t * bn + 4)
         let a0 = std.simd.f32x4.splat(a[pos])
         c0 = c0 + a0 * lo
         c1 = c1 + a0 * hi
@@ -100,4 +100,78 @@ priv fn tile4x8(a: [f32], x: u64, rs: u64, ks: u64, b: [f32], y: u64,
     std.simd.f32x4.store_slice(c5, mut out, z + 2 * n + 4)
     std.simd.f32x4.store_slice(c6, mut out, z + 3 * n)
     std.simd.f32x4.store_slice(c7, mut out, z + 3 * n + 4)
+}
+
+// Store each K by 8 panel consecutively, independent of the source layout.
+// A shared weight is packed just once for all batches.
+priv fn pack_panels(b: [f32], tb: bool, k: u64, n: u64, mut panels: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut panels, k * 8) { (index: u64, mut panel: [f32]) -> () =>
+        let j = index * 8
+        for t in 0..k {
+            if tb {
+                for lane in 0..8 { panel[t * 8 + lane] = b[(j + lane) * k + t] }
+            } else {
+                let lo = std.simd.f32x4.load_slice(b, t * n + j)
+                let hi = std.simd.f32x4.load_slice(b, t * n + j + 4)
+                std.simd.f32x4.store_slice(lo, mut panel, t * 8)
+                std.simd.f32x4.store_slice(hi, mut panel, t * 8 + 4)
+            }
+        }
+    }
+}
+
+priv fn parallel_rows(a: [f32], offset: u64, ta: bool, b: [f32], m: u64, k: u64, n: u64,
+        mut output: [f32]) needs { std.tasks.Tasks } {
+    let rs = if ta { 1u64 } else { k }
+    let ks = if ta { m } else { 1u64 }
+    let height = if m < 128 { 4u64 } else { 16u64 }
+    std.tasks.par_for_chunks_mut(mut output, height * n) { (index: u64, mut rows: [f32]) -> () =>
+        let base = offset + index * height * rs
+        let count = rows.len() / n
+        for col in 0..(n / 8) {
+            let y = col * k * 8
+            for r in 0..(count / 4) {
+                tile4x8(a, base + r * 4 * rs, rs, ks, b, y, k, 8, n, mut rows, r * 4 * n + col * 8)
+            }
+            for i in (count - count % 4)..count {
+                for t in 0..k {
+                    let av = a[base + i * rs + t * ks]
+                    for j in 0..8 { rows[i * n + col * 8 + j] += av * b[y + t * 8 + j] }
+                }
+            }
+        }
+    }
+}
+
+/// Explicit CPU pool. Small and irregular products keep the reference loop.
+pub layer Parallel: Compute needs { std.tasks.Tasks } {
+    fn exp(mut dst: [f32], src: [f32]) fails { Error } {
+        scalar_exp(mut dst, src)?
+    }
+
+    fn gemm(a: Matrix, b: Matrix, options: Gemm) -> Matrix fails { Error } {
+        if options.half {
+            return parallel_product(rounded(a)?, rounded(b)?, options.ta, options.tb)?
+        }
+        parallel_product(a, b, options.ta, options.tb)?
+    }
+}
+
+priv fn parallel_product(a: Matrix, b: Matrix, ta: bool, tb: bool)
+        -> Matrix needs { std.tasks.Tasks } fails { Error } {
+    let p = product(a, b, ta, tb)?
+    // Large shared projections use contiguous panels and independent output rows.
+    if b.dims.len() == 2 && p.m >= 16 && p.n % 8 == 0 && p.m * p.k * p.n >= 1048576 {
+        let result = product_output(p)?
+        let panels = Vec.filled(b.data.len(), 0.0f32)
+        pack_panels(b.data, tb, p.k, p.n, mut panels.view_of_mut())
+        let stride = p.m * p.n
+        for batch in 0..count(p.batch)? {
+            let offset = batch * p.m * p.k
+            parallel_rows(a.data, offset, ta, panels, p.m, p.k, p.n,
+                mut result.data.slice_mut(batch * stride, (batch + 1) * stride))
+        }
+        return move result
+    }
+    reference_product(a, b, ta, tb)?
 }

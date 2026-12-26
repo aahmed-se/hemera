@@ -41,7 +41,27 @@ pub fn adamw(mut values: [f32], grad: [f32], mut first: [f32], mut second: [f32]
     let shrink = 1.0f32 - lr * decay
     let corr1 = 1.0f32 - std.f32.pow(b1, step.to_f32())
     let corr2 = 1.0f32 - std.f32.pow(b2, step.to_f32())
-    for i in 0..values.len() {
+    let beta1 = std.simd.f32x4.splat(b1)
+    let beta2 = std.simd.f32x4.splat(b2)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let c1 = std.simd.f32x4.splat(corr1)
+    let c2 = std.simd.f32x4.splat(corr2)
+    let rate = std.simd.f32x4.splat(lr)
+    let decay_factor = std.simd.f32x4.splat(shrink)
+    let epsilon = std.simd.f32x4.splat(eps)
+    let stop = values.len() - values.len() % 4
+    for chunk in 0..(stop / 4) {
+        let offset = chunk * 4
+        let g = std.simd.f32x4.load_slice(grad, offset)
+        let m = beta1 * std.simd.f32x4.load_slice(first, offset) + (one - beta1) * g
+        let v = beta2 * std.simd.f32x4.load_slice(second, offset) + (one - beta2) * g * g
+        let w = std.simd.f32x4.load_slice(values, offset)
+        let update = rate * (m / c1) / (std.simd.f32x4.sqrt(v / c2) + epsilon)
+        std.simd.f32x4.store_slice(m, mut first, offset)
+        std.simd.f32x4.store_slice(v, mut second, offset)
+        std.simd.f32x4.store_slice(decay_factor * w - update, mut values, offset)
+    }
+    for i in stop..values.len() {
         let g = grad[i]
         first[i] = b1 * first[i] + (1.0f32 - b1) * g
         second[i] = b2 * second[i] + (1.0f32 - b2) * g * g

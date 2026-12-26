@@ -111,21 +111,31 @@ def clip_grad_norm_(parameters, max_norm: float) -> float:
     """Clip tracked gradients jointly before step(). Return their original L2 norm."""
     if not 0 <= max_norm <= 3.40282346e38:
         raise ValueError("Expected a nonnegative finite norm limit")
-    nodes = []
-    packed = array("f")
+    grads = []
     for param in dict.fromkeys(parameters):
         if not isinstance(param, Tensor) or not param.is_leaf:
             raise ValueError("Expected leaf tensors")
-        node = param._node
-        if node.grad is not None:
-            nodes.append((node, len(packed)))
-            packed.extend(node.grad)
-    if not packed:
+        if param._node.grad is not None:
+            grads.append(param._node.grad)
+    if not grads:
         return 0.0
     try:
+        if sum(map(len, grads)) >= 65536:
+            # Finish validation before mutating any gradient. No packed model copy.
+            norm = math.sqrt(math.fsum(_native.norm2(g) for g in grads))
+            factor = max_norm / (norm + 1e-6)
+            if factor < 1.0:
+                for g in grads:
+                    _native.scale_grad(g, factor)
+            return norm
+        packed = array("f")
+        for g in grads:
+            packed.extend(g)
         norm = _native.clip(packed, max_norm)
     except ValueError as error:
         raise ValueError("Cannot clip non-finite gradients") from error
-    for node, start in nodes:
-        node.grad = packed[start:start + math.prod(node.shape)]
+    start = 0
+    for g in grads:
+        g[:] = packed[start:start + len(g)]
+        start += len(g)
     return norm

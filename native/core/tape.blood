@@ -9,7 +9,8 @@ priv struct Node {
     op: Op,
     a: u64,
     b: u64,
-    axis: u64
+    axis: u64,
+    replay_start: u64 = 0
 }
 
 /// Append-only graph. A fresh tape per batch releases all intermediate
@@ -109,6 +110,7 @@ priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix 
         .Heads { kv, groups } => transform_heads(a.dims, a.data, kv, groups, b, axis == 1)?
         .WeightedRms => weighted_rms(a, b)?
         .SwiGlu => gated_product(a, b)?
+        .Residual(bits) => residual_sum(a, b, std.f32.from_bits(bits), axis)?
         .Matmul => Compute.gemm(a, b, Gemm { ta: false, tb: false, half: axis == 1 })?
         .Add | .Sub | .Mul | .Div | .Bce => binary(op, a, b)?
         .Relu | .Tanh | .Sigmoid | .Exp | .Log | .Rsqrt => unary(op, a)?
@@ -284,4 +286,8 @@ pub fn Tape.bce_with_logits(mut t: Tape, logits: Tensor, targets: Tensor) -> Ten
 
 priv fn append_leaf(mut t: Tape, move value: Matrix) -> Tensor {
     t.append(move value, Op.Leaf, 0, 0, 0)
+}
+
+priv fn append_objective(mut tape: Tape, mean: f32, logits: u64, labels: u64) -> Tensor {
+    tape.append(Matrix { dims: [], data: [mean] }, .TokenLoss, logits, labels, 0)
 }
