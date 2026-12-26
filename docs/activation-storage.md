@@ -1,6 +1,6 @@
-# Compact activation storage in Hemera 0.57
+# Compact activation storage in Hemera 0.58
 
-Use Python 3.15+ with the matching ABI 20 wheel or run `make inplace PYTHON=python3.15` in the checkout. Resident and sharded Transformer training support FP32, FP16 and BF16 block boundaries. The default is FP32. This feature operates on Hemera streams. The host-only state-space decoder uses a different tape.
+Use Python 3.15+ with the matching ABI 21 wheel or run `make inplace PYTHON=python3.15` in the checkout. Resident and sharded Transformer training support FP32, FP16 and BF16 block boundaries. The default is FP32. This feature operates on Hemera streams. The host-only state-space decoder uses a different tape.
 
 ## Train and resume
 

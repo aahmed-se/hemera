@@ -65,7 +65,8 @@ def _prepare(args) -> dict:
     tok = hm.BPETokenizer.train(
         documents(args.text, None, None), vocab_size=settings["vocab_size"], max_bytes=65536
     )
-    cfg = replace(decoder(tok.vocab_size, settings["preset"]), dropout=0.0, context_length=settings["length"])
+    cfg = replace(decoder(tok.vocab_size, settings["preset"]), dropout=0.0,
+                  context_length=settings["length"], attention=settings["attention"])
     root.mkdir(parents=True, exist_ok=True)
     tok.save(root / "tokenizer.json")
     for split, path in files.items():
@@ -237,6 +238,7 @@ _DEFAULTS = dict(
     eval_batches=8,
     precision="float32",
     activation_dtype="float32",
+    attention="auto",
 )
 
 
@@ -255,6 +257,7 @@ def main(argv=None):
     p.add_argument("--checkpoint-blocks", action="store_true", default=None)
     p.add_argument("--activation-dtype", choices=["float32", "float16", "bfloat16"],
                    help="Retain and transfer block boundaries in this dtype. Compact storage enables replay.")
+    p.add_argument("--attention", choices=("auto", "streaming", "online"))
     p.add_argument("--loss-chunk-size", type=int)
     p.add_argument("--pack", action=argparse.BooleanOptionalAction)
     p.add_argument("--preset", choices=["mini", "10m"])

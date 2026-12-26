@@ -1,6 +1,6 @@
 """Token-wise output projection and cross entropy with bounded logits storage."""
 
-from ._reverse import Op, apply, record, scale
+from ._reverse import Op, apply, join_rows, record, scale
 from .tensor import _mixed, no_grad
 
 
@@ -37,30 +37,6 @@ def chunked_loss(hidden, head, targets, limit):
     return record(result, "chunked_loss", (hidden, head, targets), (limit,))
 
 
-def _merge(parts, shape):
-    # Join adjacent gradients in a balanced tree, avoiding repeated full-size
-    # scatter buffers. The final join restores the original batch/time axes.
-    while len(parts) > 1:
-        joined = []
-        for i in range(0, len(parts) - 1, 2):
-            a, b = parts[i], parts[i + 1]
-            layout = (a.shape[0] + b.shape[0], a.shape[1])
-            joined.append(
-                apply(
-                    a._stream,
-                    Op.JOIN,
-                    shape if len(parts) == 2 else layout,
-                    (a, b),
-                    (a.shape[0],),
-                    layout=layout,
-                )
-            )
-        if len(parts) % 2:
-            joined.append(parts[-1])
-        parts = joined
-    return parts[0]
-
-
 def gradients(hidden, head, targets, gradient, limit):
     # The caller runs reverse operations untracked in FP32. Recreate one
     # logit chunk, use it for both products, then release it before the next.
@@ -84,6 +60,6 @@ def gradients(hidden, head, targets, gradient, limit):
         if not last:
             (dw if dw is not None else parts[-1]).wait()
     if parts:
-        yield hidden, _merge(parts, hidden.shape)
+        yield hidden, join_rows(parts, hidden.shape)
     if dw is not None:
         yield head, dw

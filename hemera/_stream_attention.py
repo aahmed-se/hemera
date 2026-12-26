@@ -2,6 +2,7 @@
 import math
 
 from ._kernels import Op
+from ._online_attention import OnlineAttention
 from ._reverse import apply, record
 from .devices import require_same_device
 from .dtypes import float32, int32
@@ -34,7 +35,7 @@ def _add(total, delta):
     return delta if total is None else total + delta
 
 
-def attention(q, k, v, causal):
+def attention(q, k, v, causal, implementation):
     from .streams import StreamTensor
     if any(not isinstance(x, StreamTensor) or x.ndim != 2 or x.dtype != float32 for x in (q, k, v)):
         raise ValueError("Resident attention expects three FP32 [time, features] matrices")
@@ -42,6 +43,11 @@ def attention(q, k, v, causal):
     if q.shape[1] != k.shape[1] or k.shape[0] != v.shape[0]:
         raise ValueError("Attention requires matching Q/K widths and K/V lengths")
     _shape((q.shape[0], v.shape[1]))
+    if implementation == "online":
+        plan = OnlineAttention(q._stream, q.shape[0], k.shape[0], causal)
+        with no_grad(), _mixed.set(False):
+            output, stats = plan.forward(q, k, v)
+        return record(output, "online_attention", (q, k, v), (plan, stats))
     # No full mask or score tensor survives the forward. The node retains
     # the original Q/K/V and their versions, and recomputes each probability tile.
     output = None
@@ -54,6 +60,14 @@ def attention(q, k, v, causal):
 
 def gradients(output, grad):
     q, k, v = output._node.parents
+    if output._node.op == "online_attention":
+        plan, stats = output._node.params
+        needs = (q.requires_grad, k.requires_grad, v.requires_grad)
+        grads = plan.reverse(q, k, v, output, grad, stats, needs)
+        for parent, value in zip((q, k, v), grads, strict=True):
+            if value is not None:
+                yield parent, value
+        return
     causal, = output._node.params
     dq = dk = dv = None
     for indices, query, probs in _tiles(q, k, causal):

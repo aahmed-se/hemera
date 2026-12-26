@@ -53,6 +53,32 @@ def fill(stream, shape, value):
     return apply(stream, Op.FILL, shape, params=(value,))
 
 
+def join_rows(parts, shape):
+    # Join adjacent gradients in a balanced tree, avoiding repeated full-size
+    # scatter buffers. The final join restores the original batch/time axes.
+    while len(parts) > 1:
+        joined = []
+        for i in range(0, len(parts) - 1, 2):
+            a, b = parts[i], parts[i + 1]
+            width = shape[-1]
+            left = a.numel() // width
+            layout = (left + b.numel() // width, width)
+            joined.append(
+                apply(
+                    a._stream,
+                    Op.JOIN,
+                    shape if len(parts) == 2 else layout,
+                    (a, b),
+                    (left,),
+                    layout=layout,
+                )
+            )
+        if len(parts) % 2:
+            joined.append(parts[-1])
+        parts = joined
+    return parts[0]
+
+
 def linear(a, b, alpha=1., beta=1.):
     require_same_device(a, b)
     if a.dtype != float32 or b.dtype != float32:
@@ -176,9 +202,9 @@ def _edges(y, g):
         case "decoder_block":
             yield from _replay(node, g)
         case "grouped_attention":
-            plan, = node.params
-            yield from plan.gradients(*node.parents, g)
-        case "attention":
+            plan, stats = node.params
+            yield from plan.gradients(*node.parents, y, g, stats)
+        case "attention" | "online_attention":
             from ._stream_attention import gradients
             yield from gradients(y, g)
         case "matmul":

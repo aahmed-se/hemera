@@ -47,6 +47,11 @@ class Op(IntEnum):
     JOIN = 33
     PACK16 = 34
     EXPAND16 = 35
+    ROW_PEAK = 36
+    ROW_EXP = 37
+    ROW_MUL = 38
+    RECIPROCAL = 39
+    CAUSAL_TILE = 40
 
 
 def _reference(op, rows, cols, x, p):
@@ -63,6 +68,24 @@ def _reference(op, rows, cols, x, p):
             return _leaf((rows, cols), data)
         case Op.SWIGLU | Op.SWIGLU_GATE | Op.SWIGLU_UP:
             return _leaf(x[0].shape, _native.stream_swiglu(*(t._read() for t in x)))
+        case Op.ROW_PEAK:
+            data, old = (t._read() for t in x)
+            peaks = array("f", (max(old[i], max(data[i*cols:(i+1)*cols])) for i in range(rows)))
+            return _leaf((rows, 1), peaks)
+        case Op.ROW_EXP | Op.ROW_MUL:
+            a = x[0].reshape(rows, cols)
+            y = (a - x[1]).exp() if op == Op.ROW_EXP else a * x[1]
+            return y.reshape(x[0].shape)
+        case Op.RECIPROCAL:
+            return 1.0 / x[0]
+        case Op.CAUSAL_TILE:
+            offset, period = int(p[0]), int(p[1])
+            data = (x[0] * p[2])._read()
+            blocked = array("f", [float("-inf")]) * cols
+            for i in range(rows):
+                valid = min(cols, offset + i % period + 1)
+                data[i*cols+valid:(i+1)*cols] = blocked[:cols-valid]
+            return _leaf(x[0].shape, data)
         case Op.CAUSAL:
             data = x[0]._read()[:]
             for i in range(rows):
@@ -185,6 +208,9 @@ def _body(op):
         Op.SCALE: "x[i] * p.a",
         Op.SIGMOID: "1.0 / (1.0 + exp(-x[i]))",
         Op.EXP: "exp(x[i])",
+        Op.ROW_EXP: "exp(x[i] - y[i / p.cols])",
+        Op.ROW_MUL: "x[i] * y[i / p.cols]",
+        Op.RECIPROCAL: "1.0 / x[i]",
         Op.FILL: "p.a",
         Op.EXPAND: "x[i / p.cols]",
         Op.REPEAT: "x[i % p.cols]",
@@ -200,6 +226,17 @@ def _body(op):
         """
     if op in expressions:
         return f"dst[i] = {expressions[op]};"
+    if op == Op.ROW_PEAK:
+        return """
+        var peak = y[i];
+        for (var j=0u; j<p.cols; j++) { peak = max(peak, x[i*p.cols+j]); }
+        dst[i] = peak;
+        """
+    if op == Op.CAUSAL_TILE:
+        return """
+        let last = u32(p.a) + (i / p.cols) % u32(p.b);
+        dst[i] = select(-3.40282346e38, x[i] * p.c, i % p.cols <= last);
+        """
     if op == Op.CAUSAL:
         return "dst[i] = select(-3.40282346e38, x[i], i % p.cols <= u32(p.a) + i / p.cols);"
     if op == Op.PACK16:
@@ -433,7 +470,7 @@ def _pipeline(engine, op, count):
 
 def _webgpu(engine, op, rows, cols, buffers, params, dst):
     pipeline = _pipeline(engine, op, len(buffers))
-    if op in (Op.ROW_SUM, Op.LOGSM, Op.RMS, Op.RMS_BACK, Op.NLL, Op.NLL_BACK):
+    if op in (Op.ROW_PEAK, Op.ROW_SUM, Op.LOGSM, Op.RMS, Op.RMS_BACK, Op.NLL, Op.NLL_BACK):
         count = rows
     elif op in (Op.COL_SUM, Op.SCATTER):
         count = cols

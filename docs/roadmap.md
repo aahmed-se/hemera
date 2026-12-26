@@ -1,4 +1,4 @@
-# Hemera training roadmap after v0.57
+# Hemera training roadmap after v0.58
 
 Use the 10M-parameter decoder baseline to prepare for a 100M-parameter run across devices. These are engineering milestones. A short run cannot establish model quality.
 
@@ -12,11 +12,12 @@ The [indexed training guide](indexed-resident.md) covers v0.53 schedule tuning, 
 
 [Compact activation storage](activation-storage.md) in v0.57 stores checkpoint boundaries and transfers both activations and gradient seeds in FP16 or BF16. The indexed trainer can retry overflow in FP32. This is separate from matmul autocast.
 
+[Online resident attention](online-attention.md) in v0.58 bounds both score axes during training. The benchmark compares forward values, all three input gradients and live stream storage against the query-tiled path through 4,096 tokens.
+
 ## Scaling after the baseline
 
 | Version | Deliverable | Evidence needed to close the phase |
 |---|---|---|
-| v0.58 | Memory-efficient attention on resident training streams | Compare forward values and gradients with the existing tiled path. Sweep context lengths through 4,096 tokens, report peak buffers and verify that the full attention matrix is never allocated. |
 | v0.59 | Tensor-parallel training inside a layer | Shard vocabulary, attention and feed-forward projections. Compare gradients and updates with a dense reference, including tied embeddings. Train a case where an individual unsharded weight exceeds the current tensor limit. |
 | v0.60 | Combine data parallelism with local pipeline and tensor stages | Validate two physical accelerators, then two hosts over TCP. Verify global token weighting, timeouts, worker failure and restart with a different partition. Measure Linux verbs separately on an RDMA pair. |
 | v0.61 | Reproducible 100M-parameter training demonstration | Run the same evaluation and restart checks as the 10M baseline. Report the actual hardware, data license, token budget, validation curve, cost per million tokens and single-device comparison where the model fits. |

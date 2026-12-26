@@ -56,13 +56,17 @@ def _attention_weights(q, k, is_causal, key_padding_mask=None):
 
 def scaled_dot_product_attention(query, key, value, *, is_causal=False, key_padding_mask=None,
                                  implementation="auto"):
-    """Auto-select a bounded implementation or request online, streaming or dense."""
+    """Auto-select a bounded implementation or request online, streaming or dense.
+
+    Stream inputs use FP32 matrices without a padding mask. The online mode
+    bounds both tile axes and auto retains the query-only streaming path.
+    """
     from ..streams import StreamTensor
     if any(isinstance(x, StreamTensor) for x in (query, key, value)):
         from .._stream_attention import attention
-        if implementation not in ("auto", "streaming") or key_padding_mask is not None:
-            raise ValueError("Streams support auto or streaming attention without a padding mask")
-        return attention(query, key, value, is_causal)
+        if implementation not in ("auto", "streaming", "online") or key_padding_mask is not None:
+            raise ValueError("Streams support auto, streaming or online attention without a padding mask")
+        return attention(query, key, value, is_causal, implementation)
     if min(query.ndim, key.ndim, value.ndim) < 2:
         raise ValueError("Expected query, key and value sequences")
     if query.shape[-1] != key.shape[-1] or key.shape[-2] != value.shape[-2]:

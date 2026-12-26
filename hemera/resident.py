@@ -21,6 +21,8 @@ class ResidentLM:
     to recompute each block in backward, or omit it to inherit the source setting.
     A compact activation_dtype enables checkpointing and stores the residual
     stream between blocks in that format. All adjoints accumulate in FP32.
+    DecoderConfig(attention="online") tiles both axes and saves two FP32
+    statistics per query row. The default tiles only the query axis.
     """
 
     def __init__(
@@ -49,16 +51,14 @@ class ResidentLM:
         if isinstance(model, AdapterLM):
             from ._resident_adapter import snapshot
 
-            if cfg.attention == "online":
-                raise ValueError("Resident adapters require tiled attention")
             self._frozen, self._packed = snapshot(model, self._owner)
             self._spec = model._spec
             self._weights = {
                 name: self._owner(name).parameter(p.detach()) for name, p in model.named_parameters()
             }
             return
-        if cfg.moe is not None or cfg.dropout or cfg.attention == "online":
-            raise ValueError("Resident training requires a dense decoder with dropout=0 and tiled attention")
+        if cfg.moe is not None or cfg.dropout:
+            raise ValueError("Resident training requires a dense decoder with dropout=0")
         params = model._stock_parameters()
         head = model.head
         if (

@@ -1,6 +1,6 @@
-# Hemera 0.57 · Training profiles and Linux RDMA
+# Hemera 0.58 · Training profiles and Linux RDMA
 
-Use Python 3.15+ and the 0.57 development build. In a checkout, run `make inplace` first. The default launcher uses local socket pairs. TCP and RDMA are explicit choices for separately launched processes. All three paths keep FP32 gradient exchange in host memory. No CUDA, NCCL, new C/C++ source or mandatory Python network dependency is needed.
+Use Python 3.15+ and the 0.58 development build. In a checkout, run `make inplace` first. The default launcher uses local socket pairs. TCP and RDMA are explicit choices for separately launched processes. All three paths keep FP32 gradient exchange in host memory. No CUDA, NCCL, new C/C++ source or mandatory Python network dependency is needed.
 
 ## Profile a local run
 

@@ -1,4 +1,4 @@
-# Sharded training in Hemera 0.57
+# Sharded training in Hemera 0.58
 
 Split a dense decoder or a LoRA or QLoRA model across local devices. Each stage owns a consecutive group of decoder blocks. Its trainable weights, gradients and optimizer slots live on the same stream. Each weight has a single owner. This can help when an entire model no longer fits on one GPU.
 
@@ -91,4 +91,4 @@ One Apple M1 Pro, six layers, width 64, hidden width 160, four query heads, two 
 
 The CPU–WebGPU split reduced the largest stage's persistent training payload by 47.0% versus one stream. The mixed run and single WebGPU run both ended at 5.013148 loss on the same validation batch. The mixed configuration tested one physical GPU and the CPU. Two-GPU throughput and scaling remain unverified.
 
-Sharding applies to whole layers, with 2 to 64 ranks and at least one block per rank. Individual tensors still have a 16,777,216-element limit. Large embeddings or a single oversized block may still exceed a device's memory. Use chunked loss for large logits. Sparse experts, online attention, active dropout and multi-host execution are outside this path.
+Sharding applies to whole layers, with 2 to 64 ranks and at least one block per rank. Individual tensors still have a 16,777,216-element limit. Large embeddings or a single oversized block may still exceed a device's memory. Use chunked loss for large logits. Sparse experts, active dropout and multi-host execution are outside this path.

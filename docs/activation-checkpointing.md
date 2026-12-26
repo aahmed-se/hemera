@@ -1,6 +1,6 @@
-# Activation checkpointing and chunked loss in Hemera 0.57
+# Activation checkpointing and chunked loss in Hemera 0.58
 
-Resident training can trade compute time for lower memory use on CPU, WebGPU and native Metal. Both controls are optional and work with dense decoders, LoRA and QLoRA. Use Python 3.15+ and Blood ABI 20. Install the matching development wheel, or run `make inplace` from the checkout. WebGPU requires `wgpu>=0.33,<0.34` and a compatible driver.
+Resident training can trade compute time for lower memory use on CPU, WebGPU and native Metal. Both controls are optional and work with dense decoders, LoRA and QLoRA. Use Python 3.15+ and Blood ABI 21. Install the matching development wheel, or run `make inplace` from the checkout. WebGPU requires `wgpu>=0.33,<0.34` and a compatible driver.
 
 ## Choosing a setting
 
@@ -83,4 +83,4 @@ In a separate WebGPU run, four sequences of 128 tokens with a 32,769-entry vocab
 - `stream.stats.pooled_bytes` covers reusable buffers held separately. Neither live counter measures process RSS or physical GPU memory. Driver allocations, native scratch, cached buffers and other host objects can increase actual memory use.
 - Open `runs/tune-profile/report.html` for retained forward bytes, peak live bytes, logical transfers and replay spans. Profiling adds synchronization around forward and after each update. Use the unprofiled benchmark for timing.
 
-The model, optimizer, hidden states, per-block scratch and dense vocabulary weights still need to fit. The 16,777,216-element limit applies to each tensor. These controls also work with [layer-wise sharding](sharded-training.md). Both paths require disabled dropout, tiled attention and no mixture of experts.
+The model, optimizer, hidden states, per-block scratch and dense vocabulary weights still need to fit. The 16,777,216-element limit applies to each tensor. These controls also work with [layer-wise sharding](sharded-training.md). Both paths support [online attention](online-attention.md) with dropout disabled and no mixture of experts.

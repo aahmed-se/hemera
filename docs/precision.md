@@ -1,8 +1,8 @@
-# Mixed precision and online attention in Hemera 0.57
+# Mixed precision and online attention in Hemera 0.58
 
 Start with FP32 for the fastest training on the tested reference CPU. Choose BF16 or FP16 to test the effect of lower precision on matrix inputs. Choose online attention to bound score memory as the sequence grows. These settings are independent.
 
-Use Python 3.15+ and the matching 0.57 development wheel. From a source checkout, run `make inplace` to rebuild native ABI 20 before using the examples.
+Use Python 3.15+ and the matching 0.58 development wheel. From a source checkout, run `make inplace` to rebuild native ABI 21 before using the examples.
 
 ## Train and resume
 
@@ -75,7 +75,7 @@ Set `DecoderConfig(attention=...)` or use `--attention` when creating a run.
 
 Online attention supports causal and rectangular inputs, grouped heads, broadcast batches and key padding masks. A true mask entry excludes a key. Fully masked rows return zeros. Nonfinite operands or excessive feature widths can trigger a fallback. The amount of computation still grows quadratically for full attention. The two FP32 score tiles use at most 16 KiB on the online path. Inputs, outputs, adjoints and projection buffers need additional memory. The usual 16,777,216-element limit applies to each tensor.
 
-On a resident stream, use `auto` or `streaming` with rank-two FP32 matrices and no padding mask. Resident attention splits only the query axis into at most 32 rows per tile. It generates the causal mask on device and replays each tile during backward. The score workspace therefore grows with key length. Stream autocast rounds matrix inputs while keeping differentiable storage and updates in FP32. Dynamic loss scaling is a host trainer feature.
+On a resident stream use rank-two FP32 matrices without a padding mask. The `auto` and `streaming` paths split queries. [Online resident attention](online-attention.md) splits both axes and keeps two FP32 values per query for reverse mode. Stream autocast rounds matrix inputs while keeping differentiable storage and updates in FP32. Dynamic loss scaling is a host trainer feature.
 
 ```sh
 python3.15 -m mini_gpt.resident --device cpu --precision bfloat16 --length 64 --steps 12

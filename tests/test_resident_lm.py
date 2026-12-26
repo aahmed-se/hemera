@@ -112,9 +112,8 @@ class DecoderTests(unittest.TestCase):
 
     def test_invalid_shapes_and_unsupported_models(self):
         with hm.Stream("cpu") as stream, hm.Stream("cpu") as other:
-            for model in (decoder(dropout=0.1), decoder(attention="online")):
-                with self.assertRaises(ValueError):
-                    hm.ResidentLM(model, stream)
+            with self.assertRaises(ValueError):
+                hm.ResidentLM(decoder(dropout=0.1), stream)
             with self.assertRaises(ValueError):
                 hm.ResidentLM(decoder(), stream, tile_rows=0)
             net = hm.ResidentLM(decoder(), stream)

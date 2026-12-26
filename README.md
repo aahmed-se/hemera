@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Hemera 0.57 adds [compact activation storage](docs/activation-storage.md) for resident training. Use `--activation-dtype float16` or `--activation-dtype bfloat16` to halve the payload of each retained block boundary and both directions of stage traffic. FP32 remains the default.
+Hemera 0.58 adds [online attention for resident training](docs/online-attention.md) on CPU, Metal and WebGPU. Set `--attention online` to bound score tiles along both axes. Run `python3.15 -m mini_gpt.benchmark_attention` to compare peak live buffers, time and gradients through 4,096 tokens. The default keeps the existing query-only tiling.
+
+Hemera 0.57 introduced [compact activation storage](docs/activation-storage.md) for resident training. Use `--activation-dtype float16` or `--activation-dtype bfloat16` to halve the payload of each retained block boundary and both directions of stage traffic. FP32 remains the default.
 
 Hemera 0.56 introduced [state-space and hybrid decoders](docs/state-space.md). Train a gated selective mixer on the Blood CPU tape, carry gradients through chunks, and generate from a fixed-size recurrent state or a combination of recurrence and cached attention. Try `python3.15 -m mini_gpt.train_hybrid --steps 20`.
 
@@ -24,7 +26,7 @@ Hemera 0.48 introduced [resident Mini-GPT training](docs/resident-training.md) o
 
 Hemera 0.47 introduced [speculative decoding](docs/speculative.md) for single requests. Try prompt lookup on repetitive text or a smaller model with the same token IDs. The target checks several predictions in one pass. Use the paired benchmark to check speed and exact output IDs on your own prompts.
 
-Hemera runs GGUF and SafeTensors text decoders on CPU, WebGPU and native Metal. [Plan model memory](docs/inference-memory.md) before loading a checkpoint. You can place leading layers and their KV pages on CPU, compress KV on CPU and WebGPU, or limit each query to a rolling window. FP32 KV and full causal attention remain the defaults. Use Python 3.15+ and Blood ABI 20. No CUDA runtime is required.
+Hemera runs GGUF and SafeTensors text decoders on CPU, WebGPU and native Metal. [Plan model memory](docs/inference-memory.md) before loading a checkpoint. You can place leading layers and their KV pages on CPU, compress KV on CPU and WebGPU, or limit each query to a rolling window. FP32 KV and full causal attention remain the defaults. Use Python 3.15+ and Blood ABI 21. No CUDA runtime is required.
 
 ```sh
 make inplace

@@ -1,4 +1,4 @@
-# Indexed resident training in Hemera 0.57
+# Indexed resident training in Hemera 0.58
 
 Use Python 3.15+ with the development wheel or run `make inplace` in the repository. The starter includes the train and validation splits. The examples run offline with the Blood CPU engine.
 

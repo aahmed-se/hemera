@@ -30,6 +30,8 @@ def _source(args, cfg):
     base = read_base(args.base or DEMO)
     if args.adapter == "float32" and (isinstance(base, hm.nn.QuantizedLM) or args.block_size is not None):
         raise ValueError("FP32 LoRA requires a dense base without a block size")
+    if args.attention is not None and args.attention != base.config.attention:
+        raise ValueError("Adapter mode inherits attention from its base checkpoint")
     hm.manual_seed(args.seed)
     return hm.nn.AdapterLM(
         base,
@@ -164,6 +166,7 @@ def train(args):
         layers=args.layers,
         context_length=args.length,
         dropout=0.0,
+        attention=args.attention or "auto",
     )
     if args.plan_only:
         source = _source(args, cfg) if args.adapter else cfg
@@ -424,6 +427,7 @@ def main(argv=None):
         "--checkpoint-blocks", action="store_true", default=None, help="Recompute decoder blocks during backward"
     )
     p.add_argument("--loss-chunk-size", type=int, help="Project at most this many tokens per loss chunk")
+    p.add_argument("--attention", choices=("auto", "streaming", "online"))
     p.add_argument("--tile-rows", type=int, default=32)
     p.add_argument("--webgpu-batch-size", type=int, default=16, help="Maximum compute passes per submission")
     p.add_argument("--seed", type=int, default=7)

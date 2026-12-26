@@ -18,6 +18,8 @@ def tune(args):
         root = args.indexed_run
         plan = read(root / "plan.json")
         cfg = hm.nn.DecoderConfig(**plan["config"])
+        if args.attention is not None and args.attention != cfg.attention:
+            raise ValueError("Attention differs from the indexed plan")
         settings = plan["settings"]
         if settings["precision"] != "float32":
             raise ValueError("The tuner currently measures FP32")
@@ -53,6 +55,7 @@ def tune(args):
             kv_heads=2,
             hidden=args.hidden,
             context_length=args.length,
+            attention=args.attention or "auto",
         )
 
         def sample(path, count):
@@ -89,6 +92,7 @@ def main(argv=None):
     p.add_argument("--live-budget-bytes", type=int)
     p.add_argument("--checkpoint-blocks", action="store_true", default=None)
     p.add_argument("--activation-dtype", choices=("float32", "float16", "bfloat16"))
+    p.add_argument("--attention", choices=("auto", "streaming", "online"))
     p.add_argument("--loss-chunk-size", type=int)
     for name, default in (
         ("repeats", 5),

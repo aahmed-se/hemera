@@ -46,8 +46,8 @@ def plan_shards(
         raise TypeError("Expected a DecoderConfig, CausalLM or AdapterLM")
     cfg = model if isinstance(model, nn.DecoderConfig) else model.config
     adapter = isinstance(model, nn.AdapterLM)
-    if cfg.moe is not None or cfg.attention == "online" or (cfg.dropout and not adapter):
-        raise ValueError("Expected a dense resident decoder with tiled attention and dropout disabled")
+    if cfg.moe is not None or (cfg.dropout and not adapter):
+        raise ValueError("Expected a dense resident decoder with dropout disabled")
     if type(ranks) is not int or not 2 <= ranks <= min(cfg.layers, 64):
         raise ValueError("Expected 2 to 64 ranks with at least one decoder block per rank")
     if optimizer not in ("adamw", "muon") or (adapter and optimizer == "muon"):

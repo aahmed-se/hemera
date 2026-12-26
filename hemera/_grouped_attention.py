@@ -2,15 +2,10 @@
 
 from math import sqrt
 from ._kernels import Op
+from ._online_attention import OnlineAttention, gather_panel
 from ._reverse import apply, fill, record
 from .dtypes import int32
 from .tensor import _LIMIT, _mixed, _shape, no_grad, tensor
-
-
-def _map(x, indices, shape, width):
-    """Gather feature rows, keeping the underlying stream allocation private."""
-    rows = x.numel() // width
-    return apply(x._stream, Op.GATHER, shape, (x, indices), (rows,), layout=(indices.numel(), width))
 
 
 def _sum(total, term):
@@ -36,9 +31,6 @@ class GroupedAttention:
         self.keys = _shape((batch * kv, time, d))
         self.output = (batch, time, h * d)
         self.kv_output = (batch, time, kv * d)
-        limit = min(tile_rows, time, _LIMIT // (batch * h * time))
-        if limit < 1:
-            raise ValueError("One attention row exceeds the tensor capacity")
 
         def ids(values):
             return stream.tokens(tensor(list(values), dtype=int32))
@@ -55,7 +47,14 @@ class GroupedAttention:
 
         self.pack_q, self.merge_q = permutations(h)
         self.pack_k, self.merge_k = (self.pack_q, self.merge_q) if h == kv else permutations(kv)
+        self.online = None
         self.tiles = []
+        if config.attention == "online":
+            self.online = OnlineAttention(stream, time, time, True, tile_rows, batch * h, batch * kv)
+            return
+        limit = min(tile_rows, time, _LIMIT // (batch * h * time))
+        if limit < 1:
+            raise ValueError("One attention row exceeds the tensor capacity")
         for start in range(0, time, limit):
             size = min(time - start, limit)
             indices = None
@@ -68,15 +67,15 @@ class GroupedAttention:
 
     def _pack(self, q, k, v):
         return (
-            self._rotate(_map(q, self.pack_q, self.queries, self.width), 1),
-            self._rotate(_map(k, self.pack_k, self.keys, self.width), 1),
-            _map(v, self.pack_k, self.keys, self.width),
+            self._rotate(gather_panel(q, self.pack_q, self.queries, self.width), 1),
+            self._rotate(gather_panel(k, self.pack_k, self.keys, self.width), 1),
+            gather_panel(v, self.pack_k, self.keys, self.width),
         )
 
     def _slice(self, x, indices, size):
         if indices is None:
             return x
-        return _map(x, indices, (x.shape[0], x.shape[1] // self.time * size, self.width), self.width)
+        return gather_panel(x, indices, (x.shape[0], x.shape[1] // self.time * size, self.width), self.width)
 
     def _place(self, x, indices):
         if indices is None:
@@ -105,19 +104,36 @@ class GroupedAttention:
             yield query, (scores + mask).softmax(), indices, size
 
     def __call__(self, query, key, value):
-        out = None
+        out = stats = None
         with no_grad(), _mixed.set(False):
             q, k, v = self._pack(query, key, value)
-            for _, probs, indices, _ in self._tiles(q, k):
-                out = _sum(out, self._place(probs @ v, indices))
-            merged = _map(out, self.merge_q, self.output, self.width)
-        return record(merged, "grouped_attention", (query, key, value), (self,))
+            if self.online is not None:
+                out, stats = self.online.forward(q, k, v)
+            else:
+                for _, probs, indices, _ in self._tiles(q, k):
+                    out = _sum(out, self._place(probs @ v, indices))
+            merged = gather_panel(out, self.merge_q, self.output, self.width)
+        return record(merged, "grouped_attention", (query, key, value), (self, stats))
 
-    def gradients(self, query, key, value, grad):
-        # Replay one tile at a time. The tape retains the original projections
-        # and the plan, never a sequence-length squared probability tensor.
+    def gradients(self, query, key, value, output, grad, stats):
+        # Repack the original projections and replay one probability tile
+        # at a time. Online row statistics belong to this particular forward.
         q, k, v = self._pack(query, key, value)
-        g = _map(grad, self.pack_q, self.queries, self.width)
+        g = gather_panel(grad, self.pack_q, self.queries, self.width)
+        if self.online is not None:
+            saved = gather_panel(output, self.pack_q, self.queries, self.width)
+            needs = (query.requires_grad, key.requires_grad, value.requires_grad)
+            dq, dk, dv = self.online.reverse(q, k, v, saved, g, stats, needs)
+        else:
+            dq, dk, dv = self._tiled_gradients(q, k, v, g, query, key, value)
+        if dq is not None:
+            yield query, gather_panel(self._rotate(dq, -1), self.merge_q, self.output, self.width)
+        if dk is not None:
+            yield key, gather_panel(self._rotate(dk, -1), self.merge_k, self.kv_output, self.width)
+        if dv is not None:
+            yield value, gather_panel(dv, self.merge_k, self.kv_output, self.width)
+
+    def _tiled_gradients(self, q, k, v, g, query, key, value):
         dq = dk = dv = None
         for qt, probs, indices, size in self._tiles(q, k):
             gt = self._slice(g, indices, size)
@@ -133,9 +149,4 @@ class GroupedAttention:
                 dq = _sum(dq, self._place(ds @ k, indices))
             if key.requires_grad:
                 dk = _sum(dk, ds.matmul(qt, transpose_left=True))
-        if dq is not None:
-            yield query, _map(self._rotate(dq, -1), self.merge_q, self.output, self.width)
-        if dk is not None:
-            yield key, _map(self._rotate(dk, -1), self.merge_k, self.kv_output, self.width)
-        if dv is not None:
-            yield value, _map(dv, self.merge_k, self.kv_output, self.width)
+        return dq, dk, dv

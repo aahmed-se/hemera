@@ -222,6 +222,28 @@ priv fn graph_expr(g: Object, op: i32, x: [Object], p: [f32], shape: Object)
             let total = MetalGraphSys.sum(g, MetalGraphSys.exp(g, centered, none), 1, none)
             return MetalGraphSys.sub(g, centered, MetalGraphSys.log(g, total, none), none)
         }
+        if op == 36 {
+            let peak = MetalGraphSys.maximum(g, x[0], 1, none)
+            return MetalGraphSys.larger(g, peak, x[1], none)
+        }
+        if op == 37 { return MetalGraphSys.exp(g, MetalGraphSys.sub(g, x[0], x[1], none), none) }
+        if op == 38 { return MetalGraphSys.mul(g, x[0], x[1], none) }
+        if op == 39 {
+            let one = MetalGraphSys.scalar(g, 1.0f64, 0x10000020)
+            return MetalGraphSys.div(g, one, x[0], none)
+        }
+        if op == 40 {
+            // Query positions restart for every packed head and batch.
+            let dtype = 0x10000020u32
+            let i = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 0, shape, none), dtype, none)
+            let j = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 1, shape, none), dtype, none)
+            let local = MetalGraphSys.modulo(g, i, constants[1], none)
+            let last = MetalGraphSys.add(g, local, constants[0], none)
+            let valid = MetalGraphSys.ge(g, last, j, none)
+            let scaled = MetalGraphSys.mul(g, x[0], constants[2], none)
+            let blocked = MetalGraphSys.scalar(g, -3.40282346e38f64, dtype)
+            return MetalGraphSys.select_value(g, valid, scaled, blocked, none)
+        }
         if op == 7 { return MetalGraphSys.sum(g, x[0], 1, none) }
         if op == 8 { return MetalGraphSys.fill(g, p[0].to_f64(), shape, 0x10000020) }
         if op == 9 || op == 11 { return MetalGraphSys.expand(g, x[0], shape, none) }
@@ -263,13 +285,13 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
     let _ = count([rows, cols])?
     let (inputs, params) = match op {
         1 => (2u64, 2u64),
-        2 | 18 | 24 | 26 => (2u64, 0u64),
+        2 | 18 | 24 | 26 | 36 | 37 | 38 => (2u64, 0u64),
         14 | 16 | 17 => (2u64, 1u64),
         3 | 13 | 22 | 23 | 34 | 35 => (1u64, 1u64),
-        4 | 5 | 6 | 7 | 9 | 11 | 12 => (1u64, 0u64),
+        4 | 5 | 6 | 7 | 9 | 11 | 12 | 39 => (1u64, 0u64),
         8 => (0u64, 1u64),
         10 => (3u64, 4u64),
-        15 => (1u64, 3u64),
+        15 | 40 => (1u64, 3u64),
         27 => (2u64, 2u64),
         28 => (5u64, 6u64),
         19 | 25 => (3u64, 0u64),
@@ -281,8 +303,10 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
     }
     if handles.len() != inputs || p.len() != params { fail Error.Shape }
     for v in p { if !v.is_finite() { fail Error.InvalidOptimizer } }
-    if op == 22 && (p[0] < 0.0f32 || p[0] > MAX_ITEMS.to_f32() ||
+    if (op == 22 || op == 40) && (p[0] < 0.0f32 || p[0] > MAX_ITEMS.to_f32() ||
             std.f32.floor(p[0]) != p[0]) { fail Error.Shape }
+    if op == 40 && (p[1] < 1.0f32 || p[1] > rows.to_f32() || std.f32.floor(p[1]) != p[1] ||
+            rows % p[1].to_u64() != 0 || p[2] <= 0.0f32) { fail Error.Shape }
     if (op == 23 || op == 34 || op == 35) && p[0] != 0.0f32 && p[0] != 1.0f32 { fail Error.Shape }
     if op == 20 && (p[0] <= 0.0f32 || p[1] < 1.0f32 || p[1] > 100.0f32 ||
             std.f32.floor(p[1]) != p[1]) { fail Error.InvalidOptimizer }
@@ -368,7 +392,7 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         let feeds = MetalGraphSys.dictionary(MetalGraphSys.dictionary_class())
         let outputs = MetalGraphSys.dictionary(MetalGraphSys.dictionary_class())
         let a = if op == 12 { 1u64 } else if op == 17 { vocab } else { rows }
-        let b = if op == 7 || op == 18 { 1u64 } else { cols }
+        let b = if op == 7 || op == 18 || op == 36 { 1u64 } else { cols }
         let out_shape = graph_shape(a, b)?
         let x: Vec<Object> = []
         for i in 0..handles.len() {
@@ -376,6 +400,7 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
             let ids = op == 32 || (op >= 16 && op <= 19 && i == 1) || (op == 28 && i >= 3)
             let r = if op == 11 { 1u64 } else if op == 16 && i == 0 { vocab } else { rows }
             let c = if op == 9 || ids || (op == 19 && i == 2) || (op == 27 && i == 1) { 1u64 } else { cols }
+            if op >= 36 && op <= 38 && i == 1 { c = 1 }
             if op == 31 || op == 32 { r = p[0].to_u64() }
             if op == 33 { r = if i == 0 { p[0].to_u64() } else { rows - p[0].to_u64() } }
             if op == 28 {

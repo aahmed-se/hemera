@@ -1,5 +1,6 @@
 namespace hemera
 
+// ABI 21 adds online attention row operations and the repeated causal tile mask.
 // ABI 20 adds retained 16-bit graph buffers and raw Metal boundary transfers.
 // ABI 19 adds selective scan, time concatenation, softplus and position offsets.
 // ABI 18 adds FP32 and INT32 row slices and FP32 row joins for chunked loss.
@@ -256,7 +257,7 @@ priv fn evaluate_plan(program: [u64], weights: [u64], data: [f32], seed: [f32], 
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 20 }
+pub fn abi_version() -> i32 { 21 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }

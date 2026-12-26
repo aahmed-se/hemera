@@ -1,4 +1,4 @@
-# Hemera 0.57 · Local expert parallelism
+# Hemera 0.58 · Local expert parallelism
 
 A single Blood CPU tape routes each token to its top-k experts. Each routed expert has one worker and one local device stream. During training, the stream computes the expert output, input gradient and all three weight gradients. The host keeps the original FP32 parameters, optimizer, attention, shared experts, gate probabilities and auxiliary losses.
 
@@ -8,7 +8,7 @@ Enable [kernel fusion](compiler.md) with `--compile` to reduce expert stream sub
 
 ## Try it
 
-Use Python 3.15 or newer with the matching wheel. In a source checkout, rebuild the Blood library with `make inplace` for ABI 20. The portable example uses two CPU streams and the bundled text.
+Use Python 3.15 or newer with the matching wheel. In a source checkout, rebuild the Blood library with `make inplace` for ABI 21. The portable example uses two CPU streams and the bundled text.
 
 ```sh
 python3.15 -m mini_gpt.pretrain --preset moe --expert-devices cpu cpu --pack --steps 6 --out runs/experts --profile profiles/experts --profile-warmup 1 --profile-steps 3
