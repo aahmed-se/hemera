@@ -3,6 +3,8 @@ from array import array
 from functools import lru_cache
 from typing import Any
 
+from ._gpu_pages import Projection
+from ._web_gguf import packed_step
 from .tensor import _shape
 from .webgpu import GPUTensor
 
@@ -14,8 +16,8 @@ def _pipeline(engine, source):
     return dev.create_compute_pipeline(layout="auto", compute={"module": module, "entry_point": "main"})
 
 
-def _attention(cfg, half):
-    """A workgroup shares a KV head across 32 query rows and streams online softmax."""
+def _attention(cfg, half, decode=False):
+    """Use lanes for history columns on short batches or query rows on prefill."""
     d = cfg.width
     dim = d // cfg.heads
     kv = dim * cfg.kv_heads
@@ -24,6 +26,57 @@ def _attention(cfg, half):
         if half:
             return f"unpack2x16float({pool}[p/2u])[p%2u]"
         return f"bitcast<f32>({pool}[p])"
+    if decode:
+        # One workgroup per query head. Score 32 positions in parallel,
+        # then stream their values in order. Only one score tile is live.
+        shared = """
+        var<workgroup> scoreTile: array<f32,32>;
+        var<workgroup> addresses: array<u32,32>;
+        """
+        return shared, f"""
+        if (tile>=dims.x*{cfg.heads}u) {{ return; }}
+        let h=(tile%{cfg.heads}u)/{group}u;
+        let row=tile/{cfg.heads}u;
+        let base=tile*{dim}u;
+        let n=dims.x; let old=dims.y;
+        let first=4u+3u*n+dims.z;
+        let words=(old+n+31u)/32u;
+        var acc:array<f32,{(dim+31)//32}>;
+        var peak=-3.4028234e38f;
+        var total=0.0f;
+        for (var word=0u; word<words; word++) {{
+            let col=word*32u+lane;
+            let mask=m[first+old+row*words+word];
+            var addr=dims.w;
+            if ((mask & (1u<<lane))!=0u) {{
+                if (col<old) {{ addr=m[first+col]; }}
+                else {{ addr=m[4u+2u*n+col-old]%dims.w; }}
+                var dotp=0.0f;
+                for (var j=0u; j<{dim}u; j++) {{
+                    let p=addr*{kv}u+h*{dim}u+j;
+                    dotp+=q[base+j]*{load('keys')};
+                }}
+                scoreTile[lane]=dotp*{dim**-0.5};
+            }}
+            addresses[lane]=addr;
+            workgroupBarrier();
+            for (var c=0u; c<32u; c++) {{
+                if (addresses[c]==dims.w) {{ continue; }}
+                let score=scoreTile[c];
+                let next=max(peak,score);
+                let a=exp(peak-next);
+                let b=exp(score-next);
+                total=total*a+b;
+                peak=next;
+                for (var j=lane; j<{dim}u; j+=32u) {{
+                    let p=addresses[c]*{kv}u+h*{dim}u+j;
+                    acc[j/32u]=acc[j/32u]*a+b*{load('vals')};
+                }}
+            }}
+            workgroupBarrier();
+        }}
+        for (var j=lane; j<{dim}u; j+=32u) {{ y[base+j]=acc[j/32u]/total; }}
+        """
     shared = f"var<workgroup> key: array<f32,{dim}>; var<workgroup> val: array<f32,{dim}>;"
     body = f"""
     let h = tile % {cfg.kv_heads}u;
@@ -81,6 +134,8 @@ class WebPlan:
         cfg = net.config
         d, kv, hidden, vocab = cfg.width, net.kv, cfg.hidden, cfg.vocab_size
         dim = d // cfg.heads
+        width = getattr(net, "model_width", d)
+        eps = getattr(net, "eps", 1e-6)
         usage = self.engine.usage
         dev = self.engine.device
 
@@ -93,7 +148,7 @@ class WebPlan:
         def op(count, body, *, shared="", final=False, **bindings):
             source = shared
             for i, (name, _) in enumerate(bindings.items()):
-                access = "read_write" if name in ("y", "dst") else "read"
+                access = "read_write" if name in ("y", "dst", "residual") else "read"
                 kind = "u32" if name in ("m", "codes", "keys", "vals", "dst") else "f32"
                 source += f"\n@group(0) @binding({i}) var<storage,{access}> {name}:array<{kind}>;"
             # Bind the first four header words as a uniform view so the same
@@ -116,13 +171,13 @@ class WebPlan:
             entries.append({"binding": len(bindings), "resource": {"buffer": self.header, "size": 16}})
             group = dev.create_bind_group(layout=pipe.get_bind_group_layout(0), entries=entries)
             tiles = (count+size-1)//size
-            width = min(tiles, self.engine.limit)
-            height = (tiles+width-1)//width
+            grid_width = min(tiles, self.engine.limit)
+            height = (tiles+grid_width-1)//grid_width
             if height > self.engine.limit:
                 raise ValueError("Decoder exceeds WebGPU dispatch limits")
-            self.steps.append((pipe, group, width, height))
+            self.steps.append((pipe, group, grid_width, height))
 
-        q = attn = k = v = gate = up = ff = x = table = None
+        q = attn = k = v = gate = up = ff = x = None
         attention = stage is None or not stage.ffn
         header_size = 4 + 3*n + batch + old + n*((old+n+31)//32) if attention else 4
         m = self.header = buf(header_size,usage.UNIFORM)
@@ -132,33 +187,61 @@ class WebPlan:
             k, v = buf(n*kv), buf(n*kv)
         if stage is None or stage.ffn:
             gate, up, ff = (buf(n*hidden) for _ in range(3))
+        chunks = ()
         if stage is None:
-            x, normed, tmp = (buf(n*d) for _ in range(3))
-            table = net.embedding._live()
-            op(n*d, f"y[i]=w[m[4u+i/{d}u]*{d}u+i%{d}u];", m=m, w=table, y=x)
+            x, normed, tmp = (buf(n*width) for _ in range(3))
+            chunks = getattr(net, "vocab", ((0, vocab, net.embedding, net.embedding),))
+            for start, stop, embedding, _ in chunks:
+                if isinstance(embedding, Projection):
+                    self.steps.append(packed_step(
+                        self.engine, embedding, n, m, x, True, start_row=start, vocab=vocab
+                    ))
+                else:
+                    op(n*width, f"""
+                        let token = m[4u+i/{width}u];
+                        if (token>={start}u && token<{stop}u) {{
+                            y[i]=w[(token-{start}u)*{width}u+i%{width}u];
+                        }}
+                    """, m=m, w=embedding._live(), y=x)
         else:
-            normed = self.source = buf(n*net.model_width)
-            tmp = buf(n*net.model_width)
+            normed = self.source = buf(n*width)
+            tmp = buf(n*width)
 
-        def norm(weight, final=False):
-            source = "m[4u+3u*m[0]+i]" if final else "i"
-            op(batch if final else n, f"""
-                let offset = {source}*{d}u;
+        def norm(weight, *, add=True, final=False):
+            # A lane owns the same columns in both loops. Fuse the residual
+            # update into the RMS reduction without a second dispatch.
+            source = "m[4u+3u*m[0]+tile]" if final else "tile"
+            update = "residual[offset+j] += delta[offset+j];" if add else ""
+            op((batch if final else n)*32, f"""
+                if (tile >= {"dims.z" if final else "dims.x"}) {{ return; }}
+                let offset = {source}*{width}u;
                 var s = 0.0f;
-                for (var j=0u; j<{d}u; j++) {{ s += a[offset+j]*a[offset+j]; }}
-                let scale = inverseSqrt(s/{d}.0+1e-6f);
-                for (var j=0u; j<{d}u; j++) {{ y[i*{d}u+j]=a[offset+j]*scale*w[j]; }}
-                """, final=final, a=x, w=weight._live(), y=normed, **({"m":m} if final else {}))
+                for (var j=lane; j<{width}u; j+=32u) {{
+                    {update}
+                    let v=residual[offset+j];
+                    s += v*v;
+                }}
+                sums[lane]=s;
+                for (var step=16u; step>0u; step=step/2u) {{
+                    workgroupBarrier();
+                    if (lane<step) {{ sums[lane]+=sums[lane+step]; }}
+                }}
+                workgroupBarrier();
+                let scale = inverseSqrt(sums[0]/{width}.0+{eps}f);
+                for (var j=lane; j<{width}u; j+=32u) {{
+                    y[tile*{width}u+j]=residual[offset+j]*scale*w[j];
+                }}
+                """, shared="var<workgroup> sums:array<f32,32>;", residual=x, w=weight._live(), y=normed,
+                **({"delta":tmp} if add else {}), **({"m":m} if final else {}))
 
         def linear(src, proj, dest):
-            if proj and proj.kind >= 100:
-                from ._web_gguf import packed_step
+            if proj.kind >= 100:
                 self.steps.append(packed_step(self.engine, proj, n, src, dest))
                 return
-            rows, cols = (proj.rows, proj.cols) if proj else (vocab, d)
-            bindings: dict[str,Any] = {"w": proj.weight._live() if proj else table}
+            rows, cols = proj.rows, proj.cols
+            bindings: dict[str,Any] = {"w": proj.weight._live()}
             value = "let weight = w[p];"
-            if proj and proj.kind:
+            if proj.kind:
                 bits = 8 if proj.kind == 1 else 4
                 per = 32//bits
                 z = (1<<(bits-1))-1
@@ -169,7 +252,7 @@ class WebPlan:
                 let code = (codes[p/{per}u] >> ((p%{per}u)*{bits}u)) & {(1<<bits)-1}u;
                 let weight = ((f32(code)-{z}.0)/{z}.0)*scale[col*{groups}u+j/{proj.block}u];
                 """
-            op((n if proj else batch)*rows, f"""
+            op(n*rows, f"""
                 let row=i/{rows}u; let col=i%{rows}u;
                 var s=0.0f;
                 for (var j=0u; j<{cols}u; j++) {{
@@ -178,7 +261,7 @@ class WebPlan:
                     s += a[row*{cols}u+j]*weight;
                 }}
                 y[i]=s;
-                """, final=proj is None, a=src, y=dest, **bindings)
+                """, a=src, y=dest, **bindings)
 
         def rotate(src, width):
             op(n*width//2, f"""
@@ -190,11 +273,11 @@ class WebPlan:
                 """, m=m, y=src)
 
         def scatter(src, pool):
-            width = kv//2 if net.half else kv
+            row_words = kv//2 if net.half else kv
             value = "pack2x16float(vec2f(a[2u*i],a[2u*i+1u]))" if net.half else "bitcast<u32>(a[i])"
-            op(n*width, f"""
-                let addr=m[4u+2u*m[0]+i/{width}u];
-                if (addr<m[3]) {{ dst[addr*{width}u+i%{width}u]={value}; }}
+            op(n*row_words, f"""
+                let addr=m[4u+2u*m[0]+i/{row_words}u];
+                if (addr<m[3]) {{ dst[addr*{row_words}u+i%{row_words}u]={value}; }}
                 """, m=m, a=src, dst=pool._live())
 
         def head_norm(src, width, gain):
@@ -218,8 +301,9 @@ class WebPlan:
             rotate(k,kv)
             scatter(k,keys)
             scatter(v,values)
-            shared, body = _attention(cfg,net.half)
-            groups = cfg.kv_heads*((n*(cfg.heads//cfg.kv_heads)+31)//32)
+            decode = n <= 4
+            shared, body = _attention(cfg, net.half, decode)
+            groups = n * cfg.heads if decode else cfg.kv_heads*((n*(cfg.heads//cfg.kv_heads)+31)//32)
             op(groups*32,body,shared=shared,m=m,q=q,keys=keys._live(),vals=values._live(),y=attn)
             linear(attn,out,tmp)
 
@@ -237,28 +321,59 @@ class WebPlan:
                 attend(stage.projections,net.keys,net.values,stage.gains)
             self.output = GPUTensor._owned(self.engine,tmp,(n,net.model_width),False)
             return
-        for layer in net.layers:
-            norm(layer.attention_norm)
-            attend((layer.q,layer.k,layer.v,layer.out),layer.keys,layer.values,())
-            op(n*d, "y[i]+=a[i];", y=x, a=tmp)
+        for i, layer in enumerate(net.layers):
+            norm(layer.attention_norm, add=i != 0)
+            attend((layer.q,layer.k,layer.v,layer.out),layer.keys,layer.values,layer.gains)
             norm(layer.ffn_norm)
             feed((layer.gate,layer.up,layer.down))
-            op(n*d, "y[i]+=a[i];", y=x, a=tmp)
         norm(net.norm, final=True)
         logits = buf(batch*vocab)
-        linear(normed, None, logits)
+        for start, stop, _, head in chunks:
+            if isinstance(head, Projection):
+                self.steps.append(packed_step(
+                    self.engine, head, batch, normed, logits, start_row=start, vocab=vocab
+                ))
+            else:
+                rows = stop-start
+                op(batch*rows, f"""
+                    let row=i/{rows}u; let col=i%{rows}u;
+                    var s=0.0f;
+                    for (var j=0u; j<{width}u; j++) {{
+                        s += a[row*{width}u+j]*w[col*{width}u+j];
+                    }}
+                    y[row*{vocab}u+{start}u+col]=s;
+                """, final=True, a=normed, w=head._live(), y=logits)
         result = logits
         if greedy:
             result = buf(batch)
-            op(batch, f"""
-                var best=0u; var peak=-3.4028234e38f;
-                for (var j=0u; j<{vocab}u; j++) {{
-                    let score=a[i*{vocab}u+j];
-                    if ((bitcast<u32>(score)&0x7f800000u)==0x7f800000u) {{ y[i]=-1.0; return; }}
-                    if (score>peak) {{ peak=score; best=j; }}
+            # Keep the first index on equal scores, even across vocabulary
+            # chunks. A nonfinite score poisons the row before cache commit.
+            op(batch*32, f"""
+                if (tile>=dims.z) {{ return; }}
+                var best={vocab}u;
+                var peak=-3.4028234663852886e38f;
+                var invalid=false;
+                for (var j=lane; j<{vocab}u; j+=32u) {{
+                    let score=a[tile*{vocab}u+j];
+                    if ((bitcast<u32>(score)&0x7f800000u)==0x7f800000u) {{
+                        invalid=true;
+                    }}
+                    if (best=={vocab}u || score>peak) {{ peak=score; best=j; }}
                 }}
-                y[i]=f32(best);
-                """, final=True, a=logits, y=result)
+                scores[lane]=peak;
+                ids[lane]=select(best,0xffffffffu,invalid);
+                workgroupBarrier();
+                if (lane==0u) {{
+                    for (var j=1u; j<32u; j++) {{
+                        if (ids[j]==0xffffffffu) {{ invalid=true; }}
+                        if (ids[j] < {vocab}u && (scores[j]>peak || (scores[j]==peak && ids[j]<best))) {{
+                            peak=scores[j]; best=ids[j];
+                        }}
+                    }}
+                    y[tile]=select(f32(best),-1.0,invalid);
+                }}
+                """, shared="""var<workgroup> scores:array<f32,32>;
+                    var<workgroup> ids:array<u32,32>;""", a=logits, y=result)
         self.output = GPUTensor._owned(self.engine, result, (batch, 1 if greedy else vocab), False)
 
     def run(self, plan, positions, writes, ends, history, visible):

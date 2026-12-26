@@ -1,12 +1,14 @@
-# Hemera 0.42 development checks
+# Hemera 0.43 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 
 | Check | Result |
 |---|---|
-| Source | 61 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
-| Python | 317 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
-| [GGUF](gguf.md) | Ten Blood decoders matched gguf-py exactly on 534,240 values. All 64 full-vocabulary comparisons agreed on greedy IDs with Transformers, with maximum absolute error below 1.51e-4. Three CPU ranks served streamed and buffered SmolLM2 chat requests. |
+| Source | 62 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
+| Python | 330 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
+| [Fused WebGPU inference](gguf.md) | On an M1 Pro, 24 full-vocabulary rows across two models agreed with the Transformers reference within 9e-5 and all greedy IDs matched. The 32-step SmolLM2 benchmark measured 60.72 decode tokens/s, up from 4.82 in 0.42. Naga translated 132 WGSL variants to SPIR-V. No Vulkan device was available. |
+| [Packed GGUF on GPU in 0.42](gguf.md) | All 48 next-token predictions matched Transformers across SmolLM2 and Qwen3 on Metal and WebGPU. Maximum absolute logit error was 1.04e-4. The 20 WGSL lookup and projection variants translated to SPIR-V. Vulkan hardware remains untested. |
+| [CPU GGUF in 0.41](gguf.md) | Ten Blood decoders matched gguf-py exactly on 534,240 values. All 64 full-vocabulary comparisons agreed on greedy IDs with Transformers, with maximum absolute error below 1.51e-4. Three CPU ranks served streamed and buffered SmolLM2 chat requests. |
 | [Hugging Face checkpoints](huggingface.md) | 96 full vocabulary logit rows matched Transformers 4.57.6 within 1.42e-4 on SmolLM2-135M-Instruct and Qwen3-0.6B. Greedy IDs agreed across CPU, multiple CPU ranks, CPU + WebGPU and Metal. 1,200 randomized tokenizer inputs matched. |
 | [Tensor parallel inference](tensor-parallel.md) | Verified dense, INT4 and INT8 projections, uneven shards and partial quantization groups, failure recovery, shared pages, cancellation, streaming and 64-bit offsets above 4 GiB. Two physical GPUs remain unverified. |
 | [GPU paged decoding](gpu-inference.md) | 510 CPU comparisons over five decoder shapes on Metal and WebGPU on the same Mac. Maximum absolute logit error was 1.23e-6 or below with FP32 KV and 4.55e-4 or below with FP16 KV. All 48 INT4 streaming answers matched direct CPU decoding. Tests cover split prefill, shared tails, rollback, mixed sampling, cancellation and page reclamation. |

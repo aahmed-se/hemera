@@ -138,7 +138,11 @@ class TensorParallel(unittest.TestCase):
                     ):
                         for chunks in [{0: [1, 2, 3], 1: [1, 2, 3]}, {0: [3], 1: [4]}, {0: [2], 1: [1]}]:
                             self.compare(c.append(chunks), ref.append(chunks), 0.001 if half else 3e-5)
-                        self.assertGreater(c.transfers["partial_bytes"], 0)
+                        if placement == ["webgpu"]:
+                            self.assertEqual(c.transfers["partial_bytes"], 0)
+                            self.assertEqual(c.execution_stats["submissions"], 3)
+                        else:
+                            self.assertGreater(c.transfers["partial_bytes"], 0)
                         self.assertGreater(c.transfers["model_upload_bytes"], 0)
                         self.assertGreater(c.execution_stats["plan_hits"], 0)
 

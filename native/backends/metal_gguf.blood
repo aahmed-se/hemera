@@ -166,8 +166,8 @@ priv fn ggml_metal(plan: DecodeGraph, h: [u64], rows: u64, cols: u64, ids: Objec
         let halves = graph_shape(rows, stride / 2)?
         let codes = MetalGraphSys.placeholder(g, shape, 8, 0)
         let scales = MetalGraphSys.placeholder(g, halves, 0x10000010, 0)
-        bind_graph(plan.feeds, codes, buf, shape, 8)?
-        bind_graph(plan.feeds, scales, buf, halves, 0x10000010)?
+        mesh_feed(plan, codes, buf, shape, 8)?
+        mesh_feed(plan, scales, buf, halves, 0x10000010)?
         if ids.raw != 0 {
             codes = MetalGraphSys.gather(g, codes, ids, 0, 0, 0)
             scales = MetalGraphSys.gather(g, scales, ids, 0, 0, 0)
@@ -189,7 +189,7 @@ priv fn ggml_metal(plan: DecodeGraph, h: [u64], rows: u64, cols: u64, ids: Objec
 // the same packed expression within the existing mesh graph.
 priv fn ggml_graph(l: [u64], h: [u64], mut handles: [u64])
         needs { MetalSys, MetalGraphSys } fails { Error } {
-    if l.len() != 4 || h.len() != 6 || handles.len() != 4 || l[3] > 1 { fail Error.Shape }
+    if l.len() != 4 || h.len() != 6 || handles.len() != 5 || l[3] > 1 { fail Error.Shape }
     let n = l[0]
     let rows = l[1]
     let cols = l[2]
@@ -204,7 +204,8 @@ priv fn ggml_graph(l: [u64], h: [u64], mut handles: [u64])
         errdefer MetalSys.release(queue)
         let g = require_object(MetalGraphSys.new_object(MetalGraphSys.graph_class()))?
         errdefer MetalSys.release(g)
-        let plan = DecodeGraph { g, feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
+        let plan = DecodeGraph { g, bindings: MetalGraphSys.array(MetalGraphSys.array_class()),
+            feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
             outputs: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()) }
         if l[3] == 1 {
             let index = decode_bind(plan, h[0], n, 1, 0x20000020)?
@@ -220,6 +221,7 @@ priv fn ggml_graph(l: [u64], h: [u64], mut handles: [u64])
         handles[1] = queue.raw
         handles[2] = MetalSys.retain(plan.feeds).raw
         handles[3] = MetalSys.retain(plan.outputs).raw
+        handles[4] = MetalSys.retain(plan.bindings).raw
     } else { fail Error.BackendUnavailable }
 }
 

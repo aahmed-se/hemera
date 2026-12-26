@@ -35,6 +35,7 @@ class Block(NamedTuple):
     down: Projection
     keys: Any
     values: Any
+    gains: tuple[Any, ...] = ()
 
 
 def _bits(ids):
@@ -117,15 +118,20 @@ _MAX_MASK_ENTRIES = 1 << 20
 
 class GPUDecoder:
     """One immutable weight snapshot and a bounded LRU of shape-specific plans."""
+    min_history = 0
+
+    def _init_plans(self):
+        self.input_bytes = self.output_bytes = self.id_bytes = 0
+        self.builds = self.hits = self.submissions = 0
+        self.plans = OrderedDict()
+        self._owned = []
+
     def __init__(self, cfg, device, layout, weights, codes, half):
         self.config = cfg
         self.device = device.resolve()
         self.layout = layout
         self.half = half
-        self.input_bytes = self.output_bytes = self.id_bytes = 0
-        self.builds = self.hits = self.submissions = 0
-        self.plans = OrderedDict()
-        self._owned = []
+        self._init_plans()
         d = cfg.width
         kv = self.kv = cfg.kv_heads * (d // cfg.heads)
         hidden = cfg.hidden
@@ -193,7 +199,8 @@ class GPUDecoder:
         positions, writes, ends, history, visible = plan.indices()
         n, batch = len(positions), len(ends)
         # A growing history reuses the same plan until the next bucket.
-        old = min(self.capacity, 1 << (len(history)-1).bit_length()) if history else 0
+        requested = max(self.min_history, len(history))
+        old = min(self.capacity, 1 << (requested-1).bit_length()) if requested else 0
         if self.device == METAL:
             if n * (old+n) * self.config.heads > _LIMIT:
                 old = len(history)

@@ -1,6 +1,6 @@
 Package {
     name: "hemera"
-    version: "0.42.0-dev.0"
+    version: "0.43.0-dev.0"
     entry: "hemera.demo.main"
     toolchain: "0.0.22"
     deps: [Dep { name: "arrow", source: .Blood, caps: [] }]
@@ -75,6 +75,7 @@ Package {
             "moduloWithPrimaryTensor:secondaryTensor:name:",
             "greaterThanOrEqualToWithPrimaryTensor:secondaryTensor:name:",
             "coordinateAlongAxis:withShape:name:",
+            "count", "objectAtIndex:", "unsignedLongLongValue",
             "castTensor:toType:name:",
             "sliceTensor:dimension:start:length:name:",
             "reshapeTensor:withShape:name:",

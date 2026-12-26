@@ -4,7 +4,7 @@ namespace hemera
 // Python owns the four references and serializes reuse of the bound buffers.
 // No process-global state or callbacks across the FFI boundary.
 @derive(Copy)
-priv struct DecodeGraph { g: Object, feeds: Object, outputs: Object }
+priv struct DecodeGraph { g: Object, feeds: Object, outputs: Object, bindings: Object }
 
 priv fn decode_bind(plan: DecodeGraph, raw: u64, rows: u64, cols: u64, dtype: u32 = 0x10000020)
         -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
@@ -15,7 +15,7 @@ priv fn decode_bind(plan: DecodeGraph, raw: u64, rows: u64, cols: u64, dtype: u3
         if raw == 0 || MetalSys.length(buf) != bytes { fail Error.Shape }
         let shape = graph_shape(rows, cols)?
         let x = MetalGraphSys.placeholder(plan.g, shape, dtype, 0)
-        bind_graph(plan.feeds, x, buf, shape, dtype)?
+        mesh_feed(plan, x, buf, shape, dtype)?
         return x
     }
     fail Error.BackendUnavailable
@@ -185,7 +185,7 @@ priv fn make_decode(l: [u64], h: [u64], mut handles: [u64]) needs { MetalSys, Me
         errdefer MetalSys.release(queue)
         let g = require_object(MetalGraphSys.new_object(MetalGraphSys.graph_class()))?
         errdefer MetalSys.release(g)
-        let plan = DecodeGraph { g, feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
+        let plan = DecodeGraph { g, bindings: Object { raw: 0 }, feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
             outputs: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()) }
         let fp = 0x10000020u32
         let dtype = if l[12] == 1 { 0x10000010u32 } else { fp }

@@ -1,4 +1,4 @@
-"""Rank-local decoder branches with one explicit partial-result transfer per branch."""
+"""Single-rank resident execution and rank-local branches for staged reductions."""
 
 from array import array
 import os
@@ -8,9 +8,46 @@ from weakref import finalize
 
 from . import _native
 from .devices import METAL, upload
-from ._gpu_pages import _bits, _release
+from ._gpu_pages import Block, GPUDecoder, Projection, _bits, _release
 from ._web_decode import WebPlan
 from .tensor import _leaf, _shape
+
+
+class ResidentWebDecoder(GPUDecoder):
+    """Borrow immutable rank weights and a private cache's KV pools.
+
+    Model width may differ from heads * head_dim. Keep the attention
+    geometry separate from the residual width for models such as Qwen3.
+    """
+
+    min_history = 32
+
+    def __init__(self, state):
+        rank = state.rank
+        cfg, p = rank.spec, rank.part
+        self.device = rank.device
+        self.layout = state.layout
+        self.capacity = state.capacity
+        self.half = state.half
+        self.kv = p.kv
+        self.eps = cfg.eps
+        self.model_width = cfg.width
+        self.config = SimpleNamespace(
+            width=p.width, hidden=p.hidden, heads=p.heads, kv_heads=p.kv_heads,
+            vocab_size=cfg.vocab_size, rope_base=cfg.rope_base,
+        )
+        self.vocab = rank.vocab
+        first = self.vocab[0][2]
+        self.embedding = first.weight if isinstance(first, Projection) else first
+        self.norm = rank.final
+        self.layers = []
+        for (attn, ffn), norms, (keys, values) in zip(rank.layers, rank.norms, state.pool, strict=True):
+            q, k, v, out = attn.projections
+            gate, up, down = ffn.projections
+            self.layers.append(
+                Block(norms[0], q, k, v, out, norms[1], gate, up, down, keys, values, tuple(attn.gains))
+            )
+        self._init_plans()  # Rank and cache lifetimes cover all borrowed buffers.
 
 
 class MeshWebPlan(WebPlan):
@@ -101,6 +138,32 @@ class MeshMetalPlan:
             h.extend(proj.handles())
         self.handles = _native.mesh_graph(layout + array("Q", [old, state.half]), h, state.rank.spec.eps)
         self.release = finalize(self, _release, self.handles, os.getpid())
+        self.original = self._inputs(stage, state.pool[layer])
+        self.current = self.original
+
+    def _inputs(self, stage, pools):
+        values = array("Q")
+        for proj in stage.projections:
+            values.append(proj.weight._handle())
+            if proj.scale is not None:
+                values.append(proj.scale._handle())
+        values.extend(gain._handle() for gain in stage.gains)
+        if not self.ffn and self.old:
+            values.extend(p._handle() for p in pools)
+        return values
+
+    def bind(self, stage, pools):
+        # Scratch outputs belong to this plan. Only feeds and the destination
+        # of the subsequent KV blit change between same-shaped layers.
+        target = self._inputs(stage, pools)
+        if target != self.current:
+            # A failed rebind can leave a subset of feeds changed. Force a
+            # complete refresh on retry, even if it requests the prior layer.
+            self.current = array("Q")
+            _native.mesh_rebind(self.handles, self.original, target)
+            self.current = target
+        if not self.ffn:
+            self.store[1::2] = array("Q", (p._handle() for p in pools))
 
     def close(self):
         self.release()
@@ -125,7 +188,7 @@ class MeshMetalPlan:
                     mask[row * width + (i if i >= 0 else self.old - 1 - i)] = 0.0
             self.mask._overwrite(mask)
             sent = 4 * (len(mask) + len(positions) + self.old)
-        _native.decode_run(self.handles)
+        _native.decode_run(self.handles[:4])
         data = self.output.cpu()._read()
         if not self.ffn:
             _native.decode_store(self.store, array("Q", writes), self.stride)

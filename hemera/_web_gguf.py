@@ -68,7 +68,10 @@ def _level(kind, size):
 
 
 @lru_cache(maxsize=128)
-def shader(kind, skip, rows, cols, gather):
+def shader(kind, skip, rows, cols, gather, start_row=0, vocab=0):
+    """With a vocabulary slice, use global token IDs and strided logit rows."""
+    if vocab and not 0 <= start_row < start_row + rows <= vocab:
+        raise ValueError("Invalid GGUF vocabulary slice")
     _, tile, size = _TYPES[kind]
     stride = ((skip + cols + tile - 1) // tile) * size
     # Block starts can fall in either half of a 32-bit word. Reading one
@@ -89,6 +92,15 @@ def shader(kind, skip, rows, cols, gather):
     }}
     """
     if gather:
+        # Resident plans bind their request header directly. Standalone
+        # projections receive an unprefixed vector of local token IDs.
+        lookup = f"y[j]=unpack(x[j/{cols}u],j%{cols}u);"
+        if vocab:
+            lookup = f"""
+            let id=x[4u+j/{cols}u];
+            if (id>={start_row}u && id<{start_row + rows}u) {{
+                y[j]=unpack(id-{start_row}u,j%{cols}u);
+            }}"""
         return (
             source
             + f"""
@@ -96,7 +108,7 @@ def shader(kind, skip, rows, cols, gather):
         fn main(@builtin(workgroup_id) wg:vec3u,@builtin(num_workgroups) grid:vec3u,
                 @builtin(local_invocation_index) lane:u32) {{
             let j=(wg.y*grid.x+wg.x)*64u+lane;
-            if (j<arrayLength(&y)) {{y[j]=unpack(x[j/{cols}u],j%{cols}u);}}
+            if (j<arrayLength(&y)) {{{lookup}}}
         }}
         """
         )
@@ -109,9 +121,11 @@ def shader(kind, skip, rows, cols, gather):
             @builtin(local_invocation_index) lane:u32) {{
         let idx=wg.y*grid.x+wg.x;
         let row=idx%{rows}u;
-        let start=(idx/{rows}u)*{cols}u;
+        let batch=idx/{rows}u;
+        let start=batch*{cols}u;
+        let outputIndex=batch*{vocab or rows}u+{start_row}u+row;
         var acc=0.0f;
-        if (idx<arrayLength(&y)) {{
+        if (outputIndex<arrayLength(&y)) {{
             for (var j=lane;j<{cols}u;j+=32u) {{
                 acc+=x[start+j]*unpack(row,j);
             }}
@@ -121,16 +135,16 @@ def shader(kind, skip, rows, cols, gather):
             workgroupBarrier();
             if (lane<step) {{partial[lane]+=partial[lane+step];}}
         }}
-        if (lane==0u && idx<arrayLength(&y)) {{ y[idx]=partial[0]; }}
+        if (lane==0u && outputIndex<arrayLength(&y)) {{ y[outputIndex]=partial[0]; }}
     }}
     """
     )
 
 
-def packed_step(engine, proj, n, src, dst, gather=False):
+def packed_step(engine, proj, n, src, dst, gather=False, *, start_row=0, vocab=0):
     from ._web_decode import _pipeline
 
-    source = shader(proj.kind - 100, proj.block, proj.rows, proj.cols, gather)
+    source = shader(proj.kind - 100, proj.block, proj.rows, proj.cols, gather, start_row, vocab)
     pipe = _pipeline(engine, source)
     bindings = (src, proj.weight._live(), dst)
     entries = [{"binding": i, "resource": {"buffer": b}} for i, b in enumerate(bindings)]

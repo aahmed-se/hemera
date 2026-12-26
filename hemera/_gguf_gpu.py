@@ -44,6 +44,7 @@ class VocabPlan:
                 layout = array("Q", [n, proj.rows, proj.cols, gather])
                 h = array("Q", [self.source._handle(), self.output._handle(), *proj.handles()])
                 self.handles = _native.gguf_graph(layout, h)
+                self.original = self.current = array("Q", [proj.weight._handle()])
                 self.release = finalize(self, _release, self.handles, os.getpid())
             else:
                 from ._web_gguf import packed_step
@@ -57,6 +58,15 @@ class VocabPlan:
             self.close()
             raise
 
+    def bind(self, proj):
+        target = array("Q", [proj.weight._handle()])
+        if target != self.current:
+            # A failed rebind can leave a subset of feeds changed. Force a
+            # complete refresh on retry, even if it requests the prior layer.
+            self.current = array("Q")
+            _native.mesh_rebind(self.handles, self.original, target)
+            self.current = target
+
     def execute(self, values):
         if self.gather:
             if len(values) != self.n or any(type(i) is not int or not 0 <= i < self.rows for i in values):
@@ -66,7 +76,7 @@ class VocabPlan:
             raise ValueError("Invalid GGUF input length")
         if self.step is None:
             self.source._overwrite(values)
-            _native.decode_run(self.handles)
+            _native.decode_run(self.handles[:4])
             return self.output.cpu()._read()
         with self.engine.lock:
             dev = self.engine.device

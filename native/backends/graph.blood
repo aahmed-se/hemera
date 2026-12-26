@@ -3,6 +3,15 @@ namespace hemera
 // MPSGraph reads and writes the same FP32 MTLBuffers as the matrix backend.
 pub extern service MetalGraphSys {
     @target(os = "macos")
+    @objc("count")
+    priv fn array_count(array: Object) -> u64;
+    @target(os = "macos")
+    @objc("objectAtIndex:")
+    priv fn at_index(array: Object, index: u64) -> Object;
+    @target(os = "macos")
+    @objc("unsignedLongLongValue")
+    priv fn number_value(value: Object) -> u64;
+    @target(os = "macos")
     @objc("sliceTensor:dimension:start:length:name:")
     priv fn column_span(graph: Object, x: Object, axis: u64, start: i64, length: i64, name: u64) -> Object;
     @target(os = "macos")

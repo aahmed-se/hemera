@@ -1,6 +1,6 @@
 # Indexed language model training
 
-Use the 0.42 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+Use the 0.43 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
 
 Add `--compile` to enable [graph compilation and kernel fusion](compiler.md) on this invocation. A resumed job can use either execution path.
 

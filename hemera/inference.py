@@ -402,7 +402,7 @@ class PagedKVCache:
                                               sequences=len(batch), tokens=len(plan.tokens), reused=plan.reused,
                                               copies=len(plan.copies), unique_sequences=len(plan.spans)):
                     if self._mesh is not None:
-                        rows = self._mesh.forward(plan)
+                        rows = self._mesh.forward(plan, greedy)
                     elif self._gpu is None:
                         rows = self._mapped_cpu(plan)
                     else:
@@ -634,8 +634,11 @@ class ContinuousBatcher:
             if part.ready:
                 ready.append((i, key))
         cache = self.cache
-        greedy = (isinstance(cache, PagedKVCache) and cache._gpu is not None
-                  and all(self._active[key].temperature == 0 for _, key in ready))
+        greedy = (
+            isinstance(cache, PagedKVCache)
+            and (cache._gpu is not None or (cache._mesh is not None and cache._mesh.decoder is not None))
+            and all(self._active[key].temperature == 0 for _, key in ready)
+        )
         output = cache._append(chunks, True) if greedy and isinstance(cache, PagedKVCache) else cache.append(chunks)
         forwarded = cache.last_forwarded if isinstance(cache, PagedKVCache) else self.max_batch_tokens - budget
         if output.shape != (count, 1 if greedy else self.cache.vocab_size):

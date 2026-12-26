@@ -20,6 +20,7 @@ for _key, _signature in {
     "hm_gguf_validate": [_u] * 4 + _bytes,
     "hm_gguf_rows": [_u] * 3 + _bytes + _fs,
     "hm_mesh_part": _us + _fs * 2 + _bytes + _us + _fs + [_f] + _fs,
+    "hm_mesh_rebind": _us * 3,
     "hm_mesh_graph": _us * 2 + [_f] + _us,
     "hm_mesh_norm": _fs * 2 + [_f],
     "hm_decode_graph": _us * 3,
@@ -174,7 +175,7 @@ def paged_reserve(layout, segments, tokens, state):
 
 
 def gguf_graph(layout, buffers):
-    plan = array("Q", [0]) * 4
+    plan = array("Q", [0]) * 5
     _checked(_lib.hm_gguf_graph, *_slice(layout), *_slice(buffers), *_slice(plan))
     return plan
 
@@ -202,8 +203,12 @@ def mesh_norm(data, gain, eps):
     return out
 
 
+def mesh_rebind(plan, original, current):
+    _checked(_lib.hm_mesh_rebind, *_slice(plan), *_slice(original), *_slice(current))
+
+
 def mesh_graph(layout, buffers, eps):
-    plan = array("Q", [0]) * 4
+    plan = array("Q", [0]) * 5
     _checked(_lib.hm_mesh_graph, *_slice(layout), *_slice(buffers), eps, *_slice(plan))
     return plan
 

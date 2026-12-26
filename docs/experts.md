@@ -1,4 +1,4 @@
-# Hemera 0.42 · Local expert parallelism
+# Hemera 0.43 · Local expert parallelism
 
 A single Blood CPU tape routes each token to its top-k experts. Each routed expert has one worker and one local device stream. During training, the stream computes the expert output, input gradient and all three weight gradients. The host keeps the original FP32 parameters, optimizer, attention, shared experts, gate probabilities and auxiliary losses.
 

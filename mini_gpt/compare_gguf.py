@@ -13,11 +13,16 @@ def _run(path, mesh, prompt, steps, repeats, kv_dtype):
     start = perf_counter()
     with hm.from_gguf(path, mesh=mesh, kv_dtype=kv_dtype) as model:
         load_seconds = perf_counter() - start
-        ids = model.tokenizer.encode(prompt)
+        tok = model.tokenizer
+        if tok is None:
+            raise ValueError("Missing GGUF tokenizer")
+        ids = tok.encode(prompt)
         total = len(ids) + steps - 1
         if not ids or total > model.config.context_length:
             raise ValueError("Provide a nonempty prompt with room for the requested steps")
         prefill, decode = [], []
+        rows, output, baseline = [], [], []
+        cold = 0.0
         with model.cache(
             num_pages=(total + 15) // 16, page_size=16, max_sequences=1, share_prefix=False
         ) as cache:
@@ -55,7 +60,7 @@ def _run(path, mesh, prompt, steps, repeats, kv_dtype):
                 kv_bytes=cache.nbytes,
                 prompt_tokens=len(ids),
                 generated_ids=output,
-                text=model.tokenizer.decode(output),
+                text=tok.decode(output),
                 cold_first_token_s=cold,
                 median_first_token_s=median(prefill),
                 median_decode_tokens_s=(steps - 1) / median(decode),

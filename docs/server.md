@@ -1,4 +1,4 @@
-# Hemera 0.42 · Local inference server
+# Hemera 0.43 · Local inference server
 
 Serve a single decoder on one device or a tensor-parallel mesh with a shared KV page pool. The default CPU path uses Blood. Hemera provides a text-only subset of the OpenAI-style HTTP interface. The server and example client use the Python 3.15+ standard library and Hemera. CPU and native Metal serving need no additional Python dependencies. WebGPU uses the optional extra. All paths work without CUDA or a hosted account.
 

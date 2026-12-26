@@ -247,6 +247,7 @@ class _Rank:
         self.owned = []
         self.layers = []
         self.vocab: list[tuple[int, int, Any, Any]] = []
+        self.resident = len(model.partitions) == 1 and self.device.backend == "webgpu"
         cfg = model.config
         for i in range(cfg.layers):
             prefix = f"model.layers.{i}."
@@ -277,7 +278,15 @@ class _Rank:
             dest = head
             if self.device != CPU and not isinstance(head, Projection):
                 dest = self.put((b - a, cfg.width), head)
+            if self.resident and not isinstance(emb, Projection):
+                emb = dest if cfg.tie_embeddings else self.put((b - a, cfg.width), emb)
             self.vocab.append((a, b, emb, dest))
+
+        if self.resident:
+            self.norms = [
+                (self.put((cfg.width,), attn), self.put((cfg.width,), ffn)) for attn, ffn in model._norms
+            ]
+            self.final = self.put((cfg.width,), model._final)
 
     def put(self, shape, data):
         buf = upload(_leaf(_shape(shape), data), self.device)
@@ -523,12 +532,16 @@ class _RankState:
             old = min(self.capacity, 1 << (old - 1).bit_length())
             if n * (old + n) * rank.part.heads > _LIMIT:
                 old = len(indices[3])
-        key = layer, ffn, n, old
+        from ._mesh_gpu import MeshMetalPlan, MeshWebPlan
+
+        shared = rank.device == METAL and rank.format == "gguf"
+        # Every plan is private to a cache and rank. Metal can reuse the
+        # compiled operations while changing weights, gains and KV buffers.
+        signature = tuple(p[2:] for p in stage.projections) if shared else layer
+        key = signature, ffn, n, old
         executable = self.plans.pop(key, None)
         if executable is None:
-            from ._mesh_gpu import MeshMetalPlan, MeshWebPlan
-
-            if len(self.plans) >= 6 * cfg.layers:
+            if len(self.plans) >= (16 if shared else 6 * cfg.layers):
                 self.plans.popitem(last=False)[1].close()
             factory = MeshMetalPlan if rank.device == METAL else MeshWebPlan
             executable = factory(self, layout, stage, layer, old)
@@ -536,6 +549,9 @@ class _RankState:
         else:
             self.hits += 1
         self.plans[key] = executable
+        if shared:
+            assert isinstance(executable, MeshMetalPlan)
+            executable.bind(stage, self.pool[layer])
         values, submits, sent = executable.execute(x, plan, indices)
         self.submissions += submits
         self.input_bytes += sent + 4 * len(x)
@@ -543,16 +559,19 @@ class _RankState:
         return values
 
     def packed_vocab(self, proj, batch, values, *, gather=False):
-        key = id(proj), batch, gather
+        shared = self.rank.device == METAL
+        key = proj[2:] if shared else id(proj), batch, gather
         plan = self.vocab_plans.pop(key, None)
         if plan is None:
-            if len(self.vocab_plans) >= 2 * len(self.rank.vocab) + 4:
+            if len(self.vocab_plans) >= (12 if shared else 2 * len(self.rank.vocab) + 4):
                 self.vocab_plans.popitem(last=False)[1].close()
             plan = VocabPlan(proj, batch, gather)
             self.builds += 1
         else:
             self.hits += 1
         self.vocab_plans[key] = plan
+        if shared:
+            plan.bind(proj)
         result = plan.execute(values)
         self.input_bytes += len(values) * 4
         if gather:
@@ -612,6 +631,11 @@ class MeshState:
             if model._closed:
                 raise RuntimeError("Closed parallel model")
             self.ranks = [_RankState(r, pages, block, half) for r in model._ranks]
+            self.decoder = None
+            if self.ranks[0].rank.resident:
+                from ._mesh_gpu import ResidentWebDecoder
+
+                self.decoder = ResidentWebDecoder(self.ranks[0])
         n = len(model.mesh)
         self.groups = [self.ranks[i::n] for i in range(n)]
         self.pool = ThreadPoolExecutor(n, thread_name_prefix="hemera-tp") if n > 1 else None
@@ -619,6 +643,8 @@ class MeshState:
         self.has_gpu = any(r.rank.device != CPU for r in self.ranks)
 
     def close(self):
+        if self.decoder is not None:
+            self.decoder.close()
         if self.pool is not None:
             self.pool.shutdown(wait=True)
         for rank in self.ranks:
@@ -631,28 +657,32 @@ class MeshState:
     def transfers(self):
         return dict(
             model_upload_bytes=self.model.device_bytes,
-            input_bytes=self._sum("input_bytes"),
+            input_bytes=self.decoder.input_bytes if self.decoder else self._sum("input_bytes"),
             partial_bytes=self._sum("partial_bytes"),
-            logit_bytes=self._sum("logit_bytes"),
-            token_id_bytes=0,
+            logit_bytes=self.decoder.output_bytes if self.decoder else self._sum("logit_bytes"),
+            token_id_bytes=self.decoder.id_bytes if self.decoder else 0,
             collective_bytes=self.collective_bytes,
         )
 
     @property
     def execution_stats(self):
         return dict(
-            plan_hits=self._sum("hits"),
-            plan_builds=self._sum("builds"),
-            submissions=self._sum("submissions"),
+            plan_hits=self.decoder.hits if self.decoder else self._sum("hits"),
+            plan_builds=self.decoder.builds if self.decoder else self._sum("builds"),
+            submissions=self.decoder.submissions if self.decoder else self._sum("submissions"),
             all_reduces=self.reductions,
             vocab_gathers=self.gathers,
             ranks=len(self.groups),
         )
 
-    def forward(self, plan):
+    def forward(self, plan, greedy=False):
         with self.model._lock:
             if self.model._closed:
                 raise RuntimeError("Closed parallel model")
+            if self.decoder is not None:
+                return self.decoder.forward(plan, greedy)._read()
+            if greedy:
+                raise ValueError("This mesh requires full logits")
             if not self.has_gpu:
                 return self._tile(plan)
             values = array("f")

@@ -17,7 +17,7 @@ priv fn mesh_head_norm(plan: DecodeGraph, x: Object, weight: u64, rows: u64, col
 priv fn mesh_build(l: [u64], h: [u64], eps: f32, mut handles: [u64])
         needs { MetalSys, MetalGraphSys } fails { Error } {
     let cfg = mesh_config(l)?
-    if l.len() != 14 || handles.len() != 4 || l[10] > 1 || l[13] > 1 ||
+    if l.len() != 14 || handles.len() != 5 || l[10] > 1 || l[13] > 1 ||
             !eps.is_finite() || eps <= 0.0f32 { fail Error.Shape }
     let n = l[9]
     let old = l[12]
@@ -35,7 +35,8 @@ priv fn mesh_build(l: [u64], h: [u64], eps: f32, mut handles: [u64])
         errdefer MetalSys.release(queue)
         let g = require_object(MetalGraphSys.new_object(MetalGraphSys.graph_class()))?
         errdefer MetalSys.release(g)
-        let plan = DecodeGraph { g, feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
+        let plan = DecodeGraph { g, bindings: MetalGraphSys.array(MetalGraphSys.array_class()),
+            feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
             outputs: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()) }
         let y = decode_bind(plan, h[0], n, d)?
         let fp = 0x10000020u32
@@ -73,6 +74,7 @@ priv fn mesh_build(l: [u64], h: [u64], eps: f32, mut handles: [u64])
         handles[1] = queue.raw
         handles[2] = MetalSys.retain(plan.feeds).raw
         handles[3] = MetalSys.retain(plan.outputs).raw
+        handles[4] = MetalSys.retain(plan.bindings).raw
     } else { fail Error.BackendUnavailable }
 }
 
@@ -80,5 +82,61 @@ priv fn mesh_build(l: [u64], h: [u64], eps: f32, mut handles: [u64])
 pub fn mesh_graph(l: [u64], h: [u64], eps: f32, mut handles: [u64]) -> i32 {
     provide { MetalSys, MetalGraphSys } {
         try { mesh_build(l, h, eps, mut handles)?; 0 } catch { err => status(err) }
+    }
+}
+
+// A mesh plan owns a small directory of its placeholders. Rebinding
+// equivalent layers keeps one compiled graph per shape. The same raw
+// buffer can have both an unsigned-byte and a half-precision view.
+priv fn mesh_feed(plan: DecodeGraph, key: Object, buf: Object, shape: Object, dtype: u32)
+        needs { MetalSys, MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        bind_graph(plan.feeds, key, buf, shape, dtype)?
+        if plan.bindings.raw != 0 {
+            let cls = MetalGraphSys.number_class()
+            MetalGraphSys.push(plan.bindings, MetalGraphSys.number(cls, buf.raw))
+            MetalGraphSys.push(plan.bindings, key)
+            MetalGraphSys.push(plan.bindings, shape)
+            MetalGraphSys.push(plan.bindings, MetalGraphSys.number(cls, dtype.to_u64()))
+            MetalGraphSys.push(plan.bindings, MetalGraphSys.number(cls, MetalSys.length(buf)))
+        }
+    } else { fail Error.BackendUnavailable }
+}
+
+priv fn mesh_replace(h: [u64], original: [u64], current: [u64])
+        needs { MetalSys, MetalGraphSys } fails { Error } {
+    if h.len() != 5 || h[2] == 0 || h[4] == 0 || original.len() != current.len() ||
+            original.len() == 0 || original.len() > 12 { fail Error.Shape }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let slots = Object { raw: h[4] }
+        let n = MetalGraphSys.array_count(slots)
+        if n % 5 != 0 { fail Error.Shape }
+        for j in 0..original.len() {
+            if current[j] == 0 { fail Error.Shape }
+            let replacement = Object { raw: current[j] }
+            let found = false
+            for i in 0..(n / 5) {
+                let k = i * 5
+                if MetalGraphSys.number_value(MetalGraphSys.at_index(slots, k)) == original[j] {
+                    let key = MetalGraphSys.at_index(slots, k + 1)
+                    let shape = MetalGraphSys.at_index(slots, k + 2)
+                    let dtype = MetalGraphSys.number_value(MetalGraphSys.at_index(slots, k + 3))
+                    let bytes = MetalGraphSys.number_value(MetalGraphSys.at_index(slots, k + 4))
+                    if MetalSys.length(replacement) != bytes { fail Error.Shape }
+                    bind_graph(Object { raw: h[2] }, key, replacement, shape, dtype.to_u32())?
+                    found = true
+                }
+            }
+            if !found { fail Error.Shape }
+        }
+    } else { fail Error.BackendUnavailable }
+}
+
+@export("hm_mesh_rebind")
+pub fn metal_mesh_rebind(h: [u64], original: [u64], current: [u64]) -> i32 {
+    provide { MetalSys, MetalGraphSys } {
+        try { mesh_replace(h, original, current)?; 0 } catch { err => status(err) }
     }
 }

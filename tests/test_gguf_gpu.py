@@ -166,3 +166,61 @@ class GPUBlocks(unittest.TestCase):
                         for slot in (0, 1):
                             c.release(slot)
                         self.assertEqual(c.free_pages, c.num_pages)
+
+    @unittest.skipUnless("metal" in devices(), "Native Metal required")
+    def test_metal_reuses_layers_across_kv_forks(self):
+        # Keep the same geometry but give every layer different packed weights
+        # and gains. The two vocabulary tables have the same layout, too.
+        entries, meta = fixture(True)
+        meta["qwen3.block_count"] = 3
+        rng = random.Random(91)
+        for layer in (1, 2):
+            for name, shape, kind, raw in entries[:]:
+                if not name.startswith("blk.0."):
+                    continue
+                payload = bytearray(raw)
+                if kind == 2:
+                    for i in range(2, len(raw), 18):
+                        payload[i : i + 16] = rng.randbytes(16)
+                else:
+                    for i in range(0, len(raw), 2):
+                        pack_into("<e", payload, i, 0.5 + rng.random())
+                entries.append((name.replace("blk.0.", f"blk.{layer}."), shape, kind, payload))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "multi.gguf"
+            path.write_bytes(binary(entries, meta))
+            opts = dict(max_sequences=2, num_pages=8, page_size=4, share_prefix=True)
+            with (
+                hm.from_gguf(path) as cpu,
+                hm.from_gguf(path, device="metal") as net,
+                cpu.cache(**opts) as ref,
+                net.cache(**opts) as gpu,
+            ):
+                for i, chunks in enumerate(
+                    ({0: [1, 2, 3]}, {0: [4], 1: [5]}, {0: [7], 1: [8]}, {0: [1], 1: [9]})
+                ):
+                    if i == 1:
+                        ref.fork(0, 1)
+                        gpu.fork(0, 1)
+                    expected = ref.append(chunks)._read()
+                    actual = gpu.append(chunks)._read()
+                    self.assertLess(max(abs(a - b) for a, b in zip(actual, expected, strict=True)), 4e-5)
+                    if i == 0:
+                        self.assertEqual(len(gpu._mesh.ranks[0].plans), 2)
+                        self.assertGreaterEqual(gpu.execution_stats["plan_hits"], 4)
+
+    @unittest.skipUnless("metal" in devices(), "Native Metal required")
+    def test_rebinding_same_shape_vocabulary(self):
+        def put(shape, data):
+            return hm.upload(_leaf(shape, data), "metal")
+
+        p = payload(12)
+        other = p.codes[:]
+        other[25] ^= 0xFF
+        a = packed_projection(put, p, 5, p.codes)
+        b = packed_projection(put, p, 5, other)
+        with closing(a.weight), closing(b.weight), closing(VocabPlan(a, 1, True)) as lookup:
+            for proj, raw in ((a, p.codes), (b, other), (a, p.codes)):
+                lookup.bind(proj)
+                expected = _native.gguf_rows(p.kind, p.skip, p.cols, raw, 5)
+                self.assertEqual(lookup.execute([0]), expected[: p.cols])
