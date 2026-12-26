@@ -80,6 +80,7 @@ def _placement(args, source):
         optimizer=args.optimizer,
         batch_size=args.batch_size,
         sequence_length=args.length,
+        pipeline_microbatches=args.accumulation if args.pipeline else None,
     )
 
 
@@ -103,6 +104,8 @@ def train(args):
         raise ValueError("Expected a positive finite learning rate")
     if args.resume and not (args.checkpoint or args.checkpoint_dir):
         raise ValueError("--resume requires --checkpoint or --checkpoint-dir")
+    if args.pipeline and (not args.devices or args.accumulation < 2):
+        raise ValueError("Use --pipeline with --devices and --accumulation of at least 2")
     if (args.layer_counts or args.plan_only) and not args.devices:
         raise ValueError("Use --devices for layer placement and sharding plans")
     if args.devices:
@@ -211,6 +214,7 @@ def train(args):
         stream.reset_peak_memory_stats()
         before = stream.stats
         forward_start = net.forward_bytes if isinstance(net, hm.ShardedLM) else 0
+        pipeline = None
         with hm.profiler.profile() if args.profile else nullcontext() as trace:
             start = perf_counter()
             for step in range(first, first + args.steps):
@@ -230,10 +234,14 @@ def train(args):
                 ) as fields:
                     optimizer.zero_grad()
                     retained = 0
+                    batches = []
                     for micro in range(args.accumulation):
                         with hm.profiler.record_function("batch", category="data"):
                             x, y = train_data.batch(step * args.accumulation + micro)
                             ids, targets = net.input_stream.tokens(x), net.output_stream.tokens(y)
+                        if args.pipeline:
+                            batches.append((ids, targets))
+                            continue
                         # Isolate live forward buffers only in profiling mode.
                         baseline = 0
                         if fields is not None:
@@ -247,13 +255,31 @@ def train(args):
                         with hm.profiler.record_function("backward", category="compute"):
                             (loss * (1.0 / args.accumulation)).backward()
                             del loss
+                    if args.pipeline:
+                        assert isinstance(net, hm.ShardedLM)
+                        stats = net.pipeline_backward(batches).summary()
+                        batches.clear()
+                        if fields is not None:
+                            fields["pipeline"] = stats
+                        if pipeline is None:
+                            pipeline = dict(stats)
+                        else:
+                            for key in ("elapsed_ns", "overlap_ns"):
+                                pipeline[key] += stats[key]
+                            pipeline["peak_concurrency"] = max(
+                                pipeline["peak_concurrency"], stats["peak_concurrency"]
+                            )
+                            pipeline["busy_ns"] = tuple(
+                                a + b for a, b in zip(pipeline["busy_ns"], stats["busy_ns"], strict=True)
+                            )
                     with hm.profiler.record_function("step", category="optimizer"):
                         optimizer.step()
                     if fields is not None:
                         stream.synchronize()
                         current = stream.stats
+                        if not args.pipeline:
+                            fields["retained_forward_bytes"] = retained
                         fields.update(
-                            retained_forward_bytes=retained,
                             shards=net.shard_report(optimizer) if isinstance(net, hm.ShardedLM) else None,
                             peak_live_bytes=current.peak_live_bytes,
                             upload_bytes=current.upload_bytes - prev.upload_bytes,
@@ -304,6 +330,7 @@ def train(args):
             version=hm.__version__,
             device=stream.device,
             shards=shards,
+            pipeline=pipeline,
             placement=placement,
             stage_forward_bytes=forward,
             stage_backward_bytes=backward,
@@ -359,7 +386,8 @@ def main(argv=None):
     p.add_argument("--validation", type=Path, default=VALIDATION)
     p.add_argument("--steps", type=int, default=8, help="Additional optimizer updates")
     p.add_argument("--batch-size", type=int, default=2)
-    p.add_argument("--accumulation", type=int, default=1)
+    p.add_argument("--accumulation", type=int, default=1, help="Microbatches per optimizer update")
+    p.add_argument("--pipeline", action="store_true", help="Overlap microbatches across --devices with 1F1B")
     p.add_argument(
         "--checkpoint-blocks", action="store_true", help="Recompute decoder blocks during backward"
     )

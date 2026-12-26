@@ -1,4 +1,4 @@
-# Resident LoRA and QLoRA in Hemera 0.51
+# Resident LoRA and QLoRA in Hemera 0.52
 
 Fine-tune the bundled Mini-GPT on a single CPU, WebGPU or Metal stream. The base is frozen. For each selected projection, Hemera adds a low-rank update scaled by `alpha / rank` and trains only the two matrices A and B. The activations, their gradients and the AdamW moments stay on the stream.
 

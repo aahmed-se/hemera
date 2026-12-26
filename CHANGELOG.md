@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.52 (development) | [Pipeline training](docs/pipeline.md) with one forward and one backward in steady state, asynchronous host transfers, token-weighted gradients, per-stage timelines and a paired benchmark. |
 | 0.51 (development) | [Sharded resident training](docs/sharded-training.md) with layer placement, local optimizer state, stage transfer profiling and portable SafeTensors shards. |
 | 0.50 (development) | [Activation checkpointing and chunked loss](docs/activation-checkpointing.md) for resident dense and adapter training, with live buffer counters and a paired benchmark. Requires Blood ABI 18. |
 | 0.49 (development) | [Resident LoRA and QLoRA](docs/resident-adapters.md) on CPU, WebGPU and Metal. Adds packed projection gradients, adapter-only exports, resumable AdamW state and storage counters. Requires Blood ABI 17. |

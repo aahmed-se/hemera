@@ -1,17 +1,18 @@
-# Hemera 0.51 development checks
+# Hemera 0.52 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 
 | Check | Result |
 |---|---|
 | Source | 63 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
+| [Pipeline training in 0.52](pipeline.md) | Both schedules produced matching final weights in 18 timed runs across three configurations. With one M1 Pro GPU and the CPU, dense and NF4 exports also matched byte for byte with checkpointing enabled. Short benchmark results varied by placement and head tying. Physical two-GPU scaling remains unverified. |
 | [Sharded training in 0.51](sharded-training.md) | All 30 update comparisons passed across CPU, CPU with WebGPU and CPU with Metal. For six layers, splitting across the CPU and WebGPU reduced the largest stage's weight, gradient and AdamW storage by 47.0%. The NF4 adapter matched byte for byte after resume. The machine had one GPU. |
 | [Activation checkpointing in 0.50](activation-checkpointing.md) | On one M1 Pro the six-layer WebGPU benchmark used 38.9% fewer peak live stream bytes with replay and 48-token loss chunks. Throughput decreased 26.1%. CPU, WebGPU and Metal gradients agreed with standard execution to within 0.000001. The large-vocabulary check completed a 512-token batch with 32,769 classes. |
 | [Resident adapters in 0.49](resident-adapters.md) | On one M1 Pro, all 45 packed projection checks and 24 decoder update comparisons passed across CPU, WebGPU and Metal. Naga compiled both packed training kernels to SPIR-V. The eight-step NF4 WebGPU run trained 896 parameters with zero downloads during updates. A checkpoint restart yielded a byte-identical adapter. |
 | [Resident training in 0.48](resident-training.md) | On one M1 Pro, four paired WebGPU measurements yielded 61.6 tokens/s with individual dispatches and 378.4 with groups of up to 16. All eight exports and a resumed run matched byte for byte. CPU, Metal and WebGPU completed eight updates with zero training downloads. |
 | [Speculative decoding in 0.47](speculative.md) | Four paired 24-token comparisons matched ordinary IDs on an M1 Pro. A 0.6B draft gave 1.12× on Qwen3 4B and 0.98× on 1.7B. Lookup gave 0.90× on a capitals prompt and 1.55× on repetitive output. |
-| Python in 0.51 | 404 passed with Metal and WebGPU available. Three tests required a second GPU and one required a live RDMA endpoint. All four skipped. |
-| Wheels in 0.51 | Eight wheels passed archive, architecture and 57 ABI export checks. The macOS arm64 wheel passed 374 tests in isolation with 34 skips. The extracted starter passed 72 focused tests with 1 skip. It resumed a two-stage checkpoint on three CPU ranks and loaded the updated weights on one. The remaining targets were cross-built and inspected only. |
+| Python in 0.52 | 416 passed with Metal and WebGPU available. Four tests required a second GPU and one required a live RDMA endpoint. All five skipped. |
+| Wheels in 0.52 | Eight wheels passed archive, architecture and 57 ABI export checks. The macOS arm64 wheel passed 385 tests in isolation with 36 skips. The extracted starter passed 84 focused tests with 2 skips. A two-stage checkpoint resumed on three CPU stages and on a single stream with identical exports. The remaining targets were cross-built and inspected only. |
 | WebGPU in 0.46 | Naga compiled 402 shader variants to SPIR-V. Four local HTTP requests completed with INT8 KV and a 64-token window. All KV pages were released. |
 | [Inference memory in 0.46](inference-memory.md) | Qwen3 1.7B and 4B matched the memory plan. At 32 fixed 1.7B prefixes, INT8 and INT4 KV preserved 30 and 28 FP32 top predictions respectively. On 4B, WebGPU INT8 KV matched all four greedy predictions on the Blood CPU FP32 KV path. |
 | [Local WebGPU partitions and context benchmarks in 0.44](gguf.md) | SmolLM2 and Qwen3 matched 24 reference predictions on two and three local partitions. Automatic partitioning passed with a synthetic 17,301,504-element projection. SmolLM2 at 2,048 prompt tokens decoded at 38.84 tokens/s, up from 9.10. Naga translated 338 WGSL variants to SPIR-V. |

@@ -1,4 +1,4 @@
-# Hemera 0.51 · Local inference server
+# Hemera 0.52 · Local inference server
 
 For imported decoders, see [planning inference memory](inference-memory.md) for CPU layer placement, compressed KV, streaming and sliding windows. The default uses full attention and FP32 KV.
 

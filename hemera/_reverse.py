@@ -261,7 +261,8 @@ def _order(root, boundary=()):
     return reversed(order)
 
 
-def backward(root, gradient):
+def backward(root, gradient, *, into=None):
+    """Accumulate into the leaves or into a private pipeline gradient table."""
     if not root.requires_grad:
         raise RuntimeError("Expected a gradient-tracked stream output")
     order = _order(root)
@@ -276,7 +277,10 @@ def backward(root, gradient):
                 raise ValueError("Expected an untracked FP32 stream gradient of the output shape")
             seed = scale(gradient, 1.)
         for leaf, g in _propagate(root, seed, order):
-            leaf._grad = g if leaf.grad is None else leaf.grad + g
+            if into is None:
+                leaf._grad = g if leaf.grad is None else leaf.grad + g
+            else:
+                into[leaf] = g if leaf not in into else into[leaf] + g
 
 
 def _propagate(root, seed, order, boundary=()):

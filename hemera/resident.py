@@ -251,14 +251,23 @@ class ResidentLM:
         _shape((*ids.shape, self.config.vocab_size))
         return self._hidden(ids).matmul(self._head(), transpose_right=True)
 
-    def loss[B, T](self, ids: StreamTensor[B, T], targets: StreamTensor[B, T]) -> StreamTensor[()]:
+    def _validate_batch(self, ids, targets):
         self._validate(targets, labels=True)
         self._validate(ids)
         if targets.shape != ids.shape:
             raise ShapeError("Expected one label per input token")
         if self.loss_chunk_size is not None and self.loss_chunk_size < ids.numel():
+            _shape((self.loss_chunk_size, self.config.vocab_size))
+        else:
+            _shape((*ids.shape, self.config.vocab_size))
+
+    def _loss_from_hidden(self, hidden, targets):
+        if self.loss_chunk_size is not None and self.loss_chunk_size < targets.numel():
             from ._chunked_loss import chunked_loss
 
-            _shape((self.loss_chunk_size, self.config.vocab_size))
-            return chunked_loss(self._hidden(ids), self._head(), targets, self.loss_chunk_size)
-        return token_loss(self(ids), targets)
+            return chunked_loss(hidden, self._head(), targets, self.loss_chunk_size)
+        return token_loss(hidden.matmul(self._head(), transpose_right=True), targets)
+
+    def loss[B, T](self, ids: StreamTensor[B, T], targets: StreamTensor[B, T]) -> StreamTensor[()]:
+        self._validate_batch(ids, targets)
+        return self._loss_from_hidden(self._hidden(ids), targets)

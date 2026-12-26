@@ -50,6 +50,8 @@ def _timeline(events):
         label = e["args"].get("lane", e["cat"]) if e["cat"] == "stream" else e["cat"]
         if e["cat"] == "inference":
             label = lanes.get(e["name"], label)
+        if e["cat"] == "pipeline" and "stage" in e["args"]:
+            label = f'stage {e["args"]["stage"]}'
         rows.setdefault((e["pid"]-1, label), []).append(e)
     height = 45 + len(rows)*27
     pieces = [f'<svg role="img" aria-label="Host timeline by rank and category" viewBox="0 0 1000 {height}">']
@@ -67,6 +69,10 @@ def _timeline(events):
             if e["cat"] == "inference":
                 color = colors.get(label, color)
             title = f'Rank {rank} · {e["name"]} · {e["dur"]/1000:.4f} ms'
+            if e["cat"] == "pipeline":
+                color = {"pipeline forward":"#107469", "pipeline backward":"#6769ad",
+                         "pipeline head":"#e29945"}.get(e["name"], color)
+                title += f' · {label} · microbatch {e["args"].get("microbatch")}'
             pieces.append(f'<rect x="{x:.2f}" y="{y}" width="{w:.2f}" height="16" rx="2" fill="{color}">'
                           f'<title>{escape(title)}</title></rect>')
     return "".join(pieces) + "</svg>"
@@ -171,6 +177,19 @@ def render(path, ranks, events, skew):
                                 "Retained after forward (bytes)", "Peak live bytes"], rows))
             text.append("<p>Largest retained forward payload and peak logical stream buffers during training. "
                         "The peak includes queued uses and excludes cached buffers and driver workspace.</p>")
+        windows = [s["pipeline"] for s in resident if s.get("pipeline")]
+        if windows:
+            elapsed = sum(w["elapsed_ns"] for w in windows)
+            overlap = sum(w["overlap_ns"] for w in windows)
+            text.append("<h3>Pipeline overlap</h3>")
+            text.append(_table(["Schedule", "Windows", "Overlap (ms)", "Share of window time",
+                                "Peak active stages", "Peak saved batches by stage"],
+                               [("1F1B", len(windows), f"{overlap/1e6:,.2f}", f"{overlap/max(elapsed,1):.1%}",
+                                 max(w["peak_concurrency"] for w in windows),
+                                 ", ".join(map(str, windows[-1]["peak_saved"])))]))
+            text.append("<p>Overlap counts time with at least two stage workers active, including copies and "
+                        "submission waits. GPU utilization requires device timestamps. In the timeline, green "
+                        "marks forward work, purple marks backward work and gold marks the tied head.</p>")
         stages = [s["shards"] for s in resident if s.get("shards")]
         if stages:
             text.append("<h3>Layer placement after the last update</h3>")

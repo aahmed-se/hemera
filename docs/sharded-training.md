@@ -1,8 +1,8 @@
-# Sharded training in Hemera 0.51
+# Sharded training in Hemera 0.52
 
 Split a dense decoder or a LoRA or QLoRA model across local devices. Each stage owns a consecutive group of decoder blocks. Its trainable weights, gradients and optimizer slots live on the same stream. Each weight has a single owner. This can help when an entire model no longer fits on one GPU.
 
-The stages run sequentially in one Python process. At each boundary Hemera copies the FP32 hidden state through host memory. During backward it sends the matching gradient in the opposite direction. There is no pipeline overlap, peer-to-peer GPU copy, NCCL, RDMA or CUDA dependency. The data-parallel trainer in `mini_gpt.pretrain` still replicates model weights on each worker.
+By default the stages run sequentially in one Python process. With two or more microbatches per update, enable [pipeline training](pipeline.md) to overlap work across stages. At each boundary Hemera copies the FP32 hidden state through host memory. During backward it sends the matching gradient in the opposite direction. Neither schedule uses peer-to-peer GPU copies, NCCL, RDMA or CUDA. The data-parallel trainer in `mini_gpt.pretrain` still replicates model weights on each worker.
 
 ## Plan before allocating devices
 

@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from itertools import accumulate
-from typing import TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from . import nn, profiler
 from ._grouped_attention import GroupedAttention
@@ -10,8 +10,11 @@ from ._reverse import record
 from .mesh import DeviceMesh
 from .quantization import QuantizedWeight
 from .resident import ResidentLM
-from .streams import Stream
+from .streams import Stream, StreamTensor
 from .tensor import _shape
+
+if TYPE_CHECKING:
+    from ._pipeline import PipelineResult
 
 
 class _ShardPlan(TypedDict):
@@ -21,6 +24,7 @@ class _ShardPlan(TypedDict):
     total_bytes: int
     max_rank_bytes: int
     boundary_bytes_per_microbatch: int
+    pipeline: NotRequired[dict]
 
 
 def plan_shards(
@@ -31,6 +35,7 @@ def plan_shards(
     optimizer="adamw",
     batch_size=1,
     sequence_length=None,
+    pipeline_microbatches: int | None = None,
 ) -> _ShardPlan:
     """Plan persistent FP32 training payloads and boundary traffic without opening devices."""
     if type(model) not in (nn.DecoderConfig, nn.CausalLM, nn.AdapterLM):
@@ -119,7 +124,7 @@ def plan_shards(
         )
         start += n
     hops = ranks - 1 + int(cfg.tie_embeddings)
-    return _ShardPlan(
+    plan = _ShardPlan(
         layer_counts=counts,
         output_rank=output,
         shards=parts,
@@ -127,6 +132,19 @@ def plan_shards(
         max_rank_bytes=max(r["total_bytes"] for r in parts),
         boundary_bytes_per_microbatch=2 * hops * batch_size * time * width * 4,
     )
+
+    if pipeline_microbatches is not None:
+        if type(pipeline_microbatches) is not int or pipeline_microbatches < 1:
+            raise ValueError("Expected a positive pipeline microbatch count")
+        plan["pipeline"] = dict(
+            schedule="1f1b",
+            microbatches=pipeline_microbatches,
+            peak_saved=[
+                min(pipeline_microbatches, ranks - r + int(cfg.tie_embeddings)) for r in range(ranks)
+            ],
+            boundary_bytes_per_update=plan["boundary_bytes_per_microbatch"] * pipeline_microbatches,
+        )
+    return plan
 
 
 def _parameters(cfg):
@@ -245,16 +263,31 @@ class ShardedLM(ResidentLM):
             _shape((batch, time, size))
         weights = self._frozen or self._weights
         x = weights["embedding.weight"].gather_rows(ids)
-        first = 0
         for rank, stream in enumerate(self.streams):
-            x = self._move(x, stream)
-            plan = self._plans.get(stream)
-            if plan is None or (plan.batch, plan.time) != (batch, time):
-                plan = GroupedAttention(stream, self.config, batch, time, self._tile_rows)
-                self._plans[stream] = plan
-            x = self._run_blocks(x, plan, range(first, self._stops[rank]))
-            first = self._stops[rank]
+            x = self._stage_blocks(rank, self._move(x, stream))
         return nn.rms_norm(self._move(x, self.output_stream), weights["norm.weight"])
+
+    def _stage_blocks(self, rank, x):
+        batch, time, _ = x.shape
+        stream = self.streams[rank]
+        plan = self._plans.get(stream)
+        if plan is None or (plan.batch, plan.time) != (batch, time):
+            plan = GroupedAttention(stream, self.config, batch, time, self._tile_rows)
+            self._plans[stream] = plan
+        first = self._stops[rank - 1] if rank else 0
+        return self._run_blocks(x, plan, range(first, self._stops[rank]))
+
+    def pipeline_backward[B, T](
+        self, microbatches: Sequence[tuple[StreamTensor[B, T], StreamTensor[B, T]]]
+    ) -> PipelineResult:
+        """Accumulate gradients of the valid-token mean using a bounded 1F1B schedule.
+
+        Supply (IDs, labels) on the input and output streams. Use the model and
+        streams exclusively until this returns. Call optimizer.step() once after.
+        """
+        from ._pipeline import pipeline_backward
+
+        return pipeline_backward(self, microbatches)
 
     def synchronize(self):
         for stream in self.streams:
