@@ -151,7 +151,7 @@ class InferenceServer:
                  tokenizer: ByteTokenizer | BPETokenizer | None = None,
                  max_batch_size: int = 8, max_batch_tokens: int | None = None, page_size: int = 4,
                  num_pages: int | None = None, max_requests: int = 32, max_tokens: int = 256,
-                 timeout: float = 60., api_key: str | None = None, profile=None):
+                 timeout: float = 60., api_key: str | None = None, profile=None, device: str | None = None):
         if not isinstance(model_id, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", model_id):
             raise ValueError("Expected a short model ID of letters, digits, dots, dashes or underscores")
         if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
@@ -169,7 +169,7 @@ class InferenceServer:
         self._timeout = timeout
         capacity = _positive("max_requests", max_requests)
         batch = ContinuousBatcher(model, max_batch_size=max_batch_size, max_batch_tokens=max_batch_tokens,
-                                  page_size=page_size, num_pages=num_pages)
+                                  page_size=page_size, num_pages=num_pages, device=device)
         self._scheduler = Scheduler(batch, self.tokenizer, capacity, profile)
         self._clients: set[asyncio.Task] = set()
         self._socket: asyncio.Server | None = None
@@ -190,7 +190,11 @@ class InferenceServer:
         if self._used:
             raise RuntimeError("Create a new InferenceServer for each listener")
         self._used = True
-        self._socket = await asyncio.start_server(self._accept, host, port, limit=_HEADER_BYTES)
+        try:
+            self._socket = await asyncio.start_server(self._accept, host, port, limit=_HEADER_BYTES)
+        except BaseException:
+            self._scheduler.batch.close()
+            raise
         worker = asyncio.create_task(self._scheduler.run(), name="hemera-batcher")
         try:
             yield self
@@ -202,6 +206,7 @@ class InferenceServer:
                 task.cancel()
             await asyncio.gather(*self._clients, return_exceptions=True)
             await worker
+            self._scheduler.batch.close()
             await self._socket.wait_closed()
             self._socket = None
 

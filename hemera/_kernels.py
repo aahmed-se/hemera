@@ -32,12 +32,14 @@ class Op(IntEnum):
     NLL = 18
     NLL_BACK = 19
     MUON = 20   # Metal computes the whole direction as one graph.
+    UNIT = 21   # CPU and WebGPU use existing stream products after normalization.
     CAUSAL = 22
     ROUND16 = 23
     SWIGLU = 24
     SWIGLU_GATE = 25
     SWIGLU_UP = 26
-    UNIT = 21   # CPU and WebGPU use existing stream products after normalization.
+    PAGED_ROPE = 27
+    PAGED_ATTENTION = 28
 
 
 def _reference(op, rows, cols, x, p):
@@ -126,22 +128,27 @@ def dispatch(device, op, rows, cols, inputs, params, out):
             out.data = _leaf(out.shape, result)
         else:
             out.data._packed()[:] = result
-    elif device == METAL:
+    else:
+        out.data = gpu_op(device, op, out.shape, data, params, dest=out.data, layout=(rows, cols))
+
+
+def gpu_op(device, op, shape, data=(), params=(), *, dest=None, layout=None):
+    """Dispatch on private buffers owned by a stream worker or a locked decoder."""
+    rows, cols = layout or shape
+    if device == METAL:
         from .metal import MetalTensor
         handle = _native.metal_graph(op, rows, cols, [t._handle() for t in data], params,
-                                     out.data._handle() if out.data is not None else 0)
-        if out.data is None:
-            out.data = MetalTensor._owned(handle, out.shape, False)
-    else:
-        from .webgpu import _get_engine, GPUTensor
-        engine = _get_engine(device.backend, device.adapter_index)
-        with engine.lock:
-            buf = (out.data._live() if out.data is not None else
-                   engine.device.create_buffer(size=prod(out.shape) * 4, usage=engine.usage.STORAGE |
-                                               engine.usage.COPY_SRC | engine.usage.COPY_DST))
-            _webgpu(engine, op, rows, cols, [t._live() for t in data], params, buf)
-            if out.data is None:
-                out.data = GPUTensor._owned(engine, buf, out.shape, False)
+                                     dest._handle() if dest is not None else 0)
+        return dest if dest is not None else MetalTensor._owned(handle, shape, False)
+
+    from .webgpu import _get_engine, GPUTensor
+    engine = _get_engine(device.backend, device.adapter_index)
+    with engine.lock:
+        buf = (dest._live() if dest is not None else
+               engine.device.create_buffer(size=prod(shape) * 4, usage=engine.usage.STORAGE |
+                                           engine.usage.COPY_SRC | engine.usage.COPY_DST))
+        _webgpu(engine, op, rows, cols, [t._live() for t in data], params, buf)
+        return dest if dest is not None else GPUTensor._owned(engine, buf, shape, False)
 
 
 # Generate one WebGPU program per operation. No shape, step number, or user
@@ -188,6 +195,13 @@ def _body(op):
         return """
         for (var t=0u; t<u32(p.a); t++) { dst[t*p.cols+i] = 0.0; }
         for (var r=0u; r<p.rows; r++) { dst[u32(y[r])*p.cols+i] += x[r*p.cols+i]; }
+        """
+    if op == Op.PAGED_ROPE:
+        return """
+        let j = i % u32(p.a);
+        let angle = y[i / p.cols] / pow(p.b, f32(j - j%2u) / p.a);
+        let sign = select(-1.0, 1.0, j%2u == 1u);
+        dst[i] = x[i] * cos(angle) + sign * x[i ^ 1u] * sin(angle);
         """
     if op == Op.ROPE:
         return """
@@ -280,20 +294,66 @@ fn main(@builtin(local_invocation_index) lane: u32) {
 """
 
 
+# One workgroup per query head. Page addresses come from the per-tick
+# metadata. Online softmax keeps only the running maximum, mass and vector.
+_PAGED = """
+var<workgroup> partial: array<f32, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let i = group.y * (p.width / 64u) + group.x;
+    let d = u32(p.a);
+    let heads = p.cols / d;
+    let row = i / heads;
+    if (row >= p.rows) { return; }
+    let base = i * d;
+    let kv = (i % heads) / u32(p.b) * d;
+    let block = u32(p.c);
+    let last = w[2u * row];
+    let table = w[2u * row + 1u];
+    var peak = -3.40282346e38;
+    var total = 0.0;
+    for (var j=lane; j<d; j+=64u) { dst[base+j] = 0.0; }
+    for (var t=0u; t<=last; t++) {
+        let physical = w[table+t/block] * block + t%block;
+        let src = physical * u32(p.d) + kv;
+        var dot = 0.0;
+        for (var j=lane; j<d; j+=64u) { dot += x[base+j] * y[src+j]; }
+        partial[lane] = dot;
+        workgroupBarrier();
+        for (var step=32u; step>0u; step/=2u) {
+            if (lane < step) { partial[lane] += partial[lane+step]; }
+            workgroupBarrier();
+        }
+        let score = partial[0] * inverseSqrt(p.a);
+        workgroupBarrier();
+        let new_peak = max(peak, score);
+        let old = exp(peak-new_peak);
+        let add = exp(score-new_peak);
+        for (var j=lane; j<d; j+=64u) { dst[base+j] = old*dst[base+j] + add*z[src+j]; }
+        total = old*total + add;
+        peak = new_peak;
+    }
+    for (var j=lane; j<d; j+=64u) { dst[base+j] /= total; }
+}
+"""
+
+
 @lru_cache(maxsize=64)
 def _pipeline(engine, op, count):
     def element(name):
+        if name == "w":
+            return "u32"
         return "i32" if name == "y" and op in (Op.GATHER, Op.SCATTER, Op.NLL, Op.NLL_BACK) else "f32"
 
     buffers = [f"@group(0) @binding({i+1}) var<storage,read> {name}: array<{element(name)}>;"
-               for i, name in enumerate("xyz"[:count])]
+               for i, name in enumerate("xyzw"[:count])]
     source = f"""
     struct Params {{ rows:u32, cols:u32, n:u32, width:u32, a:f32, b:f32, c:f32, d:f32 }}
     @group(0) @binding(0) var<storage,read> p: Params;
     {' '.join(buffers)}
     @group(0) @binding({count+1}) var<storage,read_write> dst: array<f32>;
     """
-    source += _UNIT if op == Op.UNIT else f"""
+    source += _UNIT if op == Op.UNIT else _PAGED if op == Op.PAGED_ATTENTION else f"""
     @compute @workgroup_size(64)
     fn main(@builtin(global_invocation_id) pos: vec3<u32>) {{
         let i = pos.y * p.width + pos.x;
@@ -314,6 +374,8 @@ def _webgpu(engine, op, rows, cols, buffers, params, dst):
     else:
         count = rows * cols
     groups = 1 if op == Op.UNIT else (count + 63) // 64
+    if op == Op.PAGED_ATTENTION:
+        groups = rows * (cols // int(params[0]))
     width = min(groups, engine.limit)
     header = engine.upload(struct.pack("4I4f", rows, cols, count, width * 64, *params, *([0.] * (4-len(params)))))
     engine.dispatch(pipeline, (header, *buffers, dst), width, (groups + width - 1) // width)

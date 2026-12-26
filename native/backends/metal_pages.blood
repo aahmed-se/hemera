@@ -1,0 +1,97 @@
+namespace hemera
+
+// Copy runs of adjacent rows directly between MTLBuffers. The CPU knows
+// addresses in the page table, never the key or value vectors themselves.
+priv fn copy_rows(src: Object, dst: Object, cols: u64, rows: [u64]) needs { MetalSys } fails { Error } {
+    let _ = count([rows.len(), cols])?
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let stride = cols * 4
+        if src.raw == 0 || dst.raw == 0 || src.raw == dst.raw ||
+                MetalSys.length(src) != rows.len() * stride { fail Error.Shape }
+        let capacity = MetalSys.length(dst) / stride
+        for index in rows { if index >= capacity { fail Error.Shape } }
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let queue = require_object(MetalSys.queue(device))?
+        defer MetalSys.release(queue)
+        let cmd = require_object(MetalSys.command(queue))?
+        let enc = require_object(MetalSys.blit(cmd))?
+        let i = 0u64
+        while i < rows.len() {
+            let j = i + 1
+            while j < rows.len() && rows[j] == rows[j - 1] + 1 { j += 1 }
+            MetalSys.blit_copy(enc, src, i * stride, dst, rows[i] * stride, (j - i) * stride)
+            i = j
+        }
+        MetalSys.end_blit(enc)
+        MetalSys.commit(cmd)
+        MetalSys.wait(cmd)
+        if MetalSys.status(cmd) != 4 { fail Error.BackendUnavailable }
+    } else { fail Error.BackendUnavailable }
+}
+
+@export("hm_metal_copy_rows")
+pub fn metal_copy_rows(src: u64, dst: u64, cols: u64, rows: [u64]) -> i32 {
+    provide { MetalSys } {
+        try {
+            copy_rows(Object { raw: src }, Object { raw: dst }, cols, rows)?
+            0
+        } catch { err => status(err) }
+    }
+}
+
+priv fn page_shape(a: u64, b: u64, c: u64) -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let shape = graph_shape(a, b)?
+        MetalGraphSys.push(shape, MetalGraphSys.number(MetalGraphSys.number_class(), c))
+        return shape
+    }
+    fail Error.BackendUnavailable
+}
+
+// Each KV head owns a matrix. Fold its query group into the query axis
+// instead of expanding the entire KV history to the number of query heads.
+priv fn graph_page_attention(g: Object, x: [Object], rows: u64, width: u64, p: [f32])
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let dtype = 0x10000020u32
+        let keys = p[2].to_u64()
+        let heads = p[3].to_u64()
+        let kv = p[4].to_u64()
+        let group = heads / kv
+        let d = width / heads
+        let qi = MetalGraphSys.reshape(g, x[3], graph_vector(rows)?, 0)
+        let ki = MetalGraphSys.reshape(g, x[4], graph_vector(keys)?, 0)
+        let query = MetalGraphSys.gather(g, x[0], qi, 0, 0, 0)
+        let q3 = MetalGraphSys.reshape(g, query, page_shape(rows, kv, group * d)?, 0)
+        let q = MetalGraphSys.reshape(g, MetalGraphSys.transpose(g, q3, 0, 1, 0),
+            page_shape(kv, rows * group, d)?, 0)
+        let shape = page_shape(keys, kv, d)?
+        let k = MetalGraphSys.reshape(g, MetalGraphSys.gather(g, x[1], ki, 0, 0, 0), shape, 0)
+        let v = MetalGraphSys.reshape(g, MetalGraphSys.gather(g, x[2], ki, 0, 0, 0), shape, 0)
+        let kt = MetalGraphSys.transpose(g, MetalGraphSys.transpose(g, k, 0, 1, 0), 1, 2, 0)
+        let dot = MetalGraphSys.mm(g, q, kt, 0)
+        let scale = MetalGraphSys.scalar(g, 1.0f64 / std.f32.sqrt(d.to_f32()).to_f64(), dtype)
+        let scores = MetalGraphSys.mul(g, dot, scale, 0)
+        let limits = graph_shape(rows * group, keys)?
+        let i = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 0, limits, 0), dtype, 0)
+        let j = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 1, limits, 0), dtype, 0)
+        let size = MetalGraphSys.scalar(g, group.to_f64(), dtype)
+        // Every tile references one shared index vector for the full segment.
+        // p[5] is the end of this tile, so later keys must remain masked.
+        let history = MetalGraphSys.scalar(g, (p[5].to_u64() - rows).to_f64(), dtype)
+        let pos = MetalGraphSys.add(g, history, MetalGraphSys.floor(g, MetalGraphSys.div(g, i, size, 0), 0), 0)
+        let mask = MetalGraphSys.ge(g, pos, j, 0)
+        let blocked = MetalGraphSys.scalar(g, -3.40282346e38f64, dtype)
+        let masked = MetalGraphSys.select_value(g, mask, scores, blocked, 0)
+        let centered = MetalGraphSys.sub(g, masked, MetalGraphSys.maximum(g, masked, 2, 0), 0)
+        let exp = MetalGraphSys.exp(g, centered, 0)
+        let probs = MetalGraphSys.div(g, exp, MetalGraphSys.sum(g, exp, 2, 0), 0)
+        let mixed = MetalGraphSys.mm(g, probs, MetalGraphSys.transpose(g, v, 0, 1, 0), 0)
+        let result = MetalGraphSys.reshape(g, mixed, page_shape(kv, rows, group * d)?, 0)
+        return MetalGraphSys.reshape(g, MetalGraphSys.transpose(g, result, 0, 1, 0), graph_shape(rows, width)?, 0)
+    }
+    fail Error.BackendUnavailable
+}

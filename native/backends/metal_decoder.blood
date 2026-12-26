@@ -10,21 +10,23 @@ priv fn graph_vector(n: u64) -> Object needs { MetalGraphSys } fails { Error } {
 }
 
 // Rows flatten all leading dimensions. Reset the rotary position at every sequence boundary.
-priv fn graph_rope(g: Object, x: Object, p: [f32], rows: u64, cols: u64, shape: Object)
+priv fn graph_rope(g: Object, inputs: [Object], p: [f32], rows: u64, cols: u64, shape: Object)
         -> Object needs { MetalGraphSys } fails { Error } {
     if std.os.target() is .MacOs {
         let dtype = 0x10000020u32
+        let x = inputs[0]
         let time = MetalGraphSys.scalar(g, p[0].to_f64(), dtype)
         let base = MetalGraphSys.scalar(g, p[1].to_f64(), dtype)
-        let direction = MetalGraphSys.scalar(g, p[2].to_f64(), dtype)
+        let direction = MetalGraphSys.scalar(g, if inputs.len() == 2 { 1.0f64 } else { p[2].to_f64() }, dtype)
         let i = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 0, shape, 0), dtype, 0)
         let j = MetalGraphSys.cast_type(g, MetalGraphSys.coord(g, 1, shape, 0), dtype, 0)
-        let pos = MetalGraphSys.modulo(g, i, time, 0)
+        let pos = if inputs.len() == 2 { inputs[1] } else { MetalGraphSys.modulo(g, i, time, 0) }
+        let width = if inputs.len() == 2 { time } else { MetalGraphSys.scalar(g, cols.to_f64(), dtype) }
+        if inputs.len() == 2 { j = MetalGraphSys.modulo(g, j, width, 0) }
         let two = MetalGraphSys.scalar(g, 2.0f64, dtype)
         let one = MetalGraphSys.scalar(g, 1.0f64, dtype)
         let odd = MetalGraphSys.modulo(g, j, two, 0)
-        let exponent = MetalGraphSys.div(g, MetalGraphSys.sub(g, j, odd, 0),
-            MetalGraphSys.scalar(g, cols.to_f64(), dtype), 0)
+        let exponent = MetalGraphSys.div(g, MetalGraphSys.sub(g, j, odd, 0), width, 0)
         let angle = MetalGraphSys.div(g, pos, MetalGraphSys.power(g, base, exponent, 0), 0)
         let sign = MetalGraphSys.mul(g, direction, MetalGraphSys.sub(g, MetalGraphSys.mul(g, two, odd, 0), one, 0), 0)
         let pairs = MetalGraphSys.reshape(g, x, graph_shape(rows * cols / 2, 2)?, 0)
@@ -83,7 +85,7 @@ priv fn decoder_expr(g: Object, op: i32, x: [Object], p: [f32], rows: u64, cols:
             let blocked = MetalGraphSys.scalar(g, -3.40282346e38f64, dtype)
             return MetalGraphSys.select_value(g, MetalGraphSys.ge(g, row, j, 0), x[0], blocked, 0)
         }
-        if op == 15 { return graph_rope(g, x[0], p, rows, cols, shape)? }
+        if op == 15 { return graph_rope(g, x, p, rows, cols, shape)? }
         if op == 16 || op == 17 {
             let ids = MetalGraphSys.reshape(g, x[1], graph_vector(rows)?, 0)
             if op == 16 { return MetalGraphSys.gather(g, x[0], ids, 0, 0, 0) }

@@ -17,7 +17,7 @@ def generate(args):
         model = hm.nn.AdapterLM.load_adapter(model, args.adapter / "adapter.safetensors")
     elif args.format:
         model = hm.nn.QuantizedLM(model, args.format)
-    batch = hm.ContinuousBatcher(model, page_size=args.page_size, num_pages=args.pages,
+    batch = hm.ContinuousBatcher(model, device=args.device, page_size=args.page_size, num_pages=args.pages,
                                  max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens)
     prompts = args.prompt or ["The model ", "We train ", "A tensor "]
     sequences = [hm.ByteTokenizer.encode(p) for p in prompts]
@@ -34,12 +34,13 @@ def generate(args):
     if trace is not None:
         trace.save(args.profile)
         hm.profiler.merge(args.profile, 1)
-    return dict(text=[hm.ByteTokenizer.decode(ids) for ids in sequences],
+    return dict(device=str(batch.cache.device), transfers=batch.cache.transfers, text=[hm.ByteTokenizer.decode(ids) for ids in sequences],
                 stats=asdict(batch.stats), pool_bytes=batch.cache.nbytes, weight_bytes=batch.cache.weight_bytes)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", default="cpu", help="cpu, metal, webgpu, vulkan:N or nvidia:N")
     parser.add_argument("--base", type=Path, help="Dense or packed mini-GPT checkpoint")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--adapter", type=Path, help="Fine-tuning run directory")

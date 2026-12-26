@@ -1,4 +1,4 @@
-"""Synchronous CPU inference. A scheduler tick issues one ragged Blood forward pass."""
+"""Continuous batching over slot-based decoder state on CPU and GPU."""
 from array import array
 from collections import deque
 from heapq import nlargest
@@ -9,7 +9,9 @@ import math
 import operator
 import random
 from threading import RLock
-from typing import Literal
+from typing import Literal, Protocol, Self
+
+from .devices import CPU, Device, _WEBGPU
 
 from . import _native, profiler
 from .dtypes import float32
@@ -97,6 +99,55 @@ def _snapshot(model, page_size, pages, slots):
     return layout, values, codes
 
 
+@dataclass(frozen=True, slots=True)
+class DecodeChunk:
+    tokens: list[int]
+    ready: bool
+    replay: bool = False
+
+
+class DecodeState(Protocol):
+    """Exclusive state for a batcher. Capacity units are defined by the model.
+
+    chunk selects up to budget new IDs. append returns one row per slot in
+    insertion order. advance chooses which inputs survive a generation step.
+    """
+    max_sequences: int
+    vocab_size: int
+    token_limit: int
+    capacity: int
+    device: Device
+
+    @property
+    def used_units(self) -> int: ...
+    @property
+    def nbytes(self) -> int: ...
+    @property
+    def weight_bytes(self) -> int: ...
+    @property
+    def transfers(self) -> dict[str, int]: ...
+    def reservation(self, prompt_length: int, steps: int) -> int: ...
+    def prepare(self, prompt: list[int]) -> list[int]: ...
+    def chunk(self, slot: int, window: list[int], budget: int) -> DecodeChunk: ...
+    def advance(self, window: list[int], token: int) -> list[int]: ...
+    def append(self, chunks: Mapping[int, Iterable[int]]) -> Tensor[int, int]: ...
+    def release(self, slot: int) -> None: ...
+    def close(self) -> None: ...
+
+
+def _placement(device):
+    backend = get_backend()
+    if device is None and backend in _WEBGPU:
+        from .webgpu import _index
+        device = Device(backend, _index.get())
+    if device is None:
+        device = "metal" if backend == "metal" else "cpu"
+    target = Device(device)
+    if target != CPU:
+        return target, str(target)
+    return CPU, backend if backend in ("reference", "parallel", "accelerate") else "reference"
+
+
 class PagedKVCache:
     """Fixed page pool and immutable inference snapshot shared by numbered slots.
 
@@ -104,13 +155,17 @@ class PagedKVCache:
     sequence or replaying a shifted window. All returned logits are untracked.
     """
     def __init__(self, model: CausalLM, *, page_size: int = 16, num_pages: int | None = None,
-                 max_sequences: int = 1):
+                 max_sequences: int = 1, device: str | None = None):
         if not isinstance(model, CausalLM):
             raise TypeError("Expected a CausalLM")
-        self.backend = get_backend()
-        if self.backend not in ("reference", "parallel", "accelerate") or _mixed.get():
-            raise ValueError("Paged inference requires a CPU backend without autocast")
+        if _mixed.get():
+            raise ValueError("Paged inference requires autocast to be disabled")
+        self.device, self.backend = _placement(device)
+        if self.device != CPU and type(model) is not CausalLM:
+            raise ValueError("GPU paging supports dense FP32 models only. Use CPU for packed weights or adapters")
         cfg = self.config = model.config
+        self.vocab_size = cfg.vocab_size
+        self.token_limit = _LIMIT // max(cfg.hidden, cfg.width)
         self.page_size = _positive("page_size", page_size)
         self.max_sequences = _positive("max_sequences", max_sequences)
         if num_pages is None:
@@ -120,19 +175,79 @@ class PagedKVCache:
             raise ValueError("Expected at least one page per slot and a uint64 context length")
         cells = num_pages * page_size * cfg.layers * 2 * cfg.kv_heads * (cfg.width // cfg.heads)
         _shape((cells,))
-        self._layout, self._weights, self._codes = _snapshot(model, page_size, num_pages, max_sequences)
+        self.capacity = num_pages
+        self._nbytes = 4 * cells
+        self._layout, weights, self._codes = _snapshot(model, page_size, num_pages, max_sequences)
+        self._weight_bytes = 4 * len(weights) + len(self._codes)
         self._state = array("Q", [0]) * (max_sequences + 2 * num_pages)
-        self._pool = _native.zeros(cells)
+        self._gpu = None
+        self._closed = False
         self._lock = RLock()
+        if self.device == CPU:
+            self._weights = weights
+            self._pool = _native.zeros(cells)
+        else:
+            from ._gpu_pages import GPUDecoder
+            self._gpu = GPUDecoder(cfg, self.device, self._layout, weights)
 
     @property
     def nbytes(self) -> int:
-        """KV pool bytes, excluding page metadata and the weight snapshot."""
-        return 4 * len(self._pool)
+        return self._nbytes
 
     @property
     def weight_bytes(self) -> int:
-        return 4 * len(self._weights) + len(self._codes)
+        return self._weight_bytes
+
+    @property
+    def transfers(self) -> dict[str, int]:
+        """Logical payloads only. Excludes dispatch headers and driver traffic."""
+        gpu = self._gpu
+        return dict(model_upload_bytes=self.weight_bytes if gpu else 0,
+                    input_bytes=gpu.input_bytes if gpu else 0, logit_bytes=gpu.output_bytes if gpu else 0)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._gpu is not None:
+                self._gpu.close()
+            else:
+                del self._weights, self._pool, self._codes
+            self._state = array("Q", [0]) * len(self._state)
+
+    def __enter__(self):
+        if self._closed:
+            raise RuntimeError("Closed decode state")
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    @property
+    def used_units(self) -> int:
+        return self.num_pages - self.free_pages
+
+    def reservation(self, prompt_length: int, steps: int) -> int:
+        return self.pages_for(min(self.config.context_length, prompt_length + steps - 1))
+
+    def prepare(self, prompt: list[int]) -> list[int]:
+        return prompt[-self.config.context_length:]
+
+    def chunk(self, slot: int, window: list[int], budget: int) -> DecodeChunk:
+        start = self.length(slot)
+        replay = start == self.config.context_length
+        if replay:
+            # Sliding changes RoPE positions and all earlier hidden states.
+            self.release(slot)
+            start = 0
+        return DecodeChunk(window[start:start+budget], start+budget >= len(window), replay)
+
+    def advance(self, window: list[int], token: int) -> list[int]:
+        window.append(token)
+        if len(window) > self.config.context_length:
+            del window[0]
+        return window
 
     def pages_for(self, length: int) -> int:
         return (length + self.page_size - 1) // self.page_size
@@ -172,6 +287,8 @@ class PagedKVCache:
         batch = [(slot, _ids(ids, cfg.vocab_size)) for slot, ids in chunks.items()]
         shape = _shape((len(batch), cfg.vocab_size))
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Closed decode state")
             segments, tokens = array("Q"), array("Q")
             need = 0
             for slot, values in batch:
@@ -188,6 +305,11 @@ class PagedKVCache:
             _shape((len(tokens), max(cfg.width, cfg.hidden)))
             with profiler.record_function("paged forward", category="inference", backend=self.backend,
                                           sequences=len(batch), tokens=len(tokens), new_pages=need):
+                if self._gpu is not None:
+                    state = _native.paged_reserve(self._layout, segments, len(tokens), self._state)
+                    result = self._gpu.forward(state, segments, tokens)
+                    self._state = state
+                    return result
                 logits = _native.paged_step(self.backend, self._layout, self._weights, self._codes, segments,
                                             tokens, self._state, self._pool, math.prod(shape))
             return _leaf(shape, logits)
@@ -229,24 +351,42 @@ class _Request:
 
 
 class ContinuousBatcher:
-    """Admit requests between ticks, sharing a bounded pool and ragged CPU forward.
+    """Admit requests between ticks, sharing a bounded pool and decoder.
 
-    Admission reserves the maximum visible pages for each request. Physical
-    pages are allocated only when written. This makes progress possible even
-    when every active request grows at the same time.
+    Admission reserves each request's maximum state usage. The default
+    decoder allocates physical pages only when written. Custom state uses
+    the same counters in its own units.
     """
     def __init__(self, model: CausalLM, *, max_batch_size: int = 8, page_size: int = 16,
-                 num_pages: int | None = None, max_batch_tokens: int | None = None):
+                 num_pages: int | None = None, max_batch_tokens: int | None = None,
+                 device: str | None = None):
         slots = _positive("max_batch_size", max_batch_size)
         if num_pages is not None:
             slots = min(slots, _positive("num_pages", num_pages))
-        self.cache = PagedKVCache(model, page_size=page_size, num_pages=num_pages, max_sequences=slots)
-        cfg = self.cache.config
-        limit = _LIMIT // max(cfg.hidden, cfg.width)
+        cache = PagedKVCache(model, page_size=page_size, num_pages=num_pages, max_sequences=slots, device=device)
         if max_batch_tokens is None:
-            max_batch_tokens = min(limit, slots * min(64, cfg.context_length))
+            max_batch_tokens = min(cache.token_limit, slots * min(64, cache.config.context_length))
+        self._setup(cache, max_batch_tokens)
+
+    @classmethod
+    def from_state(cls, state: DecodeState, *, max_batch_tokens: int | None = None) -> Self:
+        """Take ownership of a fresh state. Do not share it with another batcher."""
+        self = cls.__new__(cls)
+        self._setup(state, max_batch_tokens)
+        return self
+
+    def _setup(self, state: DecodeState, max_batch_tokens):
+        slots = _positive("max_sequences", state.max_sequences)
+        _positive("capacity", state.capacity)
+        limit = _positive("token_limit", state.token_limit)
+        if state.used_units:
+            raise ValueError("Expected an empty decode state")
+        self.cache = state
+        self._closed = False
+        if max_batch_tokens is None:
+            max_batch_tokens = min(limit, slots * 64)
         self.max_batch_tokens = _positive("max_batch_tokens", max_batch_tokens)
-        _shape((min(slots, max_batch_tokens), cfg.vocab_size))
+        _shape((min(slots, max_batch_tokens), state.vocab_size))
         if self.max_batch_tokens > limit:
             raise ValueError(f"Batch token budget exceeds the decoder limit of {limit}")
         self._lock = RLock()
@@ -257,11 +397,28 @@ class ContinuousBatcher:
         self._next = self._reserved = self._completed = self._cancelled = 0
         self._steps = self._forwarded = self._generated = self._replays = self._peak = self._batch = 0
 
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            for key in [*self._active, *self._waiting]:
+                self.cancel(key)
+            self.cache.close()
+            self._closed = True
+
+    def __enter__(self):
+        if self._closed:
+            raise RuntimeError("Closed batcher")
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
     @property
     def stats(self) -> BatchStats:
         with self._lock:
             return BatchStats(len(self._waiting), len(self._active), self._completed, self._cancelled, self._steps,
-                              self._forwarded, self._generated, self._replays, self.cache.num_pages - self.cache.free_pages,
+                              self._forwarded, self._generated, self._replays, self.cache.used_units,
                               self._reserved, self._peak, self._batch)
 
     def __bool__(self):
@@ -271,19 +428,21 @@ class ContinuousBatcher:
     def submit(self, prompt: Iterable[int], max_new_tokens: int, *, temperature: float = 0.0,
                top_k: int | None = None, seed: int | None = None, eos_id: int | None = None) -> int:
         """Enqueue a nonempty prompt and return a unique request ID for this batcher."""
-        cfg = self.cache.config
+        vocab = self.cache.vocab_size
         steps = _positive("max_new_tokens", max_new_tokens)
-        window = _ids(prompt, cfg.vocab_size)[-cfg.context_length:]
-        pages = self.cache.pages_for(min(cfg.context_length, len(window) + steps - 1))
-        if pages > self.cache.num_pages:
-            raise BufferError(f"Request needs up to {pages} KV pages, pool has {self.cache.num_pages}")
+        ids = _ids(prompt, vocab)
+        units = _positive("reservation", self.cache.reservation(len(ids), steps))
+        if units > self.cache.capacity:
+            raise BufferError(f"Request needs {units} units of decoder state, capacity is {self.cache.capacity}")
         if not math.isfinite(temperature) or temperature < 0:
             raise ValueError("Expected a finite nonnegative temperature")
-        k = cfg.vocab_size if top_k is None else _positive("top_k", top_k)
-        if k > cfg.vocab_size or (eos_id is not None and (type(eos_id) is not int or not 0 <= eos_id < cfg.vocab_size)):
+        k = vocab if top_k is None else _positive("top_k", top_k)
+        if k > vocab or (eos_id is not None and (type(eos_id) is not int or not 0 <= eos_id < vocab)):
             raise ValueError("Invalid top_k or EOS token")
-        req = _Request(window, steps, temperature, k, eos_id, random.Random(seed), pages)
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Closed batcher")
+            req = _Request(self.cache.prepare(ids), steps, temperature, k, eos_id, random.Random(seed), units)
             key = self._next
             self._next += 1
             self._waiting[key] = req
@@ -293,7 +452,7 @@ class ContinuousBatcher:
         while self._waiting and self._free:
             key = next(iter(self._waiting))
             req = self._waiting[key]
-            if self._reserved + req.reservation > self.cache.num_pages:
+            if self._reserved + req.reservation > self.cache.capacity:
                 break
             req.slot = self._free.pop()
             self._reserved += req.reservation
@@ -337,24 +496,25 @@ class ContinuousBatcher:
         replays = 0
         for i, key in enumerate(keys):
             req = self._active[key]
-            start = self.cache.length(req.slot)
-            if start == self.cache.config.context_length:
-                # Sliding changes RoPE positions and earlier hidden states.
-                self.cache.release(req.slot)
-                start = 0
-                replays += 1
-            # Reserve at least one row for every other selected request.
-            stop = min(len(req.window), start + budget - (count - i - 1))
-            chunks[req.slot] = req.window[start:stop]
-            budget -= stop - start
-            if stop == len(req.window):
+            # Reserve at least one input row for every other selected request.
+            allowance = budget - (count - i - 1)
+            part = self.cache.chunk(req.slot, req.window, allowance)
+            if not 1 <= len(part.tokens) <= allowance:
+                raise ValueError("Invalid chunk size from decode state")
+            chunks[req.slot] = part.tokens
+            budget -= len(part.tokens)
+            replays += int(part.replay)
+            if part.ready:
                 ready.append((i, key))
-        scores = self.cache.append(chunks)._read()
+        output = self.cache.append(chunks)
+        if output.shape != (count, self.cache.vocab_size):
+            raise ValueError("Expected one logit row per selected slot")
+        scores = output._read()
         self._turns.rotate(-count if count < len(self._turns) else -1)
         self._steps += 1
         self._forwarded += self.max_batch_tokens - budget
         self._replays += replays
-        used = self.cache.num_pages - self.cache.free_pages
+        used = self.cache.used_units
         self._peak = max(self._peak, used)
         if trace is not None:
             trace.update(sequences=count, waiting=len(self._waiting), generated=len(ready),
@@ -362,7 +522,7 @@ class ContinuousBatcher:
                          reserved=self._reserved, pool_bytes=self.cache.nbytes)
         self._batch = max(self._batch, count)
         events = []
-        vocab = self.cache.config.vocab_size
+        vocab = self.cache.vocab_size
         for i, key in ready:
             req = self._active[key]
             choice = _sample_token(scores[i * vocab:(i + 1) * vocab], req.temperature, req.top_k, req.rng)
@@ -373,15 +533,13 @@ class ContinuousBatcher:
                 self._release(key)
                 self._completed += 1
             else:
-                req.window.append(choice)
-                if len(req.window) > self.cache.config.context_length:
-                    del req.window[0]
+                req.window = self.cache.advance(req.window, choice)
             events.append(TokenEvent(key, choice, reason))
         return events
 
 
 def generate_batch(model, prompts, max_new_tokens, *, max_batch_size=8, page_size=16,
-                   num_pages=None, max_batch_tokens=None, **sampling):
+                   num_pages=None, max_batch_tokens=None, device=None, **sampling):
     outputs = [_ids(prompt, model.config.vocab_size) for prompt in prompts]
     if type(max_new_tokens) is not int or max_new_tokens < 0:
         raise ValueError("Expected a nonnegative generation length")
@@ -393,11 +551,11 @@ def generate_batch(model, prompts, max_new_tokens, *, max_batch_size=8, page_siz
         # For a known workload the largest concurrent reservations suffice.
         sizes = (min(model.config.context_length, len(p) + max_new_tokens - 1) for p in outputs)
         num_pages = sum((n + page_size - 1) // page_size for n in nlargest(slots, sizes))
-    engine = ContinuousBatcher(model, max_batch_size=slots, page_size=page_size,
-                               num_pages=num_pages, max_batch_tokens=max_batch_tokens)
-    for prompt in outputs:
-        engine.submit(prompt, max_new_tokens, **sampling)
-    while engine:
-        for event in engine.step():
-            outputs[event.request_id].append(event.token_id)
+    with ContinuousBatcher(model, max_batch_size=slots, page_size=page_size, device=device,
+                           num_pages=num_pages, max_batch_tokens=max_batch_tokens) as engine:
+        for prompt in outputs:
+            engine.submit(prompt, max_new_tokens, **sampling)
+        while engine:
+            for event in engine.step():
+                outputs[event.request_id].append(event.token_id)
     return outputs

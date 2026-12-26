@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.37 (development) | [GPU-resident KV cache and attention](docs/gpu-inference.md) for dense FP32 decoders, shared decode state, per-device serving, transfer counters and cancellation tests |
 | 0.36 (development) | [CUDA-free inference server](docs/server.md) with a shared paged decoder, text and chat completions, SSE, stop strings, disconnect cancellation, capacity limits and metrics |
 | 0.35 (development) | [Graph compilation and kernel fusion](docs/compiler.md) with bounded execution plan reuse, fused gradients, stream SwiGLU, profiler counters and paired benchmarks |
 | 0.34 (development) | [Local expert parallelism](docs/experts.md) with host-staged dispatch and reverse, per-device streams, versioned weight caches, placement-independent checkpoints and per-worker profiling |

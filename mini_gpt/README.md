@@ -2,6 +2,10 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## GPU inference
+
+Run `python3.15 -m mini_gpt.generate --device metal --profile profiles/gpu` on a supported Mac. For a local HTTP endpoint, run `python3.15 -m mini_gpt.serve --device metal`. Replace `metal` with `webgpu`, `nvidia:0` or `vulkan:0` for a compatible device and the optional WebGPU extra. The [GPU guide](../docs/gpu-inference.md) describes dense model requirements and profiling.
+
 ## Generate several continuations
 
 ```sh
@@ -34,7 +38,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.36 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.37 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

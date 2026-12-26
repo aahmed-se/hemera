@@ -251,6 +251,8 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         8 => (0u64, 1u64),
         10 => (3u64, 4u64),
         15 => (1u64, 3u64),
+        27 => (2u64, 2u64),
+        28 => (5u64, 6u64),
         19 | 25 => (3u64, 0u64),
         20 => (1u64, 2u64),
         _ => { fail Error.Shape }
@@ -265,6 +267,18 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
     if (op == 13 || op == 14) && p[0] <= 0.0f32 { fail Error.Shape }
     if op == 15 && (cols % 2 != 0 || p[0] < 1.0f32 || p[0] > rows.to_f32() ||
             rows % p[0].to_u64() != 0 || p[1] <= 0.0f32) { fail Error.Shape }
+    if op == 27 && (p[0] < 2.0f32 || p[0] > cols.to_f32() || std.f32.floor(p[0]) != p[0] ||
+            p[0].to_u64() % 2 != 0 || cols % p[0].to_u64() != 0 || p[1] <= 0.0f32) { fail Error.Shape }
+    if op == 28 {
+        for value in p {
+            if value < 1.0f32 || value > MAX_ITEMS.to_f32() || std.f32.floor(value) != value { fail Error.Shape }
+        }
+        if rows > p[0].to_u64() || rows > p[5].to_u64() || p[5] > p[2] || p[2] > p[1] ||
+                cols % p[3].to_u64() != 0 || p[3].to_u64() % p[4].to_u64() != 0 { fail Error.Shape }
+        let _ = count([p[0].to_u64(), cols])?
+        let _ = count([p[1].to_u64(), cols / p[3].to_u64() * p[4].to_u64()])?
+        let _ = count([rows, p[3].to_u64(), p[2].to_u64()])?
+    }
     let vocab = rows
     if op == 16 || op == 17 {
         if p[0] < 1.0f32 || p[0] > MAX_ITEMS.to_f32() || std.f32.floor(p[0]) != p[0] { fail Error.Shape }
@@ -298,9 +312,17 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         let x: Vec<Object> = []
         for i in 0..handles.len() {
             let raw = handles[i]
-            let ids = op >= 16 && op <= 19 && i == 1
+            let ids = (op >= 16 && op <= 19 && i == 1) || (op == 28 && i >= 3)
             let r = if op == 11 { 1u64 } else if op == 16 && i == 0 { vocab } else { rows }
-            let c = if op == 9 || ids || (op == 19 && i == 2) { 1u64 } else { cols }
+            let c = if op == 9 || ids || (op == 19 && i == 2) || (op == 27 && i == 1) { 1u64 } else { cols }
+            if op == 28 {
+                if i == 0 { r = p[0].to_u64() }
+                if i == 1 || i == 2 {
+                    r = p[1].to_u64()
+                    c = cols / p[3].to_u64() * p[4].to_u64()
+                }
+                if i == 4 { r = p[2].to_u64() }
+            }
             let dtype = if ids { 0x20000020u32 } else { 0x10000020u32 }
             let buf = Object { raw }
             if raw == 0 || raw == dst || MetalSys.length(buf) != r * c * 4 { fail Error.Shape }
@@ -309,7 +331,9 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
             bind_graph(feeds, tensor, buf, in_shape, dtype)?
             x.push(tensor)
         }
-        let y = if op <= 12 || op >= 24 { graph_expr(g, op, x, p, out_shape)? }
+        let y = if op == 28 { graph_page_attention(g, x, rows, cols, p)? }
+                else if op == 27 { graph_rope(g, x, p, rows, cols, out_shape)? }
+                else if op <= 12 || op >= 24 { graph_expr(g, op, x, p, out_shape)? }
                 else if op == 20 { graph_muon(g, x[0], rows, cols, p[0], p[1].to_u64())? }
                 else { decoder_expr(g, op, x, p, rows, cols, out_shape)? }
         let out = if dst == 0 { require_object(MetalSys.output(device, a * b * 4, 0))? } else { Object { raw: dst } }

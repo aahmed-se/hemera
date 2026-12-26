@@ -41,6 +41,7 @@ class Scheduler:
                     rejected=self.rejected, failed=self.errors, generated_tokens=self.tokens,
                     mean_first_token_ms=1000 * self._ttft / self._first if self._first else None,
                     mean_completion_ms=1000 * self._latency / self.completed if self.completed else None,
+                    device=str(self.batch.cache.device), transfers=self.batch.cache.transfers,
                     kv_bytes=self.batch.cache.nbytes, weight_bytes=self.batch.cache.weight_bytes)
 
     def submit(self, request: Request) -> Session:
@@ -50,8 +51,7 @@ class Scheduler:
             self.rejected += 1
             raise APIError(429, "Generation queue is full", code="queue_full")
         cache = self.batch.cache
-        length = min(cache.config.context_length, len(request.tokens) + request.limit - 1)
-        if cache.pages_for(length) > cache.num_pages:
+        if cache.reservation(len(request.tokens), request.limit) > cache.capacity:
             raise APIError(400, "Request cannot fit in the KV pool", code="insufficient_pages")
         job = Session(request)
         self._live[job.id] = job

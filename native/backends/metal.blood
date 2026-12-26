@@ -47,6 +47,15 @@ pub extern service MetalSys {
     @objc("newCommandQueue")
     priv fn queue(device: Object) -> Option<Object>;
     @target(os = "macos")
+    @objc("blitCommandEncoder")
+    priv fn blit(cmd: Object) -> Option<Object>;
+    @target(os = "macos")
+    @objc("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:")
+    priv fn blit_copy(enc: Object, src: Object, start: u64, dst: Object, offset: u64, size: u64);
+    @target(os = "macos")
+    @objc("endEncoding")
+    priv fn end_blit(enc: Object);
+    @target(os = "macos")
     @objc("commandBuffer")
     priv fn command(queue: Object) -> Option<Object>;
     @target(os = "macos")

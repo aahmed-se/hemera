@@ -1,12 +1,12 @@
 # Paged KV caching and continuous batching
 
-Hemera 0.36 runs multiple independent prompts in one Blood CPU pass per scheduler tick. The decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
+Hemera 0.37 batches independent prompts on CPU, Metal or WebGPU. The [GPU decoder](gpu-inference.md) supports dense FP32 models. The Blood CPU decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
 
 To use this batcher over HTTP, see the [local inference server](server.md).
 
 ## Try mini-GPT
 
-Use Python 3.15 or newer. In a source checkout run `make inplace` to build native ABI 10. With the extracted starter, install its local wheel using the README. The included checkpoint is a 26,784-parameter model with a 24-byte context. It demonstrates inference mechanics and produces fragments of text.
+Use Python 3.15 or newer. In a source checkout run `make inplace` to build native ABI 11. With the extracted starter, install its local wheel using the README. The included checkpoint is a 26,784-parameter model with a 24-byte context. It demonstrates inference mechanics and produces fragments of text.
 
 ```sh
 python3.15 -m mini_gpt.generate --format nf4 --prompt "The model " --prompt "Train " --tokens 12 --stream
@@ -118,4 +118,4 @@ These small CPU results do not predict large-model throughput. This workload sta
 
 ## Current scope
 
-The new path uses FP32 activations and KV entries with tied, dense decoders on reference, parallel or Apple Accelerate CPU backends. Packed projections and adapters stay separate. Dropout is disabled without changing the original model's mode. Each logical tensor and the complete KV pool must fit Hemera's 16,777,216-element limit. GPU-resident KV storage, MoE, cross-request prefix sharing and an HTTP serving layer remain separate work.
+Paged inference uses FP32 activations and KV entries with tied, dense decoders. CPU backends include reference, parallel and Apple Accelerate. Packed projections and adapters stay separate. Dropout is disabled without changing the original model's mode. Each logical tensor and the complete KV pool must fit Hemera's 16,777,216-element limit. The HTTP server supports CPU and GPU paging. MoE decoding and cross-request prefix sharing remain separate work.

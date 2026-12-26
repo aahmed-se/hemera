@@ -207,7 +207,7 @@ class Profile:
         batches = [e for e in events if e["cat"] == "inference" and e["name"] == "continuous batch"
                    and {"generated", "forwarded", "replays", "pages", "sequences"} <= e["args"].keys()
                    and "error" not in e["args"]]
-        inference = {}
+        inference: dict[str, Any] = {}
         if batches:
             durations = [b["dur"] for b in batches]
             emitted = sum(b["args"]["generated"] for b in batches)
@@ -218,6 +218,13 @@ class Profile:
                              peak_batch=max(b["args"]["sequences"] for b in batches),
                              tokens_per_second=emitted * 1e6 / sum(durations) if sum(durations) else None,
                              p50_us=_percentile(durations, .5), p95_us=_percentile(durations, .95))
+            resident = [e["args"] for e in events if e["cat"] == "inference"
+                        and e["name"] == "resident decoder" and "error" not in e["args"]
+                        and {"device", "input_bytes", "output_bytes"} <= e["args"].keys()]
+            if resident:
+                inference.update(devices=sorted({r["device"] for r in resident}),
+                                 input_bytes=sum(r["input_bytes"] for r in resident),
+                                 logit_bytes=sum(r["output_bytes"] for r in resident))
         timings = [s["duration_us"] for s in steps]
         tokens = sum(s["tokens"] for s in steps)
         table: list[dict[str, Any]] = [dict(category=cat, name=name, calls=len(times), total_us=sum(times),

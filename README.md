@@ -6,7 +6,17 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.36 adds a [local inference server](docs/server.md) with streamed text and chat completions, bounded queues and continuous batching on the Blood CPU backend. Start with the bundled byte-level mini-GPT, packed weights, an adapter or a dense BPE training run.
+Version 0.37 keeps dense FP32 decoder weights, keys, values and attention on the GPU. Use [GPU paged inference](docs/gpu-inference.md) with Metal or optional WebGPU, including NVIDIA via Vulkan. The same continuous batcher handles CPU and GPU requests. Choose one device per instance.
+
+```sh
+make inplace
+python3.15 -m mini_gpt.generate --device metal --prompt "The model " --profile profiles/gpu
+python3.15 -m mini_gpt.serve --device metal --port 8000
+```
+
+On a Vulkan system with the WebGPU extra, replace `metal` with `nvidia:0` or `vulkan:0`. For packed weights or adapters, select `cpu`.
+
+Version 0.36 added a [local inference server](docs/server.md) with streamed text and chat completions, bounded queues and continuous batching on the Blood CPU backend. Start with the bundled byte-level mini-GPT, packed weights, an adapter or a dense BPE training run.
 
 ```sh
 make inplace
@@ -140,7 +150,7 @@ For a native training loop, run `blood run hemera.language.main`. The [Blood exa
 | Execution | [Streaming attention](native/nn/streaming.blood), [resident buffers](examples/resident.py), FP16 matrix inputs and [local data parallelism](docs/execution.md) |
 | Packaging | [Build Python wheels](docs/build.md#cross-compilation) for macOS, Windows and Linux with glibc or musl on x86-64 and ARM64 |
 
-**Scope.** Hemera is experimental. Each tensor is capped at 16,777,216 elements. Decoder attention, activations and optimizer state stay on the CPU. Accelerate provides CPU matrix multiplication and vector exponentials. Metal and WebGPU can accelerate matrix products. Each local worker keeps a full model replica.
+**Scope.** Hemera is experimental. Each tensor is capped at 16,777,216 elements. The standard training loop keeps its tape and optimizer on the CPU. The resident training example and dense paged decoder can keep attention and activations on Metal or WebGPU. The host handles sampling. Data-parallel training keeps a full model replica per worker.
 
 The NVIDIA backend uses Vulkan through wgpu and requires no CUDA toolkit. Metal and WebGPU have been tested on Apple Silicon. The NVIDIA path still needs a hardware run. See [device checks](docs/execution.md) before choosing a backend.
 

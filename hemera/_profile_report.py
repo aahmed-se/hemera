@@ -103,6 +103,11 @@ def render(path, ranks, events, skew):
                            [(decode["ticks"], decode["forwarded"], decode["replays"], _ms(decode["p50_us"]),
                              _ms(decode["p95_us"]), _size(first["peak_process_bytes"]))]))
         text.append("</section><p>¹ Generated tokens divided by time inside captured scheduler ticks, including prefill. Peak RSS covers the process lifetime.</p>")
+        if decode.get("devices"):
+            text.append("<h2>Resident inference</h2><section>")
+            text.append(_table(["Devices", "Input and index bytes", "Logit bytes"],
+                               [(", ".join(decode["devices"]), f'{decode["input_bytes"]:,}', f'{decode["logit_bytes"]:,}')]))
+            text.append("</section><p>Logical payloads during decoding. Excludes model setup, dispatch headers and driver traffic.</p>")
     else:
         text.append("<h2>Rank comparison</h2><section>")
         rows = []

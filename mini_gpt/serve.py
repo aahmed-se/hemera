@@ -50,7 +50,7 @@ async def serve(args, profile=None):
     server = InferenceServer(model, model_id=args.model, tokenizer=tokenizer, api_key=key,
                              max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
                              page_size=args.page_size, num_pages=args.pages, max_requests=args.max_requests,
-                             max_tokens=args.max_tokens, timeout=args.timeout, profile=profile)
+                             max_tokens=args.max_tokens, timeout=args.timeout, profile=profile, device=args.device)
     del model
     stop = asyncio.Event()
     if os.name == "posix":
@@ -58,7 +58,7 @@ async def serve(args, profile=None):
         loop.add_signal_handler(signal.SIGTERM, stop.set)
         loop.add_signal_handler(signal.SIGINT, stop.set)
     async with server.listen(args.host, args.port):
-        print(f"Hemera serving {args.model} on http://{args.host}:{server.port}/v1   {args.backend}", flush=True)
+        print(f"Hemera serving {args.model} on http://{args.host}:{server.port}/v1   {args.device or args.backend}", flush=True)
         await stop.wait()
     print(json.dumps(server.metrics()), flush=True)
 
@@ -69,7 +69,9 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8000, help="TCP port, or zero to pick an available port")
     p.add_argument("--model", default="hemera-mini", help="Model ID reported to HTTP clients")
     p.add_argument("--api-key-env", help="Require the bearer token stored in this environment variable")
-    p.add_argument("--backend", choices=("reference", "parallel", "accelerate"), default="reference")
+    placement = p.add_mutually_exclusive_group()
+    placement.add_argument("--device", help="cpu, metal, webgpu, vulkan:N or nvidia:N")
+    placement.add_argument("--backend", choices=("reference", "parallel", "accelerate"), default="reference")
     source = p.add_mutually_exclusive_group()
     source.add_argument("--base", type=Path, help="Byte-level dense or packed mini-GPT checkpoint")
     source.add_argument("--run", type=Path, help="Dense mini_gpt.pretrain output with a saved BPE tokenizer")

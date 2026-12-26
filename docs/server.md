@@ -1,10 +1,10 @@
-# Hemera 0.36 · Local inference server
+# Hemera 0.37 · Local inference server
 
-Serve a single dense decoder with the existing Blood CPU backend and one shared KV page pool. Hemera provides a text-only subset of the OpenAI-style HTTP interface. The server and example client use the Python 3.15+ standard library and Hemera. They need no CUDA, hosted account, model download or third-party Python runtime.
+Serve a single dense decoder on one device with a shared KV page pool. The default CPU path uses Blood. Hemera provides a text-only subset of the OpenAI-style HTTP interface. The server and example client use the Python 3.15+ standard library and Hemera. CPU and native Metal serving need no additional Python dependencies. WebGPU uses the optional extra. All paths work without CUDA or a hosted account.
 
 ## First request
 
-In a source checkout, run `make inplace` for native ABI 10. With the extracted starter, install the local wheel as shown in its README. Start the server in the first terminal.
+In a source checkout, run `make inplace` for native ABI 11. With the extracted starter, install the local wheel as shown in its README. Start the server in the first terminal.
 
 ```sh
 python3.15 -m mini_gpt.serve --port 8000 --profile profiles/server
@@ -35,7 +35,11 @@ python3.15 -m mini_gpt.pretrain --preset mini --pack --steps 10 --out runs/dense
 python3.15 -m mini_gpt.serve --run runs/dense --model my-model
 ```
 
-Use `--model my-model` on the client too. The byte-level starter accepts dense checkpoints, packed INT8, INT4 or NF4 weights, and LoRA or QLoRA run directories. The BPE path reads the run plan, checks the tokenizer digest and loads its SafeTensors model. The [paged decoder](inference.md) currently requires a built-in dense model with tied embeddings. MoE, generic Hugging Face directories and GPU-resident decoding are outside this version. Choose `reference`, `parallel` or, on supported Macs, `accelerate` with `--backend`.
+Use `--model my-model` on the client too. The byte-level starter accepts dense checkpoints, packed INT8, INT4 or NF4 weights, and LoRA or QLoRA run directories. The BPE path reads the run plan, checks the tokenizer digest and loads its SafeTensors model. The [paged decoder](inference.md) currently requires a built-in dense model with tied embeddings. MoE and generic Hugging Face directories are outside this version.
+
+Use `--device metal` for a dense model on Apple Silicon. Use `--device webgpu`, `--device vulkan:0` or `--device nvidia:0` with the WebGPU extra and a matching hardware adapter. One listener uses one device. See [GPU inference](gpu-inference.md) for precision, transfers and limits. For packed weights and adapters choose a CPU backend with `--backend reference`, `--backend parallel` or, on supported Macs, `--backend accelerate`. Device and backend flags are mutually exclusive.
+
+The `/metrics` response includes the device selector and cumulative model upload, input and logit byte counts. Run `python3.15 -m mini_gpt.benchmark_server --device metal --requests 8 --concurrency 4 --tokens 4` to check the local API against direct CPU generation.
 
 ## HTTP contract
 

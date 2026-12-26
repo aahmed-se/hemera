@@ -201,6 +201,30 @@ class Serving(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(s.metrics()["batch"]["used_pages"], 0)
                 self.assertEqual((await send(s, packet(TEXT, BASE)))[0], 200)
 
+    async def test_gpu_disconnect_reclaim_and_stream(self):
+        devices = [d for d in ("metal", "webgpu") if d in hm.available_backends()]
+        if not devices:
+            self.skipTest("GPU required")
+        tokens = hm.ByteTokenizer.encode(BASE["prompt"])
+        expected = hm.ByteTokenizer.decode(self.model.generate(tokens, 3)[-3:])
+        for device in devices:
+            async with InferenceServer(self.model, device=device, max_tokens=2048).listen() as s:
+                reader, writer = await connect(s, packet(TEXT, dict(BASE, max_tokens=2048, stream=True)))
+                async with asyncio.timeout(10):
+                    await reader.readuntil(b"\n\n")
+                writer.close()
+                await writer.wait_closed()
+                await idle(s)
+                self.assertEqual(s.metrics()["cancelled"], 1)
+                self.assertEqual(s.metrics()["batch"]["used_pages"], 0)
+                code, frames = await send(s, packet(TEXT, dict(BASE, max_tokens=3, stream=True)))
+                self.assertEqual(code, 200)
+                self.assertEqual("".join(c["text"] for f in frames for c in f["choices"]), expected)
+                _, metrics = await send(s, packet("/metrics"))
+                self.assertEqual(metrics["device"], str(hm.Device(device)))
+                self.assertGreater(metrics["transfers"]["logit_bytes"], 0)
+                self.assertEqual(metrics["batch"]["reserved_pages"], 0)
+
     async def test_stream_disconnect_and_shutdown(self):
         server = InferenceServer(self.model, max_tokens=8192)
         async with server.listen() as s:

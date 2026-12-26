@@ -367,14 +367,14 @@ class CausalLM(Module):
         return token_cross_entropy(self(ids, key_padding_mask=key_padding_mask), targets)
 
     def generate_batch(self, prompts, max_new_tokens, *, temperature=0.0, top_k=None, seed=None,
-                       eos_id=None, max_batch_size=8, page_size=16, num_pages=None, max_batch_tokens=None):
-        """Generate in prompt order using one continuously refilled CPU page pool."""
+                       eos_id=None, max_batch_size=8, page_size=16, num_pages=None, max_batch_tokens=None, device=None):
+        """Generate in prompt order using one continuously refilled page pool."""
         from ..inference import generate_batch
         return generate_batch(self, prompts, max_new_tokens, temperature=temperature, top_k=top_k,
                               seed=seed, eos_id=eos_id, max_batch_size=max_batch_size, page_size=page_size,
-                              num_pages=num_pages, max_batch_tokens=max_batch_tokens)
+                              num_pages=num_pages, max_batch_tokens=max_batch_tokens, device=device)
 
-    def generate(self, prompt, max_new_tokens, *, temperature=0.0, top_k=None, seed=None, eos_id=None, paged=False):
+    def generate(self, prompt, max_new_tokens, *, temperature=0.0, top_k=None, seed=None, eos_id=None, paged=False, device=None):
         """Return one prompt plus generated IDs. Zero temperature selects the most likely token."""
         tokens = [operator.index(i) for i in prompt]
         steps = operator.index(max_new_tokens)
@@ -388,8 +388,8 @@ class CausalLM(Module):
             raise ValueError("Invalid top_k or EOS token")
         if type(paged) is not bool:
             raise TypeError("paged must be a bool")
-        if paged:
-            return self.generate_batch([tokens], steps, temperature=temperature, top_k=k, seed=seed, eos_id=eos_id)[0]
+        if paged or device is not None:
+            return self.generate_batch([tokens], steps, temperature=temperature, top_k=k, seed=seed, eos_id=eos_id, device=device)[0]
         rng = random.Random(seed)
         modes = [(m, m.training) for m in self.modules()]
         try:

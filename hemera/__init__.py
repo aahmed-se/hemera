@@ -10,7 +10,7 @@ from .tensor import (Tensor, tensor, from_buffer, from_numpy, ones, zeros, randn
                      available_backends, manual_seed, no_grad, autocast)
 from .quantization import QuantizedWeight, quantize
 from . import autograd, nn, optim, metal, distributed, webgpu, rdma, profiler
-from .inference import BatchStats, ContinuousBatcher, PagedKVCache, TokenEvent
+from .inference import BatchStats, DecodeChunk, DecodeState, ContinuousBatcher, PagedKVCache, TokenEvent
 from .storage import profile_storage, clear_workspace
 from .dlpack import from_dlpack
 from .autograd import gradcheck
@@ -30,9 +30,9 @@ from .streams import Stream, StreamTensor, StreamStats, Event
 from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.36.0.dev0"
+__version__ = "0.37.0.dev0"
 __all__ = ["compile", "GraphCompiler", "CompileStats", "CompiledFunction",
-           "ExpertParallel", "ExpertStats", "BatchStats", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
+           "ExpertParallel", "ExpertStats", "BatchStats", "DecodeChunk", "DecodeState", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
            "quantize", "QuantizedWeight", "profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",
            "DType", "float32", "float16", "bfloat16", "int32", "int64", "uint8", "bool",
            "from_buffer", "from_numpy", "from_dlpack", "profile_storage", "clear_workspace", "Tensor", "Shape", "ShapeError", "check_shapes", "tensor", "ones", "zeros", "randn", "backend", "get_backend",

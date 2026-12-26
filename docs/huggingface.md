@@ -1,6 +1,6 @@
 # Hemera v0.40 proposal · Hugging Face compatibility
 
-**Status as of v0.36** — planned. Hemera can read named SafeTensors and serve its own dense checkpoints. There is no Hugging Face model loader yet. HTTP client compatibility in v0.36 is independent of checkpoint compatibility.
+**Status as of v0.37** — planned. Hemera can read named SafeTensors and serve its own dense checkpoints. There is no Hugging Face model loader yet. HTTP client compatibility in v0.36 is independent of checkpoint compatibility.
 
 ## First target
 
@@ -17,7 +17,7 @@ A proposed `from_pretrained(path)` would return a model and matching tokenizer. 
 | Large tensors | A 16,777,216-element limit per tensor | Add row-block storage or larger native tensor support, including embedding lookup and vocabulary projection. Splitting files alone cannot increase the logical tensor limit. |
 | Tokenizer | UTF-8 bytes and Hemera's own BPE merge format | Implement one documented tokenizer subset, including normalization, token splitting, special IDs, BOS/EOS and exact decoding. Verify IDs before comparing logits. |
 | Chat | A simple local role prefix | Apply the supported model's [chat template](https://huggingface.co/docs/transformers/en/chat_templating) and special tokens exactly. Check the rendered prompt bytes and token IDs. |
-| Serving | One paged CPU decoder with tied weights | Support untied output heads where required, propagate EOS handling and test the same model through direct and HTTP generation. |
+| Serving | CPU and GPU paged decoders with tied weights | Support untied output heads where required, propagate EOS handling and test the same model through direct and HTTP generation. |
 
 A 32,000-token vocabulary with a width of 2,048 needs 65,536,000 elements for one embedding matrix. That exceeds the current limit by a factor of 3.91. The initial fixture can fit under the limit. Larger model support needs separate storage and kernel work.
 

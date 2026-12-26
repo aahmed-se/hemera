@@ -33,3 +33,18 @@ pub fn paged_step(mode: i32, layout: [u64], weights: [f32], codes: [u8], request
 pub fn paged_release(mut state: [u64], slots: u64, slot: u64) -> i32 {
     try { release_pages(mut state, slots, slot)?; 0 } catch { err => status(err) }
 }
+
+// Use the same transactional page allocation for device decoders. The caller
+// passes a private candidate and publishes it only after validating the logits.
+@export("hm_paged_reserve")
+pub fn paged_reserve(layout: [u64], requests: [u64], tokens: u64, mut state: [u64]) -> i32 {
+    if layout.len() < 11 { return 1 }
+    let cfg = DecoderConfig { vocab_size: layout[0], context_length: layout[1], width: layout[2],
+        layers: layout[3], heads: layout[4], kv_heads: layout[5], hidden: layout[6], rope_base: layout[7] }
+    try {
+        let _ = page_cells(cfg, layout[10], layout[9], layout[8])?
+        let batch = reserve_pages(cfg, state, layout[10], layout[9], layout[8], requests, tokens)?
+        for i in 0..state.len() { state[i] = batch.state[i] }
+        0
+    } catch { err => status(err) }
+}
