@@ -1,0 +1,677 @@
+"""Tensor-parallel decoder snapshots and execution over a one-dimensional mesh."""
+
+from array import array
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import math
+from typing import Any, Literal
+from threading import RLock
+
+from . import _native, profiler, nn
+from .devices import CPU, METAL, upload
+from ._gpu_pages import Projection, _MAX_MASK_ENTRIES
+from .mesh import DeviceMesh, _collect, bounds
+from .quantization import QuantizedWeight
+from .tensor import _leaf, _shape, _LIMIT
+from .weights import MappedWeight
+
+
+@dataclass(frozen=True)
+class DecoderSpec:
+    vocab_size: int
+    context_length: int
+    width: int
+    layers: int
+    heads: int
+    kv_heads: int
+    hidden: int
+    rope_base: int
+    tie_embeddings: bool
+    head_dim: int
+    eps: float
+    qk_norm: bool = False
+    split_half: bool = False
+
+
+@dataclass(frozen=True)
+class Partition:
+    device: str
+    head_dim: int
+    heads: int
+    kv_heads: int
+    hidden: int
+    rope_base: int
+    kv_start: int
+    hidden_start: int
+
+    @property
+    def width(self):
+        return self.heads * self.head_dim
+
+    @property
+    def kv(self):
+        return self.kv_heads * self.head_dim
+
+
+def _interleave(values, head, cols):
+    out = array("f")
+    for base in range(0, len(values), head * cols):
+        for pair in range(head // 2):
+            for i in (pair, pair + head // 2):
+                start = base + i * cols
+                out.extend(values[start : start + cols])
+    return out
+
+
+def _read(w, rows=None, cols=None):
+    if isinstance(w, MappedWeight):
+        start, stop = (0, None) if rows is None else rows
+        left, right = (0, None) if cols is None else cols
+        return w.read(start, stop, left, right)._read()
+    raw = w._read()
+    if rows is None and cols is None:
+        return raw[:]
+    n, d = w.shape
+    a, b = rows or (0, n)
+    if cols is None:
+        return raw[a * d : b * d]
+    start, stop = cols
+    values = array("f")
+    for i in range(a, b):
+        values.extend(raw[i * d + start : i * d + stop])
+    return values
+
+
+def _packed_slice(w, rows, cols):
+    """Keep original codes. Split a group into equal-scale subgroups at an unaligned cut."""
+    n, k = w.shape
+    a, b = rows or (0, n)
+    lo, hi = cols or (0, k)
+    block = math.gcd(w.block_size, lo)
+    kind = 1 if w.format == "int8" else 2
+    codes = bytearray()
+    scales = array("f")
+    groups = (k + w.block_size - 1) // w.block_size
+    scale = w.scales
+    data = w.codes
+    for r in range(a, b):
+        if block == w.block_size:
+            scales.extend(array("f", scale[r * groups + lo // block : r * groups + (hi + block - 1) // block]))
+        else:
+            scales.extend(scale[r * groups + j // w.block_size] for j in range(lo, hi, block))
+        start, stop = r * k + lo, r * k + hi
+        if kind == 1:
+            codes.extend(data[start:stop])
+        elif start % 2 == 0 and stop % 2 == 0 and (hi - lo) % 2 == 0:
+            codes.extend(data[start // 2 : stop // 2])
+        else:
+            for j in range(start, stop):
+                value = (data[j // 2] >> (4 * (j % 2))) & 15
+                if ((r - a) * (hi - lo) + j - start) % 2:
+                    codes[-1] |= value << 4
+                else:
+                    codes.append(value)
+    return kind, block, codes, scales
+
+
+def _pack_columns(w, cols, fmt, block):
+    # Quantize complete *original* groups at the boundary, then discard
+    # neighbouring codes. An arbitrary partition cannot change the scales.
+    lo, hi = cols
+    start = lo // block * block
+    stop = min(w.shape[1], ((hi + block - 1) // block) * block)
+    width = stop - start
+    count = _LIMIT // width
+    if not count:
+        raise ValueError("A quantization group is larger than a native block")
+    if count > 1:
+        count -= count % 2
+    packed = bytearray()
+    scales = array("f")
+    kind = 1 if fmt == "int8" else 2
+    local = block
+    for row in range(0, w.shape[0], count):
+        last = min(row + count, w.shape[0])
+        data = _read(w, (row, last), (start, stop))
+        codes, gains = _native.quantize(last - row, width, kind - 1, block, data)
+        part = QuantizedWeight((last - row, width), fmt, block, bytes(codes), gains)
+        _, local, chunk, values = _packed_slice(part, None, (lo - start, hi - start))
+        if kind == 2 and (row * (hi - lo)) % 2:
+            for j in range((last - row) * (hi - lo)):
+                code = (chunk[j // 2] >> (4 * (j % 2))) & 15
+                if j % 2:
+                    packed.append(code)
+                else:
+                    packed[-1] |= code << 4
+        else:
+            packed.extend(chunk)
+        scales.extend(values)
+    return kind, local, packed, scales
+
+
+class _Stage:
+    """One set of rank-local projections for attention or the feed-forward branch."""
+
+    def __init__(self, rank, weights, offset, ffn):
+        c, p = rank.spec, rank.part
+        self.ffn = ffn
+        self.desc = array("Q")
+        self.data = array("f")
+        self.codes = bytearray()
+        self.projections = []
+        self.gains = []
+        kv = (p.kv_start * p.head_dim, p.kv_start * p.head_dim + p.kv)
+        group = c.heads // c.kv_heads
+        q = (group * kv[0], group * kv[1])
+        ff = (p.hidden_start, p.hidden_start + p.hidden)
+
+        def project(name, rows=None, cols=None, rope=False):
+            w = weights[offset + name + ".weight"]
+            m = rows[1] - rows[0] if rows else w.shape[0]
+            k = cols[1] - cols[0] if cols else w.shape[1]
+            _shape((m, k))
+            if isinstance(w, QuantizedWeight):
+                kind, block, codes, data = _packed_slice(w, rows, cols)
+            elif (
+                cols
+                and rank.format != "float32"
+                and (cols[0] % rank.block_size or (cols[1] != w.shape[1] and cols[1] % rank.block_size))
+            ):
+                kind, block, codes, data = _pack_columns(w, cols, rank.format, rank.block_size)
+            else:
+                data = _read(w, rows, cols)
+                if rope and c.split_half:
+                    data = _interleave(data, p.head_dim, k)
+                kind, block, codes = 0, 0, b""
+                if rank.format != "float32":
+                    kind = 1 if rank.format == "int8" else 2
+                    block = rank.block_size
+                    codes, scales = _native.quantize(m, k, kind - 1, block, data)
+                    data = array("f", scales)
+            if rank.device == CPU:
+                self.desc.extend((kind, block, 0))
+                self.data.extend(data)
+                self.codes.extend(codes)
+            else:
+                if kind:
+                    packed = array("f", codes + bytes(-len(codes) % 4))
+                    weight = rank.put((len(packed),), packed)
+                    scale = rank.put((m, (k + block - 1) // block), data)
+                else:
+                    weight = rank.put((m, k), data)
+                    scale = None
+                self.projections.append(Projection(weight, scale, kind, block, m, k))
+            rank.nbytes += 4 * len(data) + len(codes)
+
+        if ffn:
+            project("mlp.gate_proj", ff)
+            project("mlp.up_proj", ff)
+            project("mlp.down_proj", cols=ff)
+        else:
+            project("self_attn.q_proj", q, rope=True)
+            project("self_attn.k_proj", kv, rope=True)
+            project("self_attn.v_proj", kv)
+            if c.qk_norm:
+                for name in ("q_norm", "k_norm"):
+                    gain = _read(weights[offset + "self_attn." + name + ".weight"])
+                    if c.split_half:
+                        gain = _interleave(gain, p.head_dim, 1)
+                    if rank.device == CPU:
+                        self.data.extend(gain)
+                    else:
+                        self.gains.append(rank.put((p.head_dim,), gain))
+                    rank.nbytes += 4 * len(gain)
+            project("self_attn.o_proj", cols=q)
+
+
+class _Rank:
+    def __init__(self, model, part, weights, first, last):
+        self.device, self.part, self.spec = part.device, part, model.config
+        self.format, self.block_size = model.format, model.block_size
+        self.nbytes = 0
+        self.owned = []
+        self.layers = []
+        self.vocab: list[tuple[int, int, Any, Any]] = []
+        cfg = model.config
+        for i in range(cfg.layers):
+            prefix = f"model.layers.{i}."
+            self.layers.append((_Stage(self, weights, prefix, False), _Stage(self, weights, prefix, True)))
+        # Each embedding/head chunk is independently addressable. No complete
+        # vocabulary matrix is passed to a native kernel or an adapter.
+        step = _LIMIT // cfg.width
+        for a in range(first, last, step):
+            b = min(a + step, last)
+            emb = _read(weights["model.embed_tokens.weight"], (a, b))
+            head = emb if cfg.tie_embeddings else _read(weights["lm_head.weight"], (a, b))
+            self.nbytes += 4 * len(emb) * (1 if cfg.tie_embeddings else 2)
+            dest = head if self.device == CPU else self.put((b - a, cfg.width), head)
+            self.vocab.append((a, b, emb, dest))
+
+    def put(self, shape, data):
+        buf = upload(_leaf(_shape(shape), data), self.device)
+        self.owned.append(buf)
+        return buf
+
+    def close(self):
+        for b in self.owned:
+            b.close()
+        self.owned.clear()
+        self.layers.clear()
+        self.vocab.clear()
+
+
+def _partition(c, mesh):
+    if len(mesh) > c.kv_heads or c.hidden < len(mesh) or c.vocab_size < len(mesh):
+        raise ValueError("Each rank requires a KV head, a feed-forward channel and a vocabulary row")
+    # If a matrix is too large, subdivide a physical rank into successive
+    # local head groups. All groups contribute to the same two reductions.
+    count = len(mesh)
+    while count <= c.kv_heads:
+        units = (c.kv_heads + count - 1) // count
+        hidden = (c.hidden * units + c.kv_heads - 1) // c.kv_heads
+        if max(hidden, units * (c.heads // c.kv_heads) * c.head_dim) * c.width <= _LIMIT:
+            break
+        count += 1
+    if count > c.kv_heads or count > c.vocab_size:
+        raise ValueError("Even a single KV group exceeds the native matrix limit")
+    for i in range(count):
+        lo, hi = bounds(c.kv_heads, count, i)
+        a, b = lo * c.hidden // c.kv_heads, hi * c.hidden // c.kv_heads
+        if b <= a:
+            raise ValueError("Too few feed-forward features for this mesh")
+        yield Partition(
+            mesh.devices[i % len(mesh)],
+            c.head_dim,
+            (hi - lo) * c.heads // c.kv_heads,
+            hi - lo,
+            b - a,
+            c.rope_base,
+            lo,
+            a,
+        )
+
+
+class ParallelLM:
+    """Frozen sharded weights. Independent caches own their own KV state."""
+
+    def __init__(self, cfg, weights, mesh, dtype, block_size, kv_dtype, tokenizer=None, eos_ids=()):
+        if not isinstance(mesh, DeviceMesh):
+            raise TypeError("Expected DeviceMesh")
+        if dtype not in ("float32", "int4", "int8") or kv_dtype not in ("float16", "float32"):
+            raise ValueError("Expected float32, int4 or int8 projections and float32 or float16 KV")
+        if kv_dtype == "float16" and CPU in mesh.devices:
+            raise ValueError("FP16 KV storage requires an all-GPU mesh")
+        if type(block_size) is not int or not 1 <= block_size <= _LIMIT:
+            raise ValueError("Invalid quantization block size")
+        self.config, self.mesh, self.format = cfg, mesh, str(dtype)
+        self.block_size = block_size
+        self.kv_dtype: Literal["float16", "float32"] = "float16" if kv_dtype == "float16" else "float32"
+        self.tokenizer, self.eos_ids = tokenizer, tuple(eos_ids)
+        self._closed = False
+        self._lock = RLock()
+        self.partitions = tuple(_partition(cfg, mesh))
+        self._ranks = []
+        self._norms = [
+            (
+                _read(weights[f"model.layers.{i}.input_layernorm.weight"]),
+                _read(weights[f"model.layers.{i}.post_attention_layernorm.weight"]),
+            )
+            for i in range(cfg.layers)
+        ]
+        self._final = _read(weights["model.norm.weight"])
+        try:
+            for i, part in enumerate(self.partitions):
+                self._ranks.append(_Rank(self, part, weights, *bounds(cfg.vocab_size, len(self.partitions), i)))
+        except BaseException:
+            self.close()
+            raise
+        self.weight_bytes = sum(rank.nbytes for rank in self._ranks) + 4 * cfg.width * (2 * cfg.layers + 1)
+        self.device_bytes = sum(b.nbytes for rank in self._ranks for b in rank.owned)
+
+    def cache(self, **options):
+        from .inference import PagedKVCache
+
+        return PagedKVCache(self, **options)
+
+    def logits(self, ids):
+        if isinstance(ids, str):
+            ids = self._encode(ids)
+        ids = list(ids)
+        with self.cache(page_size=4, num_pages=max(1, (len(ids) + 3) // 4)) as cache:
+            return cache.append({0: ids})
+
+    def _encode(self, text):
+        if self.tokenizer is None:
+            raise ValueError("Pass token IDs for a model without a tokenizer")
+        return self.tokenizer.encode(text)
+
+    def generate_batch(self, prompts, max_new_tokens, **options):
+        from .inference import generate_batch
+
+        return generate_batch(self, prompts, max_new_tokens, **options)
+
+    def generate(self, prompt, max_new_tokens=32, **options):
+        text = isinstance(prompt, str)
+        ids = self._encode(prompt) if text else list(prompt)
+        answer = self.generate_batch([ids], max_new_tokens, **options)[0]
+        if text and self.tokenizer is not None:
+            return self.tokenizer.decode(answer[len(ids) :], skip_special_tokens=True)
+        return answer
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for rank in self._ranks:
+                rank.close()
+            self._ranks.clear()
+
+    def __enter__(self):
+        if self._closed:
+            raise RuntimeError("Closed parallel model")
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def tensor_parallel(model, mesh, *, dtype=None, block_size=64, kv_dtype="float32"):
+    """Partition an existing dense or INT4/INT8 Hemera decoder."""
+    if type(model) not in (nn.CausalLM, nn.QuantizedLM) or model.config.moe is not None:
+        raise ValueError("Expected a built-in dense decoder without adapters")
+    c = model.config
+    if isinstance(model, nn.QuantizedLM):
+        if dtype is not None and dtype != model.format:
+            raise ValueError("Cannot change a packed checkpoint's format")
+        dtype = model.format
+    spec = DecoderSpec(
+        c.vocab_size,
+        c.context_length,
+        c.width,
+        c.layers,
+        c.heads,
+        c.kv_heads,
+        c.hidden,
+        c.rope_base,
+        c.tie_embeddings,
+        c.width // c.heads,
+        model.norm.eps,
+    )
+    weights = {"model.embed_tokens.weight": model.embedding.weight, "model.norm.weight": model.norm.weight}
+    if model.head is not None:
+        weights["lm_head.weight"] = model.head.weight
+    for i, b in enumerate(model.blocks):
+        if not isinstance(b.ffn, nn.SwiGLU):
+            raise ValueError("Expected SwiGLU")
+        base = f"model.layers.{i}."
+        weights[base + "input_layernorm.weight"] = b.attn_norm.weight
+        weights[base + "post_attention_layernorm.weight"] = b.ffn_norm.weight
+        for key, proj in zip(
+            ("self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "mlp.gate", "mlp.up", "mlp.down"),
+            (b.attention.q, b.attention.k, b.attention.v, b.attention.out, b.ffn.gate, b.ffn.up, b.ffn.down),
+            strict=True,
+        ):
+            if proj.bias is not None:
+                raise ValueError("Projection biases are unsupported")
+            weights[base + key + "_proj.weight"] = proj.weight
+    return ParallelLM(spec, weights, mesh, dtype if dtype is not None else "float32", block_size, kv_dtype)
+
+
+class _RankState:
+    def __init__(self, rank, pages, block, half):
+        self.rank = rank
+        c, p = rank.spec, rank.part
+        self.pages, self.block, self.half = pages, block, half
+        self.capacity = pages * block
+        self.layout = array(
+            "Q",
+            [p.head_dim, c.width, p.heads, p.kv_heads, p.hidden, c.context_length, p.rope_base, pages, block],
+        )
+        self.plans = OrderedDict()
+        self.hits = self.builds = self.submissions = self.input_bytes = self.partial_bytes = 0
+        self.logit_bytes = 0
+        self.pool: list[Any] = []
+        self.nbytes = 2 * self.capacity * p.kv * c.layers * (2 if half else 4)
+        if rank.device == CPU:
+            _shape((self.capacity, p.kv, 2))
+            self.pool = [_native.zeros(self.capacity * p.kv * 2) for _ in range(c.layers)]
+        else:
+            shape = _shape((self.capacity, p.kv))
+            for _ in range(c.layers):
+                self.pool.append(
+                    tuple(
+                        upload(
+                            _leaf(shape, _native.zeros(self.capacity * p.kv)),
+                            rank.device,
+                            dtype="float16" if half else "float32",
+                        )
+                        for _ in range(2)
+                    )
+                )
+
+    def close(self):
+        for plan in self.plans.values():
+            plan.close()
+        self.plans.clear()
+        if self.rank.device != CPU:
+            for pair in self.pool:
+                for buf in pair:
+                    buf.close()
+        self.pool.clear()
+
+    def run(self, x, layer, ffn, plan, indices):
+        rank = self.rank
+        cfg = rank.spec
+        stage = rank.layers[layer][ffn]
+        n = len(plan.tokens)
+        layout = self.layout + array("Q", [n, ffn, cfg.qk_norm])
+        if rank.device == CPU:
+            pool = self.pool[layer]
+            if not ffn:
+                stride = 2 * rank.part.kv
+                for src, dst, count in plan.copies:
+                    pool[dst * stride : (dst + count) * stride] = pool[src * stride : (src + count) * stride]
+            return _native.mesh_part(
+                layout + stage.desc,
+                x,
+                stage.data,
+                stage.codes,
+                array("Q") if ffn else indices,
+                pool,
+                cfg.eps,
+                len(x),
+            )
+        old = 0 if ffn else len(indices[3])
+        if old:
+            old = min(self.capacity, 1 << (old - 1).bit_length())
+            if n * (old + n) * rank.part.heads > _LIMIT:
+                old = len(indices[3])
+        key = layer, ffn, n, old
+        executable = self.plans.pop(key, None)
+        if executable is None:
+            from ._mesh_gpu import MeshMetalPlan, MeshWebPlan
+
+            if len(self.plans) >= 6 * cfg.layers:
+                self.plans.popitem(last=False)[1].close()
+            factory = MeshMetalPlan if rank.device == METAL else MeshWebPlan
+            executable = factory(self, layout, stage, layer, old)
+            self.builds += 1
+        else:
+            self.hits += 1
+        self.plans[key] = executable
+        values, submits, sent = executable.execute(x, plan, indices)
+        self.submissions += submits
+        self.input_bytes += sent + 4 * len(x)
+        self.partial_bytes += 4 * len(values)
+        return values
+
+    def output(self, x, batch):
+        rank = self.rank
+        d = rank.spec.width
+        results = []
+        inp = None
+        if rank.device != CPU:
+            inp = upload(_leaf((batch, d), x), rank.device)
+            self.input_bytes += len(x) * 4
+        try:
+            for start, stop, _, weight in rank.vocab:
+                n = stop - start
+                _shape((batch, n))
+                if inp is None:
+                    l = self.layout[:]
+                    l[4] = n
+                    l.extend((batch, 2, 0))
+                    data = _native.mesh_part(l, x, weight, bytearray(), array("Q"), array("f"), 1e-6, batch * n)
+                else:
+                    result = inp.matmul(weight, transpose_right=True)
+                    try:
+                        data = result.cpu()._read()
+                    finally:
+                        result.close()
+                    self.submissions += 1
+                    self.logit_bytes += 4 * len(data)
+                results.append((start, stop, data))
+        finally:
+            if inp is not None:
+                inp.close()
+        return results
+
+
+class MeshState:
+    """Caches own the KV pools. The immutable model owns weights shared by caches."""
+
+    def __init__(self, model, pages, block, half):
+        self.model = model
+        self.groups = []
+        self.reductions = self.collective_bytes = self.gathers = 0
+        with model._lock:
+            if model._closed:
+                raise RuntimeError("Closed parallel model")
+            self.ranks = [_RankState(r, pages, block, half) for r in model._ranks]
+        n = len(model.mesh)
+        self.groups = [self.ranks[i::n] for i in range(n)]
+        self.pool = ThreadPoolExecutor(n, thread_name_prefix="hemera-tp") if n > 1 else None
+        self.nbytes = sum(r.nbytes for r in self.ranks)
+        self.has_gpu = any(r.rank.device != CPU for r in self.ranks)
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+        for rank in self.ranks:
+            rank.close()
+
+    def _sum(self, name):
+        return sum(getattr(r, name) for r in self.ranks)
+
+    @property
+    def transfers(self):
+        return dict(
+            model_upload_bytes=self.model.device_bytes,
+            input_bytes=self._sum("input_bytes"),
+            partial_bytes=self._sum("partial_bytes"),
+            logit_bytes=self._sum("logit_bytes"),
+            token_id_bytes=0,
+            collective_bytes=self.collective_bytes,
+        )
+
+    @property
+    def execution_stats(self):
+        return dict(
+            plan_hits=self._sum("hits"),
+            plan_builds=self._sum("builds"),
+            submissions=self._sum("submissions"),
+            all_reduces=self.reductions,
+            vocab_gathers=self.gathers,
+            ranks=len(self.groups),
+        )
+
+    def forward(self, plan):
+        with self.model._lock:
+            if self.model._closed:
+                raise RuntimeError("Closed parallel model")
+            if not self.has_gpu:
+                return self._tile(plan)
+            values = array("f")
+            limit = min(_MAX_MASK_ENTRIES, _LIMIT // self.model.config.heads)
+            for tile, keep in plan.split(limit):
+                logits = self._tile(tile)
+                if keep:
+                    values.extend(logits)
+            return values
+
+    def _tile(self, plan):
+        model = self.model
+        c = model.config
+        batch = len(plan.spans)
+        _shape((batch, c.vocab_size))
+        x = array("f")
+        for token in plan.tokens:
+            for rank in self.ranks:
+                for a, b, emb, _ in rank.rank.vocab:
+                    if a <= token < b:
+                        pos = (token - a) * c.width
+                        x.extend(emb[pos : pos + c.width])
+                        break
+                else:
+                    continue
+                break
+            else:
+                raise ValueError("Embedding index is out of bounds")
+        req = plan.requests()
+        indices = plan.indices() if self.has_gpu else None
+        count = len(self.groups)
+        for layer, norms in enumerate(model._norms):
+            for ffn, norm in enumerate(norms):
+                normalized = _native.mesh_norm(x, norm, c.eps)
+
+                def run(i):
+                    local = None
+                    for rank in self.groups[i]:
+                        meta = req if rank.rank.device == CPU else indices
+                        partial = rank.run(normalized, layer, ffn, plan, meta)
+                        if local is None:
+                            local = partial
+                        else:
+                            _native.accumulate(local, partial)
+                    return local
+
+                # The host publishes the same summed residual to all ranks on
+                # the next branch. Never sum the residual once per rank.
+                elapsed_bytes = 2 * (count - 1) * len(x) * 4
+                with profiler.record_function(
+                    "tensor parallel branch",
+                    category="inference",
+                    layer=layer,
+                    operation="ffn" if ffn else "attention",
+                    ranks=count,
+                    collective_bytes=elapsed_bytes,
+                ):
+                    partials = _collect(self.pool, run, count)
+                    total = partials[0]
+                    for part in partials[1:]:
+                        _native.accumulate(total, part)
+                    _native.accumulate(x, total)
+                self.reductions += int(count > 1)
+                self.collective_bytes += elapsed_bytes
+        last = array("f")
+        end = 0
+        for span in plan.spans:
+            end += span.count * c.width
+            last.extend(x[end - c.width : end])
+        h = _native.mesh_norm(last, model._final, c.eps)
+        logits = _native.zeros(batch * c.vocab_size)
+
+        def vocabulary(i):
+            return [piece for rank in self.groups[i] for piece in rank.output(h, batch)]
+
+        with profiler.record_function("vocabulary gather", category="inference", ranks=count, rows=batch):
+            for chunks in _collect(self.pool, vocabulary, count):
+                for start, stop, data in chunks:
+                    n = stop - start
+                    for j in range(batch):
+                        offset = j * c.vocab_size + start
+                        logits[offset : offset + n] = data[j * n : (j + 1) * n]
+        self.gathers += int(count > 1)
+        if not all(map(math.isfinite, logits)):
+            raise ValueError("Nonfinite generation logits")
+        return logits

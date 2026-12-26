@@ -16,6 +16,9 @@ _us = [ct.POINTER(_u), _n]
 _bytes = [ct.POINTER(ct.c_uint8), _n]
 _halves = [ct.POINTER(ct.c_uint16), _n]
 for _key, _signature in {
+    "hm_mesh_part": _us + _fs * 2 + _bytes + _us + _fs + [_f] + _fs,
+    "hm_mesh_graph": _us * 2 + [_f] + _us,
+    "hm_mesh_norm": _fs * 2 + [_f],
     "hm_decode_graph": _us * 3,
     "hm_decode_run": _us,
     "hm_decode_fork": _us * 2 + [_u],
@@ -88,7 +91,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 12:
+if _call(_lib.hm_abi) != 13:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -165,6 +168,25 @@ def paged_reserve(layout, segments, tokens, state):
     candidate = state[:]
     _checked(_lib.hm_paged_reserve, *_slice(layout), *_slice(segments), tokens, *_slice(candidate))
     return candidate
+
+
+def mesh_part(layout, x, weights, codes, requests, pool, eps, count):
+    out = zeros(count)
+    _checked(_lib.hm_mesh_part, *_slice(layout), *_slice(x), *_slice(weights), *_octets(codes),
+             *_slice(requests), *_slice(pool), eps, *_slice(out))
+    return out
+
+
+def mesh_norm(data, gain, eps):
+    out = data[:]
+    _checked(_lib.hm_mesh_norm, *_slice(out), *_slice(gain), eps)
+    return out
+
+
+def mesh_graph(layout, buffers, eps):
+    plan = array("Q", [0]) * 4
+    _checked(_lib.hm_mesh_graph, *_slice(layout), *_slice(buffers), eps, *_slice(plan))
+    return plan
 
 
 def decode_graph(layout, buffers):

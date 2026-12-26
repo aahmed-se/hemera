@@ -2,6 +2,8 @@
 
 | Version | Main additions |
 |---|---|
+| 0.40 (development) | [Hugging Face import](docs/huggingface.md) for selected Llama and Qwen3 models, indexed SafeTensors, byte-level BPE, model-aware text and chat serving, independent Transformers comparisons |
+| 0.39 (development) | [Tensor parallelism](docs/tensor-parallel.md) with device meshes, row and column parallel linear operations, sharded grouped attention, rank-local KV, packed weights, profiled host reductions and 64-bit mapped weight offsets |
 | 0.38 (development) | [Packed INT4 and INT8 GPU inference](docs/gpu-inference.md) on Metal and WebGPU, FP16 KV storage, greedy token readback, cached execution plans and [live prefix sharing](docs/inference.md) with copy-on-write |
 | 0.37 (development) | [GPU-resident KV cache and attention](docs/gpu-inference.md) for dense FP32 decoders, shared decode state, per-device serving, transfer counters and cancellation tests |
 | 0.36 (development) | [CUDA-free inference server](docs/server.md) with a shared paged decoder, text and chat completions, SSE, stop strings, disconnect cancellation, capacity limits and metrics |

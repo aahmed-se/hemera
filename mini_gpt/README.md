@@ -2,6 +2,10 @@
 
 Start with a tiny byte-level decoder, watch it learn the patterns in a text file and compare it with its random initialization. All the data and demo weights are included. The CPU path needs no extra Python packages.
 
+## Run a pretrained decoder
+
+See the [checkpoint guide](../docs/huggingface.md) for supported models and tokenizers. For a local SmolLM2-135M-Instruct directory run `python3.15 -m mini_gpt.pretrained ./smollm --mesh cpu cpu cpu --chat --prompt "What is the capital of France?" --tokens 12`. To expose it on loopback use `python3.15 -m mini_gpt.serve --hf ./smollm --mesh cpu cpu cpu`. The small demo and its training corpus are independent of these external weights.
+
 ## GPU inference
 
 Run `python3.15 -m mini_gpt.generate --device metal --format int4 --kv-dtype float16 --profile profiles/gpu` on a supported Mac. For a local HTTP endpoint, run `python3.15 -m mini_gpt.serve --device metal`. Replace `metal` with `webgpu`, `nvidia:0` or `vulkan:0` for a compatible device and the optional WebGPU extra. The [GPU guide](../docs/gpu-inference.md) covers packed weights, storage precision and profiling. Run `python3.15 -m mini_gpt.compare_prefix` to compare four prompts with and without live prefix sharing. Use `--no-share-prefix` with the generator or HTTP server for isolated pages.
@@ -30,7 +34,7 @@ The [adapter guide](../docs/adapters.md) explains how to use custom text, select
 
 ## Serve the model
 
-Run `python3.15 -m mini_gpt.serve`, then `python3.15 -m mini_gpt.client --stream` from another terminal. See the [server guide](../docs/server.md) for chat, packed weights, BPE runs, profiling and benchmarks. The [Hugging Face import proposal](../docs/huggingface.md) covers a future loader.
+Run `python3.15 -m mini_gpt.serve`, then `python3.15 -m mini_gpt.client --stream` from another terminal. See the [server guide](../docs/server.md) for chat, packed weights, BPE runs, profiling and benchmarks. The [Hugging Face import guide](../docs/huggingface.md) covers the supported models and tokenizers.
 
 ## Compile a training graph
 
@@ -38,7 +42,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.38 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.40 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

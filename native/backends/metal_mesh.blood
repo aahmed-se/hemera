@@ -1,0 +1,84 @@
+namespace hemera
+
+priv fn mesh_head_norm(plan: DecodeGraph, x: Object, weight: u64, rows: u64, cols: u64,
+        dim: u64, eps: f32) -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let n = size(rows, cols)? / dim
+        let shape = graph_shape(n, dim)?
+        let flat = MetalGraphSys.reshape(plan.g, x, shape, 0)
+        let y = decoder_expr(plan.g, 13, [flat], [eps], n, dim, shape)?
+        let gain = decode_bind(plan, weight, 1, dim)?
+        let z = MetalGraphSys.mul(plan.g, y, gain, 0)
+        return MetalGraphSys.reshape(plan.g, z, graph_shape(rows, cols)?, 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn mesh_build(l: [u64], h: [u64], eps: f32, mut handles: [u64])
+        needs { MetalSys, MetalGraphSys } fails { Error } {
+    let cfg = mesh_config(l)?
+    if l.len() != 14 || handles.len() != 4 || l[10] > 1 || l[13] > 1 ||
+            !eps.is_finite() || eps <= 0.0f32 { fail Error.Shape }
+    let n = l[9]
+    let old = l[12]
+    let capacity = size(l[7], l[8])?
+    let d = l[1]
+    if old > capacity || (l[10] == 0 && h.len() != 27) ||
+            (l[10] == 1 && h.len() != 14) { fail Error.Shape }
+    let _ = count([n, n + old, cfg.heads])?
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let queue = require_object(MetalSys.queue(device))?
+        errdefer MetalSys.release(queue)
+        let g = require_object(MetalGraphSys.new_object(MetalGraphSys.graph_class()))?
+        errdefer MetalSys.release(g)
+        let plan = DecodeGraph { g, feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
+            outputs: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()) }
+        let y = decode_bind(plan, h[0], n, d)?
+        let fp = 0x10000020u32
+        let dtype = if l[13] == 1 { 0x10000010u32 } else { fp }
+        let result = if l[10] == 1 {
+            let gate = decode_linear(plan, y, h[2..6], cfg.hidden, d)?
+            let up = decode_linear(plan, y, h[6..10], cfg.hidden, d)?
+            let act = MetalGraphSys.mul(g, MetalGraphSys.mul(g, gate, MetalGraphSys.sigmoid(g, gate, 0), 0), up, 0)
+            decode_linear(plan, act, h[10..14], d, cfg.hidden)?
+        } else {
+            let pos = decode_bind(plan, h[2], n, 1)?
+            let ids = pos
+            if old > 0 {
+                ids = MetalGraphSys.reshape(g, decode_bind(plan, h[3], old, 1, 0x20000020)?, graph_vector(old)?, 0)
+            }
+            let mask = decode_bind(plan, h[4], n, n + old)?
+            let kv = l[0] * cfg.kv_heads
+            let q = decode_linear(plan, y, h[11..15], cfg.width, d)?
+            let k = decode_linear(plan, y, h[15..19], kv, d)?
+            let v = decode_linear(plan, y, h[19..23], kv, d)?
+            if l[11] == 1 {
+                q = mesh_head_norm(plan, q, h[9], n, cfg.width, l[0], eps)?
+                k = mesh_head_norm(plan, k, h[10], n, kv, l[0], eps)?
+            }
+            let p = [l[0].to_f32(), cfg.rope_base.to_f32()]
+            let qr = graph_rope(g, [q, pos], p, n, cfg.width, graph_shape(n, cfg.width)?)?
+            let kr = graph_rope(g, [k, pos], p, n, kv, graph_shape(n, kv)?)?
+            let keys = decode_panel(plan, kr, h[5..7], ids, n, kv, capacity, old, dtype)?
+            let values = decode_panel(plan, v, h[7..9], ids, n, kv, capacity, old, dtype)?
+            let mix = decode_attention(g, qr, keys, values, mask, cfg, n, old + n)?
+            decode_linear(plan, mix, h[23..27], d, cfg.width)?
+        }
+        decode_result(plan, h[1], result, n, d, fp)?
+        handles[0] = g.raw
+        handles[1] = queue.raw
+        handles[2] = MetalSys.retain(plan.feeds).raw
+        handles[3] = MetalSys.retain(plan.outputs).raw
+    } else { fail Error.BackendUnavailable }
+}
+
+@export("hm_mesh_graph")
+pub fn mesh_graph(l: [u64], h: [u64], eps: f32, mut handles: [u64]) -> i32 {
+    provide { MetalSys, MetalGraphSys } {
+        try { mesh_build(l, h, eps, mut handles)?; 0 } catch { err => status(err) }
+    }
+}

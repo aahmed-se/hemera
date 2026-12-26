@@ -1,0 +1,90 @@
+namespace hemera
+
+// One tensor-parallel rank. The input already contains the common normalized
+// residual. Both sublayers return partial sums, without a residual or bias.
+priv fn mesh_config(l: [u64]) -> DecoderConfig fails { Error } {
+    if l.len() < 12 || l[0] == 0 || l[1] == 0 || l[2] == 0 || l[3] == 0 ||
+            l[4] == 0 || l[5] == 0 || l[6] == 0 || l[7] == 0 || l[8] == 0 ||
+            l[9] == 0 || l[10] > 2 || l[11] > 1 || l[0] % 2 != 0 || l[2] % l[3] != 0 { fail Error.Shape }
+    let width = size(l[0], l[2])?
+    let _ = size(l[9], l[1])?
+    let _ = size(l[9], l[4])?
+    DecoderConfig { vocab_size: 1, context_length: l[5], width, layers: 1, heads: l[2],
+        kv_heads: l[3], hidden: l[4], rope_base: l[6] }
+}
+
+priv fn mesh_rms(mut data: [f32], gain: [f32], eps: f32) fails { Error } {
+    let dim = gain.len()
+    if dim == 0 || data.len() % dim != 0 || data.len() > MAX_ITEMS || eps <= 0.0f32 ||
+            !eps.is_finite() { fail Error.Shape }
+    for row in 0..(data.len() / dim) {
+        let offset = row * dim
+        let sum = 0.0f32
+        for j in 0..dim {
+            let v = data[offset + j]
+            sum += v * v
+        }
+        let scale = 1.0f32 / std.f32.sqrt(sum / dim.to_f32() + eps)
+        for j in 0..dim { data[offset + j] *= scale * gain[j] }
+    }
+}
+
+@export("hm_mesh_norm")
+pub fn mesh_norm(mut data: [f32], gain: [f32], eps: f32) -> i32 {
+    try { mesh_rms(mut data, gain, eps)?; 0 } catch { err => status(err) }
+}
+
+priv fn mesh_run(l: [u64], x: [f32], data: [f32], codes: [u8], requests: [u64], mut pool: [f32],
+        eps: f32) -> Matrix needs { Compute } fails { Error } {
+    let cfg = mesh_config(l)?
+    let d = l[1]
+    let n = l[9]
+    if x.len() != n * d { fail Error.Shape }
+    let input = panel(x, 0, n, d)?
+    if l[10] == 2 { return page_dense(input, data, cfg.hidden)? }
+    let desc = l[12..l.len()]
+    let expected = if l[10] == 0 { 12u64 } else { 9u64 }
+    if desc.len() != expected { fail Error.Shape }
+    for i in 0..(expected / 3) {
+        if desc[3 * i + 2] != 0 || desc[3 * i] > 2 { fail Error.Shape }
+    }
+    let cur = PageCursor { floats: 0, bytes: 0, descriptor: 0 }
+    let branch = if l[10] == 1 {
+        let gate = page_project(input, cfg.hidden, desc, data, codes, mut cur)?
+        let up = page_project(input, cfg.hidden, desc, data, codes, mut cur)?
+        let hidden = gated_product(gate, up)?
+        page_project(hidden, d, desc, data, codes, mut cur)?
+    } else {
+        let kv = l[0] * cfg.kv_heads
+        if count([l[7], l[8], 2, kv])? != pool.len() { fail Error.Shape }
+        let batch = mapped_pages(cfg, l[7], l[8], requests, n)?
+        let table = rotation_table(batch.longest, l[0], cfg.rope_base)?
+        let q = page_project(input, cfg.width, desc, data, codes, mut cur)?
+        let k = page_project(input, kv, desc, data, codes, mut cur)?
+        let v = page_project(input, kv, desc, data, codes, mut cur)?
+        if l[11] == 1 {
+            let start = cur.floats
+            if data.len() - start < 2 * l[0] { fail Error.Shape }
+            mesh_rms(mut q.data.view_of_mut(), data[start..start + l[0]], eps)?
+            mesh_rms(mut k.data.view_of_mut(), data[start + l[0]..start + 2 * l[0]], eps)?
+            cur.floats += 2 * l[0]
+        }
+        let mix = page_attention(cfg, batch, l[8], table, mut pool, move q, k, v)?
+        page_project(mix, d, desc, data, codes, mut cur)?
+    }
+    if cur.floats != data.len() || cur.bytes != codes.len() { fail Error.Shape }
+    move branch
+}
+
+@export("hm_mesh_part")
+pub fn mesh_part(l: [u64], x: [f32], data: [f32], codes: [u8], requests: [u64], mut pool: [f32],
+        eps: f32, mut out: [f32]) -> i32 {
+    provide { Reference } {
+        try {
+            let result = mesh_run(l, x, data, codes, requests, mut pool, eps)?
+            if result.data.len() != out.len() { return 1 }
+            for i in 0..out.len() { out[i] = result.data[i] }
+            0
+        } catch { err => status(err) }
+    }
+}

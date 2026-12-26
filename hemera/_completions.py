@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .bpe import BPETokenizer
 from .text import ByteTokenizer
+from .hf_tokenizer import HFTokenizer
 
 
 class APIError(Exception):
@@ -45,7 +46,7 @@ class Request:
     stops: tuple[str, ...]
 
 
-def parse_request(body, chat: bool, model: str, tokenizer: ByteTokenizer | BPETokenizer, max_tokens: int):
+def parse_request(body, chat: bool, model: str, tokenizer: ByteTokenizer | BPETokenizer | HFTokenizer, max_tokens: int):
     if not isinstance(body, dict):
         raise APIError(400, "Expected a JSON object")
     fields = {"model", "max_tokens", "temperature", "top_k", "seed", "stream", "stream_options", "stop", "n"}
@@ -89,7 +90,13 @@ def parse_request(body, chat: bool, model: str, tokenizer: ByteTokenizer | BPETo
     if not isinstance(text, str) or not text:
         raise APIError(400, "Expected one nonempty prompt string", "prompt")
     try:
-        tokens = tokenizer.encode(text)
+        if chat and isinstance(tokenizer,HFTokenizer):
+            tokens = tokenizer.apply_chat_template(body["messages"])
+            assert isinstance(tokens,list)
+        else:
+            tokens = tokenizer.encode(text)
+        if not tokens:
+            raise ValueError("Empty token sequence")
     except (ValueError, OverflowError) as exc:
         raise APIError(400, "Cannot encode the supplied text", "messages" if chat else "prompt") from exc
     return Request(model, chat, stream, bool(opts and opts.get("include_usage")), tokens, limit,

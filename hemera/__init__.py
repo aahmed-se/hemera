@@ -10,6 +10,12 @@ from .tensor import (Tensor, tensor, from_buffer, from_numpy, ones, zeros, randn
                      available_backends, manual_seed, no_grad, autocast)
 from .quantization import QuantizedWeight, quantize
 from . import autograd, nn, optim, metal, distributed, webgpu, rdma, profiler
+from . import models
+from .hf_tokenizer import HFTokenizer
+from .models import from_pretrained
+from .mesh import DeviceMesh, DistributedTensor
+from .weights import MappedWeights
+from .parallel import ParallelLM, tensor_parallel
 from .inference import BatchStats, DecodeChunk, DecodeState, ContinuousBatcher, PagedKVCache, TokenEvent
 from .storage import profile_storage, clear_workspace
 from .dlpack import from_dlpack
@@ -30,8 +36,10 @@ from .streams import Stream, StreamTensor, StreamStats, Event
 from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.38.0.dev0"
-__all__ = ["compile", "GraphCompiler", "CompileStats", "CompiledFunction",
+__version__ = "0.40.0.dev0"
+int4, int8 = "int4", "int8"
+__all__ = ["int4", "int8", "models", "HFTokenizer", "from_pretrained", "DeviceMesh", "DistributedTensor", "MappedWeights", "ParallelLM", "tensor_parallel",
+           "compile", "GraphCompiler", "CompileStats", "CompiledFunction",
            "ExpertParallel", "ExpertStats", "BatchStats", "DecodeChunk", "DecodeState", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
            "quantize", "QuantizedWeight", "profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",
            "DType", "float32", "float16", "bfloat16", "int32", "int64", "uint8", "bool",

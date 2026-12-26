@@ -1,11 +1,13 @@
-# Hemera 0.38 development checks
+# Hemera 0.40 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 
 | Check | Result |
 |---|---|
 | Source | 59 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
-| Python | 297 passed with Metal and WebGPU available. Two tests skipped for a second GPU and live RDMA. |
+| Python | 310 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
+| [Hugging Face checkpoints](huggingface.md) | 96 full vocabulary logit rows matched Transformers 4.57.6 within 1.42e-4 on SmolLM2-135M-Instruct and Qwen3-0.6B. Greedy IDs agreed across CPU, multiple CPU ranks, CPU + WebGPU and Metal. 1,200 randomized tokenizer inputs matched. |
+| [Tensor parallel inference](tensor-parallel.md) | Verified dense, INT4 and INT8 projections, uneven shards and partial quantization groups, failure recovery, shared pages, cancellation, streaming and 64-bit offsets above 4 GiB. Two physical GPUs remain unverified. |
 | [GPU paged decoding](gpu-inference.md) | 510 CPU comparisons over five decoder shapes on Metal and WebGPU on the same Mac. Maximum absolute logit error was 1.23e-6 or below with FP32 KV and 4.55e-4 or below with FP16 KV. All 48 INT4 streaming answers matched direct CPU decoding. Tests cover split prefill, shared tails, rollback, mixed sampling, cancellation and page reclamation. |
 | [HTTP serving](server.md) | 16 protocol and server tests. The v0.36 CPU run matched all 256 streamed answers to direct generation. Local OpenAI Python client 3.76.1 exercised model discovery, text and chat completions and both response modes. |
 | [Graph compilation](compiler.md) | Eager and compiled loss and gradient comparisons on five workloads. Maximum absolute gradient difference 8.20e-8. Fused stream tests reduced submissions from 18 to 10, including copies. |

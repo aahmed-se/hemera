@@ -227,6 +227,12 @@ class Profile:
                                  logit_bytes=sum(r["output_bytes"] for r in resident if not r.get("greedy")),
                                  token_id_bytes=sum(r["output_bytes"] for r in resident if r.get("greedy")),
                                  submissions=sum(r.get("submissions", 0) for r in resident))
+        branches = [e["args"] for e in events if e["cat"]=="inference" and
+                    e["name"]=="tensor parallel branch" and "error" not in e["args"]]
+        if branches and batches:
+            inference.update(mesh_ranks=max(b["ranks"] for b in branches),
+                             all_reduces=sum(b["ranks"]>1 for b in branches),
+                             collective_bytes=sum(b["collective_bytes"] for b in branches))
         timings = [s["duration_us"] for s in steps]
         tokens = sum(s["tokens"] for s in steps)
         table: list[dict[str, Any]] = [dict(category=cat, name=name, calls=len(times), total_us=sum(times),

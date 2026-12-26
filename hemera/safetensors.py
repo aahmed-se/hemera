@@ -50,7 +50,7 @@ def save_safetensors(state: Mapping[str, Tensor], path: str | Path, *,
             stream.write(memoryview(t._packed()).cast("B"))
 
 
-def _index(view):
+def _index(view, *, shape_check=_shape):
     n = int.from_bytes(view[:8], "little")
     base = 8 + n
     if not 0 < n <= _MAX_HEADER or base > len(view) or view[8] != ord("{"):
@@ -67,7 +67,7 @@ def _index(view):
             raise ValueError(f"Unsupported Safetensors dtype {tag!r}")
         if not isinstance(dims, list) or any(type(d) is not int for d in dims):
             raise ValueError("Invalid Safetensors shape")
-        shape, dtype = _shape(dims), _TAGS[tag]
+        shape, dtype = shape_check(dims), _TAGS[tag]
         if not isinstance(span, list) or len(span) != 2 or any(type(i) is not int for i in span):
             raise ValueError("Invalid Safetensors offsets")
         start, end = span

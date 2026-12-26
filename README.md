@@ -6,7 +6,16 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.38 runs [packed INT4 and INT8 projections](docs/gpu-inference.md) on Metal and WebGPU. The GPU decoder reuses execution plans and buffers, shares live prompt prefixes, stores KV pages in FP32 or FP16 and selects greedy tokens on the device. The [continuous batcher](docs/inference.md) also shares live pages on the Blood CPU backend.
+Version 0.40 imports [Hugging Face checkpoints](docs/huggingface.md) for selected Llama and Qwen3 decoders. Version 0.39 added [tensor parallel inference](docs/tensor-parallel.md). Partition a model over CPU ranks or separate GPU adapters and inspect the collective and memory counters. Both features use Python 3.15+ and Blood ABI 13.
+
+```sh
+make inplace
+python3.15 -m mini_gpt.pretrained HuggingFaceTB/SmolLM2-135M-Instruct --download --cache-dir runs/models --mesh cpu cpu cpu --chat --prompt "What is the capital of France?" --tokens 12
+```
+
+The download is optional. Pass a local checkpoint directory in place of the model ID for offline use. No Transformers, PyTorch or tokenizer library is needed at runtime.
+
+Version 0.38 introduced [packed INT4 and INT8 projections](docs/gpu-inference.md) on Metal and WebGPU. The GPU decoder reuses execution plans and buffers, shares live prompt prefixes, stores KV pages in FP32 or FP16 and selects greedy tokens on the device. The [continuous batcher](docs/inference.md) also shares live pages on the Blood CPU backend.
 
 ```sh
 make inplace
@@ -151,7 +160,7 @@ For a native training loop, run `blood run hemera.language.main`. The [Blood exa
 | Execution | [Streaming attention](native/nn/streaming.blood), [resident buffers](examples/resident.py), FP16 matrix inputs and [local data parallelism](docs/execution.md) |
 | Packaging | [Build Python wheels](docs/build.md#cross-compilation) for macOS, Windows and Linux with glibc or musl on x86-64 and ARM64 |
 
-**Scope.** Hemera is experimental. Each tensor is capped at 16,777,216 elements. The standard training loop keeps its tape and optimizer on the CPU. The resident training example and paged decoder can keep attention and activations on Metal or WebGPU. The host handles temperature sampling. Data-parallel training keeps a full model replica per worker.
+**Scope.** Hemera is experimental. Each regular tensor and native computation block is capped at 16,777,216 elements. The inference loader maps larger weights and processes them in partitions. The standard training loop keeps its tape and optimizer on the CPU. The resident training example and paged decoder can keep attention and activations on Metal or WebGPU. The host handles temperature sampling. Data-parallel training keeps a full model replica per worker.
 
 The NVIDIA backend uses Vulkan through wgpu and requires no CUDA toolkit. Metal and WebGPU have been tested on Apple Silicon. The NVIDIA path still needs a hardware run. See [device checks](docs/execution.md) before choosing a backend.
 

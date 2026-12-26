@@ -1,5 +1,7 @@
 # Hemera user guide
 
+See [tensor parallel inference](tensor-parallel.md) and [Hugging Face import](huggingface.md) for larger sharded model snapshots.
+
 For indexed datasets, gradient accumulation, schedules, checkpointing and the parallel CPU backend, see [resumable training](pretraining.md).
 
 For [mixed precision and online attention](precision.md), start with the CPU trainer. For device-resident training on Metal and WebGPU, see the [resident decoder and stream optimizers](resident-training.md).
@@ -286,4 +288,4 @@ SGD defaults to zero momentum. Adam defaults to betas (0.9, 0.999) and epsilon 1
 - Native operations run eagerly. Python records expressions, packs each unique leaf once and asks Blood to run the tape on `item()`, `tolist()`, `numpy()`, `detach()` or `backward()`. Reading a loss and then backpropagating runs its forward pass twice. Use `loss.backward_and_item()` for a single evaluation. `no_grad()` materializes detached outputs as operations are called.
 - Backpropagation computes first derivatives. Outputs with more than one element require an explicit gradient. Python accumulates gradients on tracked leaves until `zero_grad()`. Native `Tape.backward` replaces the tape's gradients. Rebuild the expression after updating parameters. Old expressions preserve their forward values and reject backward through changed parameters.
 - Packed inputs and outputs cross a synchronous C ABI by copy. The Metal and WebGPU bridges also own process-local buffers. `numpy()` copies by default. Use `numpy(copy=False)` on compatible CPU storage to request a read-only view. Independent graphs can run on different threads. Do not mutate the same model from multiple threads.
-- Initializers in Python and Blood use different random streams. Higher derivatives, model sharding and PyTorch file compatibility are outside this release.
+- Initializers in Python and Blood use different random streams. Higher derivatives, training-time model sharding and PyTorch pickle compatibility are outside this release.

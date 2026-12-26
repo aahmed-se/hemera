@@ -15,6 +15,11 @@ from .model import DEMO
 
 
 def load_model(args):
+    if getattr(args, "hf", None):
+        mesh = hm.DeviceMesh(args.mesh or [args.device or "cpu"])
+        imported = hm.from_pretrained(args.hf, mesh=mesh, dtype=args.format or "float32",
+                                      kv_dtype=args.kv_dtype, context_length=args.context_length)
+        return imported, imported.tokenizer
     if args.run:
         path = args.run
         plan = json.loads((path / "plan.json").read_text(encoding="utf-8"))
@@ -50,8 +55,10 @@ async def serve(args, profile=None):
     server = InferenceServer(model, model_id=args.model, tokenizer=tokenizer, api_key=key,
                              max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
                              page_size=args.page_size, num_pages=args.pages, max_requests=args.max_requests,
-                             max_tokens=args.max_tokens, timeout=args.timeout, profile=profile, device=args.device,
+                             max_tokens=args.max_tokens, timeout=args.timeout, profile=profile,
+                             device=None if args.hf else args.device,
                              kv_dtype=args.kv_dtype, share_prefix=args.share_prefix)
+    placement = ", ".join(model.mesh.devices) if isinstance(model,hm.ParallelLM) else args.device or args.backend
     del model
     stop = asyncio.Event()
     if os.name == "posix":
@@ -59,7 +66,7 @@ async def serve(args, profile=None):
         loop.add_signal_handler(signal.SIGTERM, stop.set)
         loop.add_signal_handler(signal.SIGINT, stop.set)
     async with server.listen(args.host, args.port):
-        print(f"Hemera serving {args.model} on http://{args.host}:{server.port}/v1   {args.device or args.backend}", flush=True)
+        print(f"Hemera serving {args.model} on http://{args.host}:{server.port}/v1   {placement}", flush=True)
         await stop.wait()
     print(json.dumps(server.metrics()), flush=True)
 
@@ -73,9 +80,12 @@ def main(argv=None):
     p.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
     p.add_argument("--no-share-prefix", dest="share_prefix", action="store_false")
     placement = p.add_mutually_exclusive_group()
+    placement.add_argument("--mesh", nargs="+", help="Tensor-parallel devices for --hf")
     placement.add_argument("--device", help="cpu, metal, webgpu, vulkan:N or nvidia:N")
     placement.add_argument("--backend", choices=("reference", "parallel", "accelerate"), default="reference")
     source = p.add_mutually_exclusive_group()
+    source.add_argument("--hf", type=Path, help="Local Hugging Face model directory")
+    p.add_argument("--context-length", type=int, help="Optional shorter HF context")
     source.add_argument("--base", type=Path, help="Byte-level dense or packed mini-GPT checkpoint")
     source.add_argument("--run", type=Path, help="Dense mini_gpt.pretrain output with a saved BPE tokenizer")
     mode = p.add_mutually_exclusive_group()
@@ -92,6 +102,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not 0 <= args.port <= 65535:
         p.error("Expected port 0 to 65535")
+    if args.hf and (args.adapter or args.format=="nf4" or args.backend!="reference"):
+        p.error("--hf supports dense, INT4 or INT8 with --device or --mesh")
+    if not args.hf and (args.mesh or args.context_length is not None):
+        p.error("--mesh and --context-length require --hf")
     if args.run and args.adapter:
         p.error("The byte-level adapter cannot be paired with a BPE run")
     try:

@@ -1,10 +1,10 @@
-# GPU inference in Hemera 0.38
+# GPU inference in Hemera 0.40
 
 Run a dense, INT4 or INT8 decoder through direct generation, continuous batching or the local HTTP server. Weights and KV buffers stay on one GPU across ticks. The CPU manages page ownership and HTTP. Greedy selection runs on the GPU. Temperature sampling uses the original per-request Python random generator. All paths are CUDA-free.
 
 ## Quick start
 
-Install the matching Python 3.15+ wheel or build native ABI 12 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
+Install the matching Python 3.15+ wheel or build native ABI 13 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
 
 ```sh
 python3.15 -m mini_gpt.generate --device metal --format int4 --kv-dtype float16 --prompt "The model " --tokens 6 --profile profiles/gpu
@@ -77,9 +77,9 @@ The built-in transformer replays the visible window when positions shift. A fixe
 
 ## Limits
 
-GPU decoding requires a built-in decoder with tied embeddings and autocast disabled. NF4 and unmerged LoRA or QLoRA adapters use CPU. A merged dense adapter can be loaded as ordinary dense weights. MoE decoding, tensor parallelism and external checkpoint conversion are outside this milestone. Each tensor and the aggregate KV pool are limited to 16,777,216 elements. Use bounded prefill for larger batches. Some macOS versions print `Failed to import MPS module` on graph compilation. On the development Mac the graphs still executed and passed numerical checks.
+The single-graph GPU path requires a built-in decoder with tied embeddings and autocast disabled. NF4 and unmerged LoRA or QLoRA adapters use CPU. A merged dense adapter can be loaded as ordinary dense weights. For sharded inference and external weights use the separate [mesh decoder](tensor-parallel.md). MoE decoding remains unsupported. Each tensor and the aggregate KV pool are limited to 16,777,216 elements. Use bounded prefill for larger batches. Some macOS versions print `Failed to import MPS module` on graph compilation. On the development Mac the graphs still executed and passed numerical checks.
 
-## Local measurements
+## Local measurements from v0.38
 
 The bundled 26,784-parameter mini-GPT ran with INT4 weights on an M1 Pro, Python 3.15.3. CPU used FP32 KV and both GPU paths used FP16 KV on the same hardware. All 48 loopback completions matched the corresponding CPU token streams after text decoding. Each cell for throughput covers eight requests of four generated tokens after one warmup. The run included client overhead, new shape compilation and other local work.
 

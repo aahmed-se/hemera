@@ -1,6 +1,7 @@
 """Resident WebGPU decoder. A shape plan retains its pipelines, bindings and scratch."""
 from array import array
 from functools import lru_cache
+from typing import Any
 
 from .tensor import _shape
 from .webgpu import GPUTensor
@@ -76,7 +77,7 @@ class WebPlan:
         with self.engine.lock:
             self._build(net, n, old, batch, greedy)
 
-    def _build(self, net, n, old, batch, greedy):
+    def _build(self, net, n, old, batch, greedy, stage=None):
         cfg = net.config
         d, kv, hidden, vocab = cfg.width, net.kv, cfg.hidden, cfg.vocab_size
         dim = d // cfg.heads
@@ -121,13 +122,23 @@ class WebPlan:
                 raise ValueError("Decoder exceeds WebGPU dispatch limits")
             self.steps.append((pipe, group, width, height))
 
-        m = self.header = buf(4 + 3*n + batch + old + n*((old+n+31)//32), usage.UNIFORM)
-        self.staging = buf(min(net.layout[8], net.capacity)*self.stride//4)
-        x, normed, q, attn, tmp = (buf(n*d) for _ in range(5))
-        k, v = buf(n*kv), buf(n*kv)
-        gate, up, ff = (buf(n*hidden) for _ in range(3))
-        table = net.embedding._live()
-        op(n*d, f"y[i]=w[m[4u+i/{d}u]*{d}u+i%{d}u];", m=m, w=table, y=x)
+        q = attn = k = v = gate = up = ff = x = table = None
+        attention = stage is None or not stage.ffn
+        header_size = 4 + 3*n + batch + old + n*((old+n+31)//32) if attention else 4
+        m = self.header = buf(header_size,usage.UNIFORM)
+        if attention:
+            self.staging = buf(min(net.layout[8],net.capacity)*self.stride//4)
+            q, attn = buf(n*d), buf(n*d)
+            k, v = buf(n*kv), buf(n*kv)
+        if stage is None or stage.ffn:
+            gate, up, ff = (buf(n*hidden) for _ in range(3))
+        if stage is None:
+            x, normed, tmp = (buf(n*d) for _ in range(3))
+            table = net.embedding._live()
+            op(n*d, f"y[i]=w[m[4u+i/{d}u]*{d}u+i%{d}u];", m=m, w=table, y=x)
+        else:
+            normed = self.source = buf(n*net.model_width)
+            tmp = buf(n*net.model_width)
 
         def norm(weight, final=False):
             source = "m[4u+3u*m[0]+i]" if final else "i"
@@ -141,7 +152,7 @@ class WebPlan:
 
         def linear(src, proj, dest):
             rows, cols = (proj.rows, proj.cols) if proj else (vocab, d)
-            bindings = {"w": proj.weight._live() if proj else table}
+            bindings: dict[str,Any] = {"w": proj.weight._live() if proj else table}
             value = "let weight = w[p];"
             if proj and proj.kind:
                 bits = 8 if proj.kind == 1 else 4
@@ -182,25 +193,52 @@ class WebPlan:
                 if (addr<m[3]) {{ dst[addr*{width}u+i%{width}u]={value}; }}
                 """, m=m, a=src, dst=pool._live())
 
+        def head_norm(src, width, gain):
+            op(n*(width//dim), f"""
+                let offset = i*{dim}u;
+                var s = 0.0f;
+                for(var j=0u; j<{dim}u; j++) {{ s+=y[offset+j]*y[offset+j]; }}
+                let factor=inverseSqrt(s/{dim}.0+{net.eps}f);
+                for(var j=0u; j<{dim}u; j++) {{ y[offset+j]*=factor*w[j]; }}
+            """,y=src,w=gain._live())
+
+        def attend(projections, keys, values, gains):
+            query,key,value,out = projections
+            linear(normed,query,q)
+            linear(normed,key,k)
+            linear(normed,value,v)
+            if gains:
+                head_norm(q,d,gains[0])
+                head_norm(k,kv,gains[1])
+            rotate(q,d)
+            rotate(k,kv)
+            scatter(k,keys)
+            scatter(v,values)
+            shared, body = _attention(cfg,net.half)
+            groups = cfg.kv_heads*((n*(cfg.heads//cfg.kv_heads)+31)//32)
+            op(groups*32,body,shared=shared,m=m,q=q,keys=keys._live(),vals=values._live(),y=attn)
+            linear(attn,out,tmp)
+
+        def feed(projections):
+            a,b,down = projections
+            linear(normed,a,gate)
+            linear(normed,b,up)
+            op(n*hidden, "y[i]=a[i]/(1.0+exp(-a[i]))*b[i];", a=gate, b=up, y=ff)
+            linear(ff,down,tmp)
+
+        if stage is not None:
+            if stage.ffn:
+                feed(stage.projections)
+            else:
+                attend(stage.projections,net.keys,net.values,stage.gains)
+            self.output = GPUTensor._owned(self.engine,tmp,(n,net.model_width),False)
+            return
         for layer in net.layers:
             norm(layer.attention_norm)
-            linear(normed, layer.q, q)
-            linear(normed, layer.k, k)
-            linear(normed, layer.v, v)
-            rotate(q, d)
-            rotate(k, kv)
-            scatter(k, layer.keys)
-            scatter(v, layer.values)
-            shared, body = _attention(cfg, net.half)
-            groups = cfg.kv_heads*((n*(cfg.heads//cfg.kv_heads)+31)//32)
-            op(groups*32, body, shared=shared, m=m, q=q, keys=layer.keys._live(), vals=layer.values._live(), y=attn)
-            linear(attn, layer.out, tmp)
+            attend((layer.q,layer.k,layer.v,layer.out),layer.keys,layer.values,())
             op(n*d, "y[i]+=a[i];", y=x, a=tmp)
             norm(layer.ffn_norm)
-            linear(normed, layer.gate, gate)
-            linear(normed, layer.up, up)
-            op(n*hidden, "y[i]=a[i]/(1.0+exp(-a[i]))*b[i];", a=gate, b=up, y=ff)
-            linear(ff, layer.down, tmp)
+            feed((layer.gate,layer.up,layer.down))
             op(n*d, "y[i]+=a[i];", y=x, a=tmp)
         norm(net.norm, final=True)
         logits = buf(batch*vocab)
@@ -221,9 +259,12 @@ class WebPlan:
 
     def run(self, plan, positions, writes, ends, history, visible):
         n = len(positions)
+        writes = writes.copy()
         for span, end in zip(plan.spans, ends, strict=True):
             if span.readonly:
                 writes[end] += span.pages[-1]*plan.block + span.start%plan.block
+        if hasattr(self, "source"):
+            ends = []
         header = array("I", [n, self.old, len(ends), self.capacity])
         for values in (plan.tokens, positions, writes, ends, history):
             header.extend(int(x) for x in values)
@@ -235,6 +276,9 @@ class WebPlan:
                 col = index if index >= 0 else self.old-1-index
                 mask[col//32] |= 1 << (col%32)
             header.extend(mask)
+        return self._dispatch(plan,header)
+
+    def _dispatch(self,plan,header):
         with self.engine.lock:
             dev = self.engine.device
             dev.queue.write_buffer(self.header, 0, memoryview(header).cast("B"))

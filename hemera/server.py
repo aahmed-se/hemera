@@ -15,6 +15,8 @@ from ._serving import Scheduler, Session
 from .bpe import BPETokenizer
 from .inference import ContinuousBatcher, _positive
 from .nn import CausalLM
+from .parallel import ParallelLM
+from .hf_tokenizer import HFTokenizer
 from .text import ByteTokenizer
 
 _HEADER_BYTES = 16 * 1024
@@ -148,12 +150,12 @@ async def _watch(job, reader, writer):
 
 class InferenceServer:
     """Single-model local server. Use 'async with server.listen()' to own its lifetime."""
-    def __init__(self, model: CausalLM, *, model_id: str = "hemera-mini",
-                 tokenizer: ByteTokenizer | BPETokenizer | None = None,
+    def __init__(self, model: CausalLM | ParallelLM, *, model_id: str = "hemera-mini",
+                 tokenizer: ByteTokenizer | BPETokenizer | HFTokenizer | None = None,
                  max_batch_size: int = 8, max_batch_tokens: int | None = None, page_size: int = 4,
                  num_pages: int | None = None, max_requests: int = 32, max_tokens: int = 256,
                  timeout: float = 60., api_key: str | None = None, profile=None, device: str | None = None,
-                 share_prefix: bool = True, kv_dtype: Literal["float32", "float16"] = "float32"):
+                 share_prefix: bool = True, kv_dtype: Literal["float32", "float16"] | None = None):
         if not isinstance(model_id, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", model_id):
             raise ValueError("Expected a short model ID of letters, digits, dots, dashes or underscores")
         if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
@@ -163,6 +165,8 @@ class InferenceServer:
             raise ValueError("Expected a nonempty ASCII bearer token without whitespace")
         self.model_id = model_id
         self._auth = None if api_key is None else b"Bearer " + api_key.encode("ascii")
+        if tokenizer is None and isinstance(model,ParallelLM):
+            tokenizer = model.tokenizer
         self.tokenizer = tokenizer if tokenizer is not None else ByteTokenizer()
         if self.tokenizer.vocab_size != model.config.vocab_size:
             raise ValueError("Tokenizer and model vocabulary sizes differ")
@@ -234,7 +238,7 @@ class InferenceServer:
                         raise APIError(405, "Use POST")
                     body = await _read_body(reader, headers)
                     fields = (body, path == _GENERATE[1], self.model_id, self.tokenizer, self._limit)
-                    if isinstance(self.tokenizer, BPETokenizer):
+                    if isinstance(self.tokenizer, (BPETokenizer,HFTokenizer)):
                         req = await asyncio.to_thread(parse_request, *fields)
                     else:
                         req = parse_request(*fields)

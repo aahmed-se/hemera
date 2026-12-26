@@ -43,7 +43,7 @@ class Scheduler:
                     rejected=self.rejected, failed=self.errors, generated_tokens=self.tokens,
                     mean_first_token_ms=1000 * self._ttft / self._first if self._first else None,
                     mean_completion_ms=1000 * self._latency / self.completed if self.completed else None,
-                    device=str(cache.device), transfers=cache.transfers,
+                    device=cache.backend if cache._mesh is not None else str(cache.device), transfers=cache.transfers,
                     prefix=cache.prefix_stats, execution=cache.execution_stats,
                     kv_dtype=cache.kv_dtype, kv_bytes=cache.nbytes, weight_bytes=cache.weight_bytes)
 
@@ -77,9 +77,9 @@ class Scheduler:
             self._ttft += monotonic() - job.started
         self.tokens += 1
         job.count += 1
-        piece = self.tokenizer.token_bytes(event.token_id)
+        piece = b"" if event.finish_reason=="eos" else self.tokenizer.token_bytes(event.token_id)
         text, stopped = job.decoder.push(piece, event.finish_reason is not None)
-        reason = "stop" if stopped else event.finish_reason
+        reason = "stop" if stopped or event.finish_reason=="eos" else event.finish_reason
         try:
             if text or reason:
                 job.output.put_nowait((text, reason))

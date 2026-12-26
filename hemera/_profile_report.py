@@ -103,6 +103,11 @@ def render(path, ranks, events, skew):
                            [(decode["ticks"], decode["forwarded"], decode["replays"], _ms(decode["p50_us"]),
                              _ms(decode["p95_us"]), _size(first["peak_process_bytes"]))]))
         text.append("</section><p>¹ Generated tokens divided by time inside captured scheduler ticks, including prefill. Peak RSS covers the process lifetime.</p>")
+        if decode.get("mesh_ranks"):
+            text.append("<h2>Tensor parallelism</h2><section>")
+            text.append(_table(["Ranks", "Sum reductions", "Logical collective bytes"],
+                               [(decode["mesh_ranks"], decode["all_reduces"], f'{decode["collective_bytes"]:,}')]))
+            text.append("</section>")
         if decode.get("devices"):
             text.append("<h2>Resident inference</h2><section>")
             text.append(_table(["Devices", "Input and index bytes", "Logit bytes", "Token ID bytes", "Submissions"],
