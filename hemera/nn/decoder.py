@@ -161,10 +161,8 @@ class GroupedQueryAttention(Module):
         self.v = Linear(d, kv, bias=False)
         self.out = Linear(d, d, bias=False)
 
-    @check_shapes
-    def forward[B, T, D](self, x: Tensor[B, T, D], *, key_padding_mask: Tensor[B, T] | None = None
-                          ) -> Tensor[B, T, D]:
-        batch, steps, width = x.shape
+    def _project(self, x):
+        batch, steps, _ = x.shape
         cfg = self.config
         heads = cfg.kv_heads
         d = self.head_dim
@@ -173,13 +171,23 @@ class GroupedQueryAttention(Module):
             return proj(x).reshape(batch, steps, heads * groups, d).transpose(1, 2).reshape(
                 batch, heads, groups, steps, d)
 
-        q = rotary_embedding(split(self.q, cfg.heads // heads), cfg.rope_base)
-        k = rotary_embedding(split(self.k, 1), cfg.rope_base)
-        v = split(self.v, 1)
+        return split(self.q, cfg.heads // heads), split(self.k, 1), split(self.v, 1)
+
+    def _merge(self, attended):
+        batch, steps = attended.shape[0], attended.shape[-2]
+        merged = attended.reshape(batch, self.config.heads, steps, self.head_dim).transpose(1, 2)
+        return self.out(merged.reshape(batch, steps, self.config.width))
+
+    @check_shapes
+    def forward[B, T, D](self, x: Tensor[B, T, D], *, key_padding_mask: Tensor[B, T] | None = None
+                          ) -> Tensor[B, T, D]:
+        cfg = self.config
+        q, k, v = self._project(x)
+        q = rotary_embedding(q, cfg.rope_base)
+        k = rotary_embedding(k, cfg.rope_base)
         attended = scaled_dot_product_attention(q, k, v, is_causal=True, key_padding_mask=key_padding_mask,
                                                 implementation=cfg.attention)
-        merged = attended.reshape(batch, cfg.heads, steps, d).transpose(1, 2)
-        return self.out(merged.reshape(batch, steps, width))
+        return self._merge(attended)
 
 
 class DecoderBlock(Module):

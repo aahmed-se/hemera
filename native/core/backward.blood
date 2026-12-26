@@ -60,8 +60,8 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
         let Matrix { data, .. } = move g
         return (move data, Vec.filled(b.data.len(), 0.0f32))
     }
-    if node.op == Op.Rope {
-        let Matrix { data, .. } = rotary(a, grad, node.axis, true)?
+    if node.op is .Rope(offset) {
+        let Matrix { data, .. } = rotary(a, grad, node.axis, true, offset)?
         return (move data, [])
     }
     if node.op == Op.Add && same(a.dims, b.dims) { return (grad.clone(), grad.clone()) }
@@ -127,6 +127,20 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
             }
         }
         .Reshape | .Rounded(_) => { ga = grad.clone() }
+        .Softplus => {
+            for i in 0..grad.len() { ga[i] = grad[i] * sigmoid(a.data[i]) }
+        }
+        .JoinTime => {
+            gb = Vec.filled(b.data.len(), 0.0f32)
+            let rank = a.dims.len()
+            let left = a.dims[rank - 2] * a.dims[rank - 1]
+            let right = b.dims[rank - 2] * b.dims[rank - 1]
+            for i in 0..(a.data.len() / left) {
+                let base = i * (left + right)
+                for j in 0..left { ga[i * left + j] = grad[base + j] }
+                for j in 0..right { gb[i * right + j] = grad[base + left + j] }
+            }
+        }
         .Slice(spec) => {
             let Matrix { data, .. } = sliced(a, spec, grad)?
             ga = move data
@@ -140,7 +154,7 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
             ga = move data
         }
         .Causal => {
-            let Matrix { data, .. } = causal(a.dims, grad, true)?
+            let Matrix { data, .. } = causal(a.dims, grad, true, node.axis)?
             ga = move data
         }
         .Gather => {
@@ -191,7 +205,7 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
         }
         .TopK => {}
         .Histogram => { gb = Vec.filled(b.data.len(), 0.0f32) }
-        .Leaf | .Experts(_) | .Quantized(_) | .Grouped(_) | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope => fail Error.InvalidProgram
+        .Leaf | .Experts(_) | .Quantized(_) | .Grouped(_) | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope(_) | .Scan(_) => fail Error.InvalidProgram
     }
     (move ga, move gb)
 }
@@ -244,7 +258,9 @@ priv fn reverse_pass(mut t: Tape, loss: Tensor, seed: [f32], consume: bool, move
         }
         let a = t.nodes[cursor].a
         let b = t.nodes[cursor].b
-        if t.nodes[cursor].op is .Grouped(id) {
+        if t.nodes[cursor].op is .Scan(spec) {
+            scan_backward(t, cursor, spec, mut grads)
+        } else if t.nodes[cursor].op is .Grouped(id) {
             let weights: Vec<Vec<f32>> = []
             let Matrix { data, .. } = group_product(t, t.nodes[a].value, t.groups[id], grads[cursor], mut weights)?
             accumulate(mut grads[a], move data)

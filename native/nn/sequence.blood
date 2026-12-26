@@ -2,9 +2,9 @@ namespace hemera
 
 // Rotate adjacent feature pairs by position, sharing frequencies across heads.
 // The transpose of each 2x2 rotation is its inverse.
-priv fn rotary(a: Matrix, data: [f32], base: u64, inverse: bool) -> Matrix fails { Error } {
+priv fn rotary(a: Matrix, data: [f32], base: u64, inverse: bool, offset: u64) -> Matrix fails { Error } {
     let r = a.dims.len()
-    if r < 2 || base == 0 { fail Error.Shape }
+    if r < 2 || base == 0 || offset > MAX_ITEMS { fail Error.Shape }
     let d = a.dims[r - 1]
     let length = a.dims[r - 2]
     if d % 2 != 0 { fail Error.Shape }
@@ -13,7 +13,7 @@ priv fn rotary(a: Matrix, data: [f32], base: u64, inverse: bool) -> Matrix fails
     for pair in 0..(d / 2) {
         let freq = sign / std.f32.pow(base.to_f32(), (2 * pair).to_f32() / d.to_f32())
         for pos in 0..length {
-            let angle = pos.to_f32() * freq
+            let angle = (pos + offset).to_f32() * freq
             let c = std.f32.cos(angle)
             let s = std.f32.sin(angle)
             for head in 0..(data.len() / (length * d)) {
@@ -128,8 +128,8 @@ priv fn token_objective(x: Matrix, ids: Matrix, seed: [f32]) -> (Matrix, f32) ne
     (move out, mean)
 }
 
-pub fn Tape.rope(mut t: Tape, x: Tensor, base: u64 = 10000) -> Tensor needs { Compute } fails { Error } {
-    record(mut t, .Rope, x, x, base, [])?
+pub fn Tape.rope(mut t: Tape, x: Tensor, base: u64 = 10000, offset: u64 = 0) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Rope(offset), x, x, base, [])?
 }
 
 pub fn Tape.mask_keys(mut t: Tape, scores: Tensor, padding: Tensor) -> Tensor needs { Compute } fails { Error } {

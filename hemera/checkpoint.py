@@ -10,7 +10,7 @@ from ._files import atomic_write
 from .safetensors import load_safetensors, save_safetensors
 from . import dtypes as dt
 from .optim import Adam, AdamW, Muon, MuonWithAdamW, SGD
-from .nn import AdapterLM, CausalLM
+from .nn import AdapterLM, CausalLM, HybridLM
 from .resident import ResidentLM
 from .tensor import Tensor, _shape, _leaf, _rng
 
@@ -126,7 +126,7 @@ def save_checkpoint(path, model, optimizer=None, *, epoch=0, metadata=None):
     if type(epoch) is not int or epoch < 0:
         raise ValueError("Expected a nonnegative integer epoch")
     record = {"version": 1, "tensors": _records(model.state_dict()), "epoch": epoch}
-    if isinstance(model, (CausalLM, ResidentLM)):
+    if isinstance(model, (CausalLM, HybridLM, ResidentLM)):
         record["decoder_config"] = model.config.to_dict()
     if isinstance(model, (AdapterLM, ResidentLM)) and model.adapter_metadata() is not None:
         record["adapter"] = model.adapter_metadata()
@@ -203,7 +203,7 @@ def _install(state, record, model, optimizer, expected_metadata, *, read=_floats
     if expected_metadata is not None and record.get("metadata") != expected_metadata:
         raise ValueError("Checkpoint metadata does not match the requested training run")
     if "decoder_config" in record and (
-            not isinstance(model, (CausalLM, ResidentLM)) or model.config.to_dict() != record["decoder_config"]):
+            not isinstance(model, (CausalLM, HybridLM, ResidentLM)) or model.config.to_dict() != record["decoder_config"]):
         raise ValueError("Decoder configuration does not match the training checkpoint")
     if record.get("adapter") != (model.adapter_metadata() if isinstance(model, (AdapterLM, ResidentLM)) else None):
         raise ValueError("Adapter configuration or base weights differ")

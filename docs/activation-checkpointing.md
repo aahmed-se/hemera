@@ -1,6 +1,6 @@
-# Activation checkpointing and chunked loss in Hemera 0.55
+# Activation checkpointing and chunked loss in Hemera 0.56
 
-Resident training can trade compute time for lower memory use on CPU, WebGPU and native Metal. Both controls are optional and work with dense decoders, LoRA and QLoRA. Use Python 3.15+ and Blood ABI 18. Install the matching development wheel, or run `make inplace` from the checkout. WebGPU requires `wgpu>=0.33,<0.34` and a compatible driver.
+Resident training can trade compute time for lower memory use on CPU, WebGPU and native Metal. Both controls are optional and work with dense decoders, LoRA and QLoRA. Use Python 3.15+ and Blood ABI 19. Install the matching development wheel, or run `make inplace` from the checkout. WebGPU requires `wgpu>=0.33,<0.34` and a compatible driver.
 
 ## Choosing a setting
 

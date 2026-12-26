@@ -18,7 +18,7 @@ pub enum Error { Shape, TooLarge, InvalidTensor, MissingGradient, NonScalar, Bac
 priv enum Op {
     Leaf, Experts(u64), Grouped(u64), Quantized(u64), TopK, Histogram, Add, Sub, Mul, Div, Matmul, Transpose, Relu, Tanh, Sigmoid, Exp, Log,
     Sum, Mean, SumDim, MeanDim, LogSoftmax, Reshape, Bce,
-    Windowed(Window), Swap { x: u64, y: u64 }, Rsqrt, Causal, Gather, Rope, MaskKeys, TokenLoss, Attention(AttentionSpec), Projection(u64),
+    Windowed(Window), Swap { x: u64, y: u64 }, Rsqrt, Causal, Gather, Rope(u64), Scan(ScanSpec), Softplus, JoinTime, MaskKeys, TokenLoss, Attention(AttentionSpec), Projection(u64),
     Slice(SliceSpec), Rounded(bool), SquareReduce(bool), WeightedRms, SwiGlu, Residual(u32), Heads { kv: u64, groups: u64 }
 }
 

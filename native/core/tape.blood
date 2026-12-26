@@ -125,7 +125,9 @@ pub fn Tape.grad(t: Tape, x: Tensor) -> [f32] from { t } fails { Error } {
 
 priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix needs { Compute } fails { Error } {
     match op {
-        .Leaf | .Experts(_) | .Quantized(_) | .Attention(_) | .Grouped(_) => fail Error.InvalidProgram
+        .JoinTime => join_time_values(a, b)?
+        .Softplus => softplus_values(a)?
+        .Leaf | .Scan(_) | .Experts(_) | .Quantized(_) | .Attention(_) | .Grouped(_) => fail Error.InvalidProgram
         .TopK => best_routes(a, axis)?
         .Histogram => route_histogram(a, b, axis)?
         .Projection(handle) => if axis == 2 {
@@ -152,9 +154,9 @@ priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix 
         .Transpose => transpose_of(a)?
         .Windowed(w) => windows(a, w, [])?
         .Swap { x, y } => swap_axes(a.dims, a.data, x, y)?
-        .Causal => causal(a.dims, a.data, false)?
+        .Causal => causal(a.dims, a.data, false, axis)?
         .Gather => gather(a, b, [])?
-        .Rope => rotary(a, a.data, axis, false)?
+        .Rope(offset) => rotary(a, a.data, axis, false, offset)?
         .MaskKeys => mask_keys(a, b, a.data, false)?
         .TokenLoss => token_loss(a, b, [])?
         .LogSoftmax => log_probs(a)?
@@ -338,4 +340,8 @@ priv fn packed_record(mut t: Tape, x: Tensor, move w: QuantizedWeight) -> Tensor
 
 priv fn append_experts(mut t: Tape, move value: Matrix, job: u64, src: Tensor) -> Tensor {
     t.append(move value, Op.Experts(job), src.id, src.id, 0)
+}
+
+priv fn append_scan(mut t: Tape, move value: Matrix, spec: ScanSpec, x: u64, delta: u64) -> Tensor {
+    t.append(move value, .Scan(spec), x, delta, 0)
 }

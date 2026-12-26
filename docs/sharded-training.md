@@ -1,4 +1,4 @@
-# Sharded training in Hemera 0.55
+# Sharded training in Hemera 0.56
 
 Split a dense decoder or a LoRA or QLoRA model across local devices. Each stage owns a consecutive group of decoder blocks. Its trainable weights, gradients and optimizer slots live on the same stream. Each weight has a single owner. This can help when an entire model no longer fits on one GPU.
 

@@ -32,6 +32,7 @@ _GROUPED, _TOPK, _HISTOGRAM, _ROUTED = 40, 41, 42, 43
 _QUANTIZED_LINEAR = 46
 _EXPERT_PARALLEL = 47
 _SWIGLU, _WEIGHTED_RMS, _SUM_SQUARE, _MEAN_SQUARE = 48, 49, 50, 51
+_SELECTIVE_SCAN, _JOIN_TIME, _SOFTPLUS, _ROPE_OFFSET, _CAUSAL_OFFSET = range(52, 57)
 
 
 def available_backends():
@@ -284,6 +285,8 @@ def _lower(root, gpu, rewrites=None):
                     raise DeviceError("Packed projections require a CPU backend")
                 plan.extend((_QUANTIZED_LINEAR, src, node.axis.shape[0]))
                 node.axis._append(plan)
+            elif op == _SELECTIVE_SCAN:
+                plan.extend((op, *(indices[p] for p in parents)))
             elif op == _GROUPED:
                 plan.extend((_GROUPED, src, len(parents) - 1, node.axis[0],
                              *(indices[p] for p in parents[1:]), *node.axis[1:]))
@@ -300,7 +303,7 @@ def _lower(root, gpu, rewrites=None):
                 plan.extend((code, *refs[:3], refs[3] + 1 if len(refs) == 4 else 0, causal))
             elif op == _RESHAPE:
                 plan.extend((_RESHAPE, src, len(node.shape), *node.shape))
-            elif op in (_UNFOLD, _MAXPOOL, _AVGPOOL, _SWAP, _SLICE):
+            elif op in (_UNFOLD, _MAXPOOL, _AVGPOOL, _SWAP, _SLICE, _ROPE_OFFSET):
                 plan.extend((op, src, *node.axis))
             else:
                 arg = node.axis if node.axis is not None else indices[parents[-1]]

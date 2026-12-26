@@ -4,13 +4,13 @@ For imported decoders, see [planning inference memory](inference-memory.md) for 
 
 For imported models, see the [Hugging Face guide](huggingface.md) and [tensor parallelism](tensor-parallel.md). The following examples use the original single-device decoder.
 
-Hemera 0.55 batches independent prompts on CPU, Metal or WebGPU. The [GPU decoder](gpu-inference.md) supports dense FP32, INT4 and INT8 models. The Blood CPU decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
+Hemera 0.56 batches independent prompts on CPU, Metal or WebGPU. The [GPU decoder](gpu-inference.md) supports dense FP32, INT4 and INT8 models. The Blood CPU decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
 
 To use this batcher over HTTP, see the [local inference server](server.md).
 
 ## Try mini-GPT
 
-Use Python 3.15 or newer. In a source checkout run `make inplace` to build native ABI 18. With the extracted starter, install its local wheel using the README. The included checkpoint is a 26,784-parameter model with a 24-byte context. It demonstrates inference mechanics and produces fragments of text.
+Use Python 3.15 or newer. In a source checkout run `make inplace` to build native ABI 19. With the extracted starter, install its local wheel using the README. The included checkpoint is a 26,784-parameter model with a 24-byte context. It demonstrates inference mechanics and produces fragments of text.
 
 ```sh
 python3.15 -m mini_gpt.generate --format nf4 --prompt "The model " --prompt "Train " --tokens 12 --stream

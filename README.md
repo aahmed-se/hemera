@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Hemera 0.55 adds a [10M-parameter training recipe](docs/indexed-resident.md), global gradient clipping and recovery after a nonfinite gradient. Version 0.54 connects indexed BPE datasets to the resident trainer. Version 0.53 compares schedules on disposable models under a per-stream memory budget. See the [roadmap](docs/roadmap.md) for remaining work.
+Hemera 0.56 introduces [state-space and hybrid decoders](docs/state-space.md). Train a gated selective mixer on the Blood CPU tape, carry gradients through chunks, and generate from a fixed-size recurrent state or a combination of recurrence and cached attention. Try `python3.15 -m mini_gpt.train_hybrid --steps 20`.
+
+Hemera 0.55 introduced a [10M-parameter training recipe](docs/indexed-resident.md), global gradient clipping and recovery after a nonfinite gradient. Version 0.54 connects indexed BPE datasets to the resident trainer. Version 0.53 compares schedules on disposable models under a per-stream memory budget. See the [roadmap](docs/roadmap.md) for remaining work.
 
 Hemera 0.52 introduced [pipeline training](docs/pipeline.md) to the sharded decoder. Overlap microbatches on local streams, measure host overlap by stage and switch schedules when resuming. Sequential training remains the default. See the [training roadmap](docs/roadmap.md) for the proposed next phases.
 
@@ -20,7 +22,7 @@ Hemera 0.48 introduced [resident Mini-GPT training](docs/resident-training.md) o
 
 Hemera 0.47 introduced [speculative decoding](docs/speculative.md) for single requests. Try prompt lookup on repetitive text or a smaller model with the same token IDs. The target checks several predictions in one pass. Use the paired benchmark to check speed and exact output IDs on your own prompts.
 
-Hemera runs GGUF and SafeTensors text decoders on CPU, WebGPU and native Metal. [Plan model memory](docs/inference-memory.md) before loading a checkpoint. You can place leading layers and their KV pages on CPU, compress KV on CPU and WebGPU, or limit each query to a rolling window. FP32 KV and full causal attention remain the defaults. Use Python 3.15+ and Blood ABI 18. No CUDA runtime is required.
+Hemera runs GGUF and SafeTensors text decoders on CPU, WebGPU and native Metal. [Plan model memory](docs/inference-memory.md) before loading a checkpoint. You can place leading layers and their KV pages on CPU, compress KV on CPU and WebGPU, or limit each query to a rolling window. FP32 KV and full causal attention remain the defaults. Use Python 3.15+ and Blood ABI 19. No CUDA runtime is required.
 
 ```sh
 make inplace

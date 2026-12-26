@@ -10,10 +10,13 @@ from .attention import (Embedding, LayerNorm, MultiheadAttention, TransformerEnc
 from .moe import MoE, MoEConfig, Routing, grouped_matmul
 from .decoder import (DecoderConfig, CausalLM, GroupedQueryAttention, DecoderBlock, RMSNorm,
                       SwiGLU, rotary_embedding, rms_norm, swiglu)
+from .ssm import Mamba, MambaState, selective_scan
+from .hybrid import AttentionState, HybridConfig, HybridLM, HybridState
 from .adapters import AdapterLM, LoRALinear, QuantizedLinear, QuantizedLM
 from ..optim import clip_grad_norm_
 
 __all__ = [
+    "Mamba", "MambaState", "selective_scan", "AttentionState", "HybridConfig", "HybridLM", "HybridState",
     "AdapterLM", "LoRALinear", "QuantizedLinear", "QuantizedLM",
     "MoE", "MoEConfig", "Routing", "grouped_matmul",
     "DecoderConfig", "CausalLM", "GroupedQueryAttention", "DecoderBlock", "RMSNorm", "SwiGLU",

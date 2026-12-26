@@ -1,0 +1,180 @@
+namespace hemera
+
+// x and delta are the two ordinary tape edges. B and C are shared by
+// channels at each time step. The diagonal A and skip D are shared over time.
+@derive(Copy, Eq)
+priv struct ScanSpec { decay: u64, input: u64, output: u64, skip: u64, initial: u64 }
+
+// Pack the last state transposed after the outputs, so both public results
+// share a single differentiable node, including when only the state is read.
+priv fn scan_packed(mut t: Tape, x: Tensor, delta: Tensor, a: Tensor, b: Tensor, c: Tensor,
+        d: Tensor, initial: Tensor) -> Tensor fails { Error } {
+    let dims = t.dims(x)?
+    if dims.len() != 3 || !same(dims, t.dims(delta)?) || t.dims(a)?.len() != 2 { fail Error.Shape }
+    let batch = dims[0]
+    let steps = dims[1]
+    let width = dims[2]
+    let n = t.dims(a)?[1]
+    if !same(t.dims(a)?, [width, n]) || !same(t.dims(b)?, [batch, steps, n]) ||
+        !same(t.dims(c)?, t.dims(b)?) || !same(t.dims(d)?, [width]) ||
+        !same(t.dims(initial)?, [batch, width, n]) { fail Error.Shape }
+    let y = zeros([batch, steps + n, width])?
+    let u = t.values(x)?
+    let dt = t.values(delta)?
+    let rate = t.values(a)?
+    let write = t.values(b)?
+    let read = t.values(c)?
+    let skip = t.values(d)?
+    let start = t.values(initial)?
+    let state = Vec.filled(n, 0.0f32)
+    for row in 0..batch {
+        let base = row * (steps + n) * width
+        for ch in 0..width {
+            let h = (row * width + ch) * n
+            for j in 0..n { state[j] = start[h + j] }
+            for pos in 0..steps {
+                let token = row * steps + pos
+                let i = token * width + ch
+                let value = skip[ch] * u[i]
+                let drive = dt[i] * u[i]
+                for j in 0..n {
+                    let p = token * n + j
+                    let decay = std.f32.exp(dt[i] * rate[ch * n + j])
+                    state[j] = decay * state[j] + drive * write[p]
+                    value += state[j] * read[p]
+                }
+                y.data[base + pos * width + ch] = value
+            }
+            for j in 0..n { y.data[base + (steps + j) * width + ch] = state[j] }
+        }
+    }
+    let spec = ScanSpec { decay: a.id, input: b.id, output: c.id, skip: d.id, initial: initial.id }
+    append_scan(mut t, move y, spec, x.id, delta.id)
+}
+
+/// Diagonal selective scan. x, delta [batch,time,width], a [width,n],
+/// b,c [batch,time,n], d [width], initial and final [batch,width,n].
+pub fn Tape.selective_scan(mut t: Tape, x: Tensor, delta: Tensor, a: Tensor, b: Tensor, c: Tensor,
+        d: Tensor, initial: Tensor) -> (Tensor, Tensor) needs { Compute } fails { Error } {
+    let joined = scan_packed(mut t, x, delta, a, b, c, d, initial)?
+    let steps = t.dims(x)?[1]
+    let n = t.dims(a)?[1]
+    let y = t.slice(joined, 1, 0, steps)?
+    let tail = t.slice(joined, 1, steps, n)?
+    (y, t.swap_axes(tail, 1, 2)?)
+}
+
+// Replay a single scalar state trajectory at a time. Scratch is O(time),
+// independent of batch, channels and state width. No division by a decay
+// factor (it can underflow to zero). Accumulate aliases after the sweep.
+priv fn scan_backward(t: Tape, cursor: u64, spec: ScanSpec, mut grads: Vec<Vec<f32>>) {
+    let x = t.nodes[cursor].a
+    let delta = t.nodes[cursor].b
+    let dims = t.nodes[x].value.dims.view_of()
+    let batch = dims[0]
+    let steps = dims[1]
+    let width = dims[2]
+    let n = t.nodes[spec.decay].value.dims[1]
+    let u = t.nodes[x].value.data.view_of()
+    let dt = t.nodes[delta].value.data.view_of()
+    let rate = t.nodes[spec.decay].value.data.view_of()
+    let write = t.nodes[spec.input].value.data.view_of()
+    let read = t.nodes[spec.output].value.data.view_of()
+    let skip = t.nodes[spec.skip].value.data.view_of()
+    let start = t.nodes[spec.initial].value.data.view_of()
+    let dx = Vec.filled(u.len(), 0.0f32)
+    let ddt = Vec.filled(u.len(), 0.0f32)
+    let da = Vec.filled(rate.len(), 0.0f32)
+    let db = Vec.filled(write.len(), 0.0f32)
+    let dc = Vec.filled(read.len(), 0.0f32)
+    let dd = Vec.filled(width, 0.0f32)
+    let dh = Vec.filled(start.len(), 0.0f32)
+    let states = Vec.filled(steps + 1, 0.0f32)
+    let factors = Vec.filled(steps, 0.0f32)
+    for row in 0..batch {
+        let base = row * (steps + n) * width
+        for ch in 0..width {
+            for pos in 0..steps {
+                let i = (row * steps + pos) * width + ch
+                let dy = grads[cursor][base + pos * width + ch]
+                dx[i] = dy * skip[ch]
+                dd[ch] += dy * u[i]
+            }
+            for j in 0..n {
+                let h = (row * width + ch) * n + j
+                let k = ch * n + j
+                states[0] = start[h]
+                for pos in 0..steps {
+                    let token = row * steps + pos
+                    let i = token * width + ch
+                    factors[pos] = std.f32.exp(dt[i] * rate[k])
+                    states[pos + 1] = factors[pos] * states[pos] + dt[i] * u[i] * write[token * n + j]
+                }
+                let carry = grads[cursor][base + (steps + j) * width + ch]
+                let pos = steps
+                while pos > 0 {
+                    pos -= 1
+                    let token = row * steps + pos
+                    let i = token * width + ch
+                    let p = token * n + j
+                    let dy = grads[cursor][base + pos * width + ch]
+                    dc[p] += dy * states[pos + 1]
+                    carry += dy * read[p]
+                    let drive = carry * write[p]
+                    let scaled = carry * states[pos] * factors[pos]
+                    dx[i] += drive * dt[i]
+                    ddt[i] += drive * u[i] + scaled * rate[k]
+                    da[k] += scaled * dt[i]
+                    db[p] += carry * dt[i] * u[i]
+                    carry *= factors[pos]
+                }
+                dh[h] = carry
+            }
+        }
+    }
+    accumulate(mut grads[x], move dx)
+    accumulate(mut grads[delta], move ddt)
+    accumulate(mut grads[spec.decay], move da)
+    accumulate(mut grads[spec.input], move db)
+    accumulate(mut grads[spec.output], move dc)
+    accumulate(mut grads[spec.skip], move dd)
+    accumulate(mut grads[spec.initial], move dh)
+}
+
+/// Concatenate matching [..., time, features] tensors on their time axis.
+pub fn Tape.join_time(mut t: Tape, a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .JoinTime, a, b, 0, [])?
+}
+
+priv fn join_time_values(a: Matrix, b: Matrix) -> Matrix fails { Error } {
+    let rank = a.dims.len()
+    if rank < 2 || rank != b.dims.len() { fail Error.Shape }
+    for i in 0..rank { if i != rank - 2 && a.dims[i] != b.dims[i] { fail Error.Shape } }
+    let dims = a.dims.clone()
+    dims[rank - 2] += b.dims[rank - 2]
+    let y = zeros(move dims)?
+    let left = a.dims[rank - 2] * a.dims[rank - 1]
+    let right = b.dims[rank - 2] * b.dims[rank - 1]
+    for i in 0..(a.data.len() / left) {
+        let base = i * (left + right)
+        for j in 0..left { y.data[base + j] = a.data[i * left + j] }
+        for j in 0..right { y.data[base + left + j] = b.data[i * right + j] }
+    }
+    move y
+}
+
+/// Stable positive time steps, including very negative inputs.
+pub fn Tape.softplus(mut t: Tape, x: Tensor) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Softplus, x, x, 0, [])?
+}
+
+priv fn softplus_values(x: Matrix) -> Matrix fails { Error } {
+    let y = zeros(x.dims.clone())?
+    for i in 0..x.data.len() {
+        let v = x.data[i]
+        let e = std.f32.exp(-v.abs())
+        let tail = if e < 0.0001f32 { e } else { std.f64.ln(1.0f64 + e.to_f64()).to_f32() }
+        y.data[i] = if v > 0.0f32 { v + tail } else { tail }
+    }
+    move y
+}

@@ -1,5 +1,6 @@
 namespace hemera
 
+// ABI 19 adds selective scan, time concatenation, softplus and position offsets.
 // ABI 18 adds FP32 and INT32 row slices and FP32 row joins for chunked loss.
 // ABI 17 adds resident packed projection products and their input adjoints.
 // ABI 15 adds packed GPU GGUF plans and scale validation. ABI 14 added GGUF rows. ABI 13 added mesh execution.
@@ -37,6 +38,8 @@ priv fn dispatch(mut t: Tape, code: u64, a: Tensor, b: Tensor) -> Tensor needs {
         26 => t.gather(a, b)?
         28 => t.mask_keys(a, b)?
         29 => t.token_loss(a, b)?
+        53 => t.join_time(a, b)?
+        54 => t.softplus(a)?
         48 => t.swiglu(a, b)?
         49 => record(mut t, .WeightedRms, a, b, 0, [])?
         50 | 51 => {
@@ -123,6 +126,20 @@ priv fn evaluate_plan(program: [u64], weights: [u64], data: [f32], seed: [f32], 
                 let decoded = decode_graph(mut tape, tensors, tensors[a], program[pc..pc + words], b, code == 35, code == 38)?
                 tensors.push(decoded)
                 pc += words
+            } else if code == 52 {
+                // [52, x, delta, A, B, C, D, initial]
+                if b >= tensors.len() || program.len() - pc < 5 { fail Error.InvalidProgram }
+                let refs = program[pc..pc + 5]
+                for id in refs { if id >= tensors.len() { fail Error.InvalidProgram } }
+                tensors.push(scan_packed(mut tape, tensors[a], tensors[b], tensors[refs[0]], tensors[refs[1]],
+                    tensors[refs[2]], tensors[refs[3]], tensors[refs[4]])?)
+                pc += 5
+            } else if code == 55 {
+                if pc == program.len() { fail Error.InvalidProgram }
+                tensors.push(tape.rope(tensors[a], b, program[pc])?)
+                pc += 1
+            } else if code == 56 {
+                tensors.push(tape.causal_mask(tensors[a], b)?)
             } else if code == 47 {
                 // [47, input, top-k IDs, number of experts, evaluation-local job]
                 if b >= tensors.len() || program.len() - pc < 2 { fail Error.InvalidProgram }
@@ -238,7 +255,7 @@ priv fn evaluate_plan(program: [u64], weights: [u64], data: [f32], seed: [f32], 
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 18 }
+pub fn abi_version() -> i32 { 19 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }

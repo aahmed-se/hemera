@@ -12,7 +12,7 @@ from .checkpoint import _optimizer_record, _restore_optimizer, _names
 from .amp import GradScaler
 from .dtypes import DType, float16, float32
 from .distributed import ProcessGroup, ShardedOptimizer, _configuration, _rank_plan
-from .nn import AdapterLM, CausalLM
+from .nn import AdapterLM, CausalLM, HybridLM
 from .optim import clip_grad_norm_
 from .planning import Hardware, TrainingPlan, plan
 from .safetensors import save_safetensors, _index
@@ -53,7 +53,7 @@ class LRSchedule:
 class Trainer:
     """Train a causal LM on an indexed or replayable stream. One step is one optimizer update."""
 
-    def __init__(self, model: CausalLM, optimizer, data: TokenDataset | StreamingDataset, *,
+    def __init__(self, model: CausalLM | HybridLM, optimizer, data: TokenDataset | StreamingDataset, *,
                  accumulation_steps: int = 1, schedule: LRSchedule | None = None,
                  max_grad_norm: float | None = 1.0, precision: DType | str | None = None,
                  scaler: GradScaler | None = None, group: ProcessGroup | None = None,
@@ -98,6 +98,8 @@ class Trainer:
 
     def memory_plan(self, *, device: Hardware | str | None = None) -> TrainingPlan:
         """Estimate a full update without consuming batches or touching optimizer state."""
+        if isinstance(self.model, HybridLM):
+            raise ValueError("The dense memory planner does not estimate hybrid state or scan scratch")
         batch, steps = self.data.shape
         estimate = plan(self.model, optimizer=self.optimizer, device=device, batch_size=batch,
                         sequence_length=steps, accumulation_steps=self.accumulation_steps, precision=self.precision)

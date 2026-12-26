@@ -1,4 +1,4 @@
-# GPU inference in Hemera 0.55
+# GPU inference in Hemera 0.56
 
 For imported decoders, see [planning inference memory](inference-memory.md) for CPU layer placement, compressed KV, streaming and sliding windows. The default uses full attention and FP32 KV.
 
@@ -8,7 +8,7 @@ For [packed GGUF files](gguf.md), use `mini_gpt.pretrained` or `mini_gpt.serve -
 
 ## Quick start
 
-Install the matching Python 3.15+ wheel or build native ABI 18 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
+Install the matching Python 3.15+ wheel or build native ABI 19 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
 
 ```sh
 python3.15 -m mini_gpt.generate --device metal --format int4 --kv-dtype float16 --prompt "The model " --tokens 6 --profile profiles/gpu
@@ -77,7 +77,7 @@ Inspect `transfers`, `prefix` and `execution` in the generator output or server 
 * `append` takes an ordered slot-to-token mapping and returns one logit row per selected slot, in that order. `advance` chooses the next window after sampling.
 * `release` clears one slot. `close` releases owned resources. The existing page counters correspond to capacity units for custom state.
 
-The built-in transformer replays the visible window when positions shift. A fixed-size recurrence can consume every input once and retain one state per slot. The test suite exercises that behavior with a small accumulator. Pretrained state space models and image inputs remain future work.
+The built-in transformer replays the visible window when positions shift. A fixed-size recurrence can consume every input once and retain one state per slot. The [state-space decoder](state-space.md) uses this interface on the CPU. A hybrid model also retains K/V rows for its attention layers. Pretrained state-space import and image inputs remain future work.
 
 ## Limits
 

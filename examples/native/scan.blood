@@ -1,0 +1,27 @@
+namespace hemera.scan
+
+/// A second chunk receives the first chunk's final state. Its loss also
+/// differentiates the first input, even though the first outputs are unused.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.Reference, std.sys.SystemStdio } {
+        let t = hemera.Tape.new()
+        let x = t.nd([1, 2, 1], [0.3f32, 0.6f32])?
+        let y = t.nd([1, 2, 1], [0.4f32, -0.1f32])?
+        let a = t.nd([1, 2], [-1.0f32, -2.0f32])?
+        let d = t.ones([1])?
+        let b = t.nd([1, 2, 2], [1.0f32, 0.5f32, 0.5f32, 1.0f32])?
+        let c = t.ones([1, 2, 2])?
+        let initial = t.zeros([1, 1, 2])?
+        let dt1 = t.softplus(x)?
+        let dt2 = t.softplus(y)?
+        let (_first, state) = t.selective_scan(x, dt1, a, b, c, d, initial)?
+        let (last, _next) = t.selective_scan(y, dt2, a, b, c, d, state)?
+        let square = t.mul(last, last)?
+        let loss = t.mean(square)?
+        t.backward(loss)?
+        let value = t.item(loss)?
+        let grad = t.grad(x)?
+        std.sys.Stdio.eprintln("Second chunk mean square   ${value}")
+        std.sys.Stdio.eprintln("First chunk gradients      ${grad[0]} ${grad[1]}")
+    }
+}

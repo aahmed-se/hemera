@@ -30,14 +30,14 @@ priv fn swap_axes(dims: [u64], data: [f32], x: u64, y: u64) -> Matrix fails { Er
 }
 
 // Values above the diagonal have probability zero and receive no gradient.
-priv fn causal(dims: [u64], data: [f32], reverse: bool) -> Matrix fails { Error } {
-    if dims.len() < 2 { fail Error.Shape }
+priv fn causal(dims: [u64], data: [f32], reverse: bool, offset: u64) -> Matrix fails { Error } {
+    if dims.len() < 2 || offset > MAX_ITEMS { fail Error.Shape }
     let rows = dims[dims.len() - 2]
     let cols = dims[dims.len() - 1]
     let out = zeros(dimensions(dims))?
     let masked = if reverse { 0.0f32 } else { std.f32.from_bits(0xff800000u32) }
     for i in 0..data.len() {
-        out.data[i] = if i % cols > (i / cols) % rows { masked } else { data[i] }
+        out.data[i] = if i % cols > offset + (i / cols) % rows { masked } else { data[i] }
     }
     move out
 }
@@ -50,8 +50,8 @@ pub fn Tape.rsqrt(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Er
     record(mut t, .Rsqrt, a, a, 0, [])?
 }
 
-pub fn Tape.causal_mask(mut t: Tape, a: Tensor) -> Tensor needs { Compute } fails { Error } {
-    record(mut t, .Causal, a, a, 0, [])?
+pub fn Tape.causal_mask(mut t: Tape, a: Tensor, offset: u64 = 0) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Causal, a, a, offset, [])?
 }
 
 /// Normalize over the last axis, using population variance.
