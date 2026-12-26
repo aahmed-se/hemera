@@ -6,7 +6,7 @@ import json
 import math
 import random
 
-from . import _native
+from . import _native, profiler
 from ._files import mapped_file, unique_keys
 from .checkpoint import _optimizer_record, _restore_optimizer, _names
 from .amp import GradScaler
@@ -134,11 +134,12 @@ class Trainer:
             with _mixed.set(self.precision if self.precision != float32 else False):
                 for (inputs, targets), count in zip(group, counts, strict=True):
                     if count:
-                        loss = self.model.loss(inputs, targets)
-                        fraction = count / total
-                        measured = (scaler.backward(loss, weight=fraction) if scaler is not None else
-                                    loss.backward_and_item(scale=fraction))
-                        value += measured * count
+                        with profiler.record_function("microbatch", category="compute"):
+                            loss = self.model.loss(inputs, targets)
+                            fraction = count / total
+                            measured = (scaler.backward(loss, weight=fraction) if scaler is not None else
+                                        loss.backward_and_item(scale=fraction))
+                            value += measured * count
             overflow = False
             return_loss = value / total if total else 0.
             if self.group is not None:
@@ -165,7 +166,8 @@ class Trainer:
                                          else "Nonfinite distributed gradients")
             if scaler is None:
                 if self.max_grad_norm is not None:
-                    clip_grad_norm_(self.optimizer.params, self.max_grad_norm)
+                    with profiler.record_function("clip gradients", category="optimizer"):
+                        clip_grad_norm_(self.optimizer.params, self.max_grad_norm)
                 elif self.precision != float32:
                     # Validate every gradient without clipping when the user disabled it.
                     for param in self.optimizer.params:
@@ -184,6 +186,7 @@ class Trainer:
             if attempted == 1.:
                 raise FloatingPointError("Nonfinite FP16 gradients at unit scale")
 
+    @profiler._trace("step", "optimizer")
     def _step(self, stepper, scaler):
         from contextlib import nullcontext
         from .tensor import backend
@@ -209,32 +212,40 @@ class Trainer:
         cursor = min(self.batch, len(self.data)) if isinstance(self.data, TokenDataset) else self.batch
         iterator = self.data.iter_from(self.epoch, cursor)
         while len(losses) < steps:
-            group = list(islice(iterator, self.accumulation_steps))
-            counts = [y.numel() - y._packed().count(-100) for _, y in group]
-            total = sum(counts)
-            batches, targets = len(group), total
-            if self.group is not None:
-                local = self.group.all_gather([batches, targets], tag="batches", layout=[self.epoch, self.batch])
-                batches = max(n for n, _ in local)
-                targets = sum(n for _, n in local)
-            if not batches:
-                if self.batch == 0:
-                    raise ValueError("Dataset has no trainable batches")
-                self.epoch += 1
-                self.batch = 0
-                iterator = self.data.iter_from(self.epoch)
-                continue
-            if not targets:
-                raise ValueError("No valid targets")
-            if self.schedule is not None:
-                self.optimizer.lr = self.schedule(self.step)
-            value = self._update(group, counts, total)
-            self.step += 1
-            self.tokens += targets
-            self.batch += batches
-            losses.append(value)
+            with profiler._update(self) as info:
+                with profiler.record_function("next batch", category="data"):
+                    group = list(islice(iterator, self.accumulation_steps))
+                    counts = [y.numel() - y._packed().count(-100) for _, y in group]
+                    total = sum(counts)
+                batches, targets = len(group), total
+                if self.group is not None:
+                    local = self.group.all_gather([batches, targets], tag="batches", layout=[self.epoch, self.batch])
+                    batches = max(n for n, _ in local)
+                    targets = sum(n for _, n in local)
+                if not batches:
+                    if self.batch == 0:
+                        raise ValueError("Dataset has no trainable batches")
+                    self.epoch += 1
+                    self.batch = 0
+                    iterator = self.data.iter_from(self.epoch)
+                    continue
+                if not targets:
+                    raise ValueError("No valid targets")
+                if self.schedule is not None:
+                    self.optimizer.lr = self.schedule(self.step)
+                value = self._update(group, counts, total)
+                self.step += 1
+                self.tokens += targets
+                self.batch += batches
+                losses.append(value)
+                if info is not None:
+                    info.update(tokens=targets, local_tokens=total, loss=value, lr=self.optimizer.lr,
+                                microbatches=len(group))
+                    if self.scaler:
+                        info.update(loss_scale=self.scaler.scale, overflows=self.scaler.overflows)
         return losses
 
+    @profiler._trace("save", "checkpoint")
     def save(self, path):
         """Save a single file or collectively publish a directory of rank-local snapshots."""
         if self.group is not None:
@@ -257,6 +268,7 @@ class Trainer:
             state["scaler"] = self.scaler.state_dict()
         save_safetensors(tensors, path, metadata={"hemera.trainer": json.dumps(state, allow_nan=False)})
 
+    @profiler._trace("load", "checkpoint")
     def load(self, path):
         """Validate into temporary state before installing a snapshot."""
         if self.group is not None:

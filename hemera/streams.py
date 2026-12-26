@@ -8,7 +8,8 @@ from threading import Condition, Lock
 from typing import Self, cast
 from weakref import finalize
 
-from . import _native, _reverse
+from . import _native, _reverse, profiler
+from time import perf_counter_ns
 from ._kernels import Op
 from .devices import CPU, METAL, Device, DeviceError, DeviceTensor, _BufferTensor, require_same_device, upload
 from .dtypes import DType, float16, float32, int32, int64, uint8, encode
@@ -448,7 +449,18 @@ class Stream:
             if write is not None:
                 deps.update(write.readers)
             ticket = Future()
-            self._workers[lane].submit(self._execute, ticket, deps, used, write, work, args)
+            trace = profiler._instant()
+            record = None
+            if trace:
+                label = args[1].name.lower() if len(args) > 1 and isinstance(args[1], Op) else work.__name__.lstrip("_")
+                fields = dict(device=str(self.device), lane=lane, dependencies=len(deps),
+                              bytes_written=write.nbytes if write else 0, queue_depth=self._submitted-self._completed)
+                if write and trace.shapes:
+                    fields["shape"] = write.shape
+                if lane == "download":
+                    fields["bytes_read"] = args[0].nbytes
+                record = (trace, label, fields, perf_counter_ns())
+            self._workers[lane].submit(self._execute, ticket, deps, used, write, work, args, record)
             for s in used:
                 s.uses += 1
                 if s is write:
@@ -461,11 +473,14 @@ class Stream:
             self._peak = max(self._peak, self._submitted - self._completed)
             return Event(ticket)
 
-    def _execute(self, ticket, deps, used, write, work, args):
+    def _execute(self, ticket, deps, used, write, work, args, record=None):
         error = result = None
+        started = ready = perf_counter_ns() if record else 0
         try:
             for dependency in deps:
                 dependency.result()
+            if record:
+                ready = perf_counter_ns()
             with self._cv:
                 if write is not None and write.data is None:
                     key = (write.shape, write.dtype)
@@ -481,6 +496,12 @@ class Stream:
                     write.data._synchronize()
         except BaseException as exc:
             error = exc
+        if record:
+            trace, label, fields, submitted = record
+            fields.update(queue_us=(started-submitted)/1000, dependency_us=(ready-started)/1000)
+            if error is not None:
+                fields["error"] = type(error).__name__
+            trace._complete(label, "stream", ready, perf_counter_ns(), fields)
         with self._cv:
             if error is not None and self._failure is None:
                 self._failure = error

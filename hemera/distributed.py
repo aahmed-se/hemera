@@ -10,6 +10,7 @@ import struct
 import sys
 
 from . import _native
+from .profiler import _collective, _send, _receive_into
 from .tensor import _leaf, _Node
 
 _HEADER = struct.Struct("!Q32sd")
@@ -21,7 +22,7 @@ _MAX_METADATA = 1 << 20
 def _receive(stream, dest):
     view = memoryview(dest).cast("B")
     while view:
-        n = stream.recv_into(view)
+        n = _receive_into(stream, view)
         if not n:
             raise ConnectionError("Another Hemera worker disconnected")
         view = view[n:]
@@ -100,6 +101,9 @@ class ProcessGroup:
         """Describe the connected streams. IP sockets do not identify the physical link."""
         if self.world_size == 1:
             return "single process"
+        transports = {getattr(stream, "transport", None) for stream in self._streams}
+        if len(transports) == 1 and None not in transports:
+            return str(next(iter(transports)))
         families = {getattr(stream, "family", None) for stream in self._streams}
         if families <= {socket.AF_INET, socket.AF_INET6}:
             return "TCP"
@@ -126,7 +130,7 @@ class ProcessGroup:
         self._seq += 1
         if self.rank:
             stream, = self._streams
-            stream.sendall(_HEADER.pack(self._seq, digest, weight))
+            _send(stream, _HEADER.pack(self._seq, digest, weight))
             _receive(stream, bytearray(1))
             return []
         weights = [weight]
@@ -140,9 +144,10 @@ class ProcessGroup:
         if not all(math.isfinite(w) and w >= 0 for w in weights) or not 0 < sum(weights) < math.inf:
             raise ValueError("Expected positive total sample weight")
         for stream in self._streams:
-            stream.sendall(b"1")
+            _send(stream, b"1")
         return weights
 
+    @_collective
     def barrier(self, *, tag="barrier", layout=()):
         """Wait for all ranks and check that their operation and layout agree."""
         try:
@@ -151,6 +156,7 @@ class ProcessGroup:
             self.close()
             raise
 
+    @_collective
     def all_gather(self, value, *, tag="metadata", layout=()):
         """Gather small JSON training metadata in rank order, preserving integer counts."""
         try:
@@ -160,17 +166,18 @@ class ProcessGroup:
             self._begin(("gather", tag), layout, 1.)
             if self.rank:
                 stream, = self._streams
-                stream.sendall(_SIZE.pack(len(data)) + data)
+                _send(stream, _SIZE.pack(len(data)) + data)
                 return json.loads(_packet(stream, (_MAX_METADATA + 2) * self.world_size))
             parts = [data, *(_packet(s, _MAX_METADATA) for s in self._streams)]
             payload = b"[" + b",".join(parts) + b"]"
             for stream in self._streams:
-                stream.sendall(_SIZE.pack(len(payload)) + payload)
+                _send(stream, _SIZE.pack(len(payload)) + payload)
             return json.loads(payload)
         except BaseException:
             self.close()
             raise
 
+    @_collective
     def _exchange(self, op, layout, buffers, weight):
         try:
             weights = self._begin(op, layout, weight)
@@ -182,7 +189,7 @@ class ProcessGroup:
                     if self.rank:
                         stream, = self._streams
                         if op != "broadcast":
-                            stream.sendall(chunk)
+                            _send(stream, chunk)
                         _receive(stream, chunk)
                         continue
                     if op != "broadcast":
@@ -195,7 +202,7 @@ class ProcessGroup:
                         _native.weighted_mean(values, weights, out)
                         chunk[:] = memoryview(out)
                     for stream in self._streams:
-                        stream.sendall(chunk)
+                        _send(stream, chunk)
         except BaseException:
             self.close()
             raise
@@ -224,6 +231,7 @@ class ProcessGroup:
         grads = [p._node.grad for _, p in params if p._node.grad is not None]
         self._exchange("gradient buckets", layout, _buckets(grads), float(weight))
 
+    @_collective
     def _share_updates(self, assignments):
         """Relay each updated tensor from its owner, keeping old graph leaves immutable."""
         try:
@@ -240,9 +248,9 @@ class ProcessGroup:
                             _receive(self._streams[owner - 1], chunk)
                         for i, stream in enumerate(self._streams, 1):
                             if i != owner:
-                                stream.sendall(chunk)
+                                _send(stream, chunk)
                     elif self.rank == owner:
-                        self._streams[0].sendall(chunk)
+                        _send(self._streams[0], chunk)
                     else:
                         _receive(self._streams[0], chunk)
                 if owner != self.rank:
@@ -378,6 +386,18 @@ class ShardedOptimizer:
         for g in _groups(self.optimizer):
             g._step_host(self._owned)
         self.group._share_updates(self.assignments)
+
+
+def connect(rank: int, world_size: int, *, master_addr: str, master_port: int, transport: str,
+            local_addr: str | None = None, job_id: int = 0, timeout: float = 60.) -> ProcessGroup:
+    """Join an externally launched group on a trusted IPv4 fabric. The job ID is a mix-up check.
+
+    Rank zero listens at master_addr. Workers can bind a source address to select a route.
+    There is no automatic fallback, encryption or authentication.
+    """
+    from ._rendezvous import connect as join
+    return join(rank, world_size, master_addr=master_addr, master_port=master_port, transport=transport,
+                local_addr=local_addr, job_id=job_id, timeout=timeout)
 
 
 def _worker_entry(fn, args, rank, size, stream, timeout):

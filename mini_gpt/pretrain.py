@@ -24,6 +24,7 @@ class RunPlan:
     precision: str = "float32"
     devices: list[str] | None = None
     shard_optimizer: bool = False
+    transport: str = "local"
 
 
 def decoder(vocab_size: int, preset: str):
@@ -60,7 +61,7 @@ def preflight(args, cfg, batch_size, accumulation, checkpoint_blocks, optimizer,
     for rank, estimate in enumerate(estimates):
         if args.plan_only or budget is not None:
             print(f"Rank {rank}  {estimate.memory_report()}", flush=True)
-        estimate.validate(require_available=not args.plan_only)
+        estimate.validate(require_available=not args.plan_only and args.rank in (None, rank))
 
 
 def prepare(args):
@@ -91,7 +92,7 @@ def prepare(args):
     digest = hashlib.sha256((path / "tokenizer.json").read_bytes()).hexdigest()
     plan = RunPlan(cfg.to_dict(), args.batch_size, args.accumulate, asdict(schedule),
                    args.pack, args.checkpoint_blocks, digest, args.optimizer, args.muon_lr, args.precision,
-                   args.devices, args.shard_optimizer)
+                   args.devices, args.shard_optimizer, args.transport)
     (path / "plan.json").write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
     return plan
 
@@ -100,6 +101,8 @@ def train(args):
     root = args.out
     if args.resume:
         plan = RunPlan(**json.loads((root / "plan.json").read_text(encoding="utf-8")))
+        if not args.plan_only and args.transport != plan.transport:
+            raise ValueError(f"Resume requires the original {plan.transport} transport")
         if plan.devices is not None:
             if not isinstance(plan.devices, list) or not plan.devices or not all(isinstance(d, str) for d in plan.devices):
                 raise ValueError("Invalid devices in run plan")
@@ -114,20 +117,59 @@ def train(args):
                   plan.checkpoint_blocks, plan.optimizer, plan.precision)
         if args.plan_only:
             return
+    elif args.transport != "local" and not args.plan_only:
+        return _external(args, None)
     else:
         plan = prepare(args)
         if plan is None:
             return
+    if args.transport != "local":
+        return _external(args, plan)
     if plan.devices and len(plan.devices) > 1:
         hm.distributed.run(_worker, args, plan, world_size=len(plan.devices), timeout=args.timeout)
     else:
         _worker(None, args, plan)
 
 
+def _external(args, plan):
+    size = len(args.devices or [])
+    with hm.distributed.connect(args.rank, size, master_addr=args.master_addr,
+                                master_port=args.master_port, local_addr=args.local_addr,
+                                transport=args.transport, job_id=args.job_id, timeout=args.timeout) as group:
+        group.barrier(tag="launch", layout=[args.devices, args.steps, args.save_every, args.resume,
+                                           args.shard_optimizer, bool(args.profile)])
+        if not args.resume:
+            if group.rank == 0:
+                plan = prepare(args)
+            group.barrier(tag="training cache ready")
+            if group.rank:
+                plan = RunPlan(**json.loads((args.out / "plan.json").read_bytes()))
+                preflight(args, hm.nn.DecoderConfig(**plan.config), plan.batch_size, plan.accumulation,
+                          plan.checkpoint_blocks, plan.optimizer, plan.precision)
+        if plan is None:
+            raise ValueError("Missing distributed run plan")
+        group.barrier(tag="run plan", layout=asdict(plan))
+        _worker(group, args, plan)
+
+
 def _worker(group, args, plan):
     rank = group.rank if group else 0
     with hm.backend(plan.devices[rank] if plan.devices else args.backend):
-        _train_rank(group, args, plan, rank)
+        if args.profile is None:
+            return _train_rank(group, args, plan, rank)
+        if group:
+            group.barrier(tag="trace start")
+        with hm.profiler.profile(rank=rank, warmup=args.profile_warmup, active=args.profile_steps,
+                                 max_events=args.profile_max_events, shapes=args.profile_shapes) as prof:
+            _train_rank(group, args, plan, rank)
+        prof.save(args.profile)
+        if group:
+            group.barrier(tag="trace files written")
+        if not rank:
+            report = hm.profiler.merge(args.profile, group.world_size if group else 1)
+            print(prof.table(10))
+            print(f"Profile in {args.profile}   Captured updates {report['ranks'][0]['updates']}   "
+                  f"Dropped events {report['dropped_events']}", flush=True)
 
 
 def _train_rank(group, args, plan, rank):
@@ -156,7 +198,7 @@ def _train_rank(group, args, plan, rank):
         print(f"{sum(p.numel() for p in model.parameters()):,} parameters, {dataset.token_count:,} cached IDs, "
               f"{hm.get_backend()}, {type(optimizer).__name__}, {plan.precision}, {cfg.attention} attention", flush=True)
         if group is not None:
-            print(f"Local workers over {group.transport}   FP32 gradients via host memory   "
+            print(f"Workers over {group.transport}   FP32 gradients via host memory   "
                   f"Optimizer state {'sharded' if trainer.shards else 'replicated'}", flush=True)
     if cfg.moe is not None and rank == 0:
         print(f"Top-{cfg.moe.top_k} of {cfg.moe.experts} routed experts, {cfg.moe.shared_experts} shared, "
@@ -200,10 +242,23 @@ def main(argv=None):
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--backend", dest="backend_override", help="CPU backend or GPU selector")
-    p.add_argument("--world-size", type=int, help="Local workers, using consecutive WebGPU indices")
+    p.add_argument("--world-size", type=int, help="Total workers. Local launches use consecutive WebGPU indices")
     p.add_argument("--devices", nargs="+", help="Backend per rank, e.g. cpu metal or nvidia:0 nvidia:1")
     p.add_argument("--shard-optimizer", action="store_true", help="Assign optimizer slots to one rank per tensor")
     p.add_argument("--timeout", type=float, default=120., help="Collective socket timeout in seconds")
+    network = p.add_argument_group("Externally launched processes on a trusted training network")
+    network.add_argument("--transport", choices=("local", "tcp", "rdma"), default="local")
+    network.add_argument("--rank", type=int, help="Global process rank starting at zero")
+    network.add_argument("--master-addr", help="Rank zero IPv4 address on the training fabric")
+    network.add_argument("--master-port", type=int, help="Rank zero listener port")
+    network.add_argument("--local-addr", help="Optional local source IPv4 address")
+    network.add_argument("--job-id", type=int, help="Shared numeric job label")
+    tracing = p.add_argument_group("Profiler")
+    tracing.add_argument("--profile", type=Path, help="Write Perfetto traces and JSON summaries to this directory")
+    tracing.add_argument("--profile-warmup", type=int, default=0, help="Updates to skip before capture")
+    tracing.add_argument("--profile-steps", type=int, help="Maximum active updates")
+    tracing.add_argument("--profile-max-events", type=int, default=100000, help="Maximum retained events per rank")
+    tracing.add_argument("--profile-shapes", action="store_true")
     init = p.add_argument_group("New run options")
     source = init.add_mutually_exclusive_group()
     source.add_argument("--text", type=Path)
@@ -232,6 +287,17 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         p.error("Expected a positive timeout")
+    if args.profile_warmup < 0 or args.profile_max_events < 1 or (
+            args.profile_steps is not None and args.profile_steps <= 0):
+        p.error("Invalid profiling window or event limit")
+    if args.transport == "local" and any(v is not None for v in (
+            args.rank, args.master_addr, args.master_port, args.local_addr, args.job_id)):
+        p.error("Network options require --transport tcp or rdma")
+    if args.transport != "local" and not args.plan_only and (
+            args.rank is None or not args.master_addr or not args.master_port):
+        p.error("Network runs require --rank, --master-addr and --master-port")
+    if args.job_id is None:
+        args.job_id = 0
     if args.resume and (args.world_size is not None or args.devices or args.shard_optimizer):
         p.error("--resume restores rank count, devices and sharding from the saved run")
     if args.devices and (args.world_size is not None or args.backend_override):
@@ -241,12 +307,14 @@ def main(argv=None):
         if args.world_size < 1:
             p.error("Expected a positive world size")
         args.devices = [args.backend] * args.world_size
-        if args.backend.partition(":")[0] in ("webgpu", "vulkan", "nvidia"):
+        if args.transport == "local" and args.backend.partition(":")[0] in ("webgpu", "vulkan", "nvidia"):
             try:
                 d = hm.Device(args.backend)
             except ValueError as exc:
                 p.error(str(exc))
             args.devices = [str(hm.Device(d.backend, d.adapter_index + r)) for r in range(args.world_size)]
+    if args.transport != "local" and not args.resume and len(args.devices or []) < 2:
+        p.error("Network training requires --world-size or --devices with at least two ranks")
     if args.shard_optimizer and len(args.devices or []) < 2:
         p.error("--shard-optimizer requires at least two ranks")
     if args.muon_lr is not None and args.optimizer != "muon":

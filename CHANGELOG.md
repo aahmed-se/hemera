@@ -2,6 +2,8 @@
 
 | Version | Main additions |
 |---|---|
+| 0.30 (development) | [Training profiler](docs/fabric.md) with per-rank timelines, communication bytes, sampled steps, stream activity, an offline report and Perfetto traces |
+| 0.29 (development) | [Linux RDMA and TCP](docs/fabric.md) with explicit rendezvous, verbs device enumeration, external ranks and sharded training over rdma-core rsockets |
 | 0.28 (development) | [Sharded optimizer state](docs/distributed.md), per-worker memory estimates and collective checkpoint directories with checksum validation |
 | 0.27 (development) | [Multi-device mini-GPT training](docs/distributed.md), token-weighted gradient buckets, uneven batches and synchronized FP16 retries |
 | 0.26 (development) | [Online attention](docs/precision.md) with bounded CPU score tiles, replayed gradients, resident query tiling and memory estimates |

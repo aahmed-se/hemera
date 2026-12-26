@@ -1,4 +1,4 @@
-# Resident training in Hemera 0.28
+# Resident training in Hemera 0.30
 
 A stream can hold FP32 weights, activations, gradients and optimizer buffers on one device for an entire training loop. Python records the graph and schedules its reverse pass. The tensor values stay on the selected device until you explicitly request a host copy.
 

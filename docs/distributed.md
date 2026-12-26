@@ -1,4 +1,4 @@
-# Distributed training with Hemera 0.28
+# Distributed training with Hemera 0.30
 
 Run the indexed mini-GPT trainer with a process per device. Each worker, also called a rank, keeps a copy of the model and computes gradients on a different subset of tokens. The optional sharded optimizer assigns each parameter's state to one rank. It works with the regular host trainer, including its CPU, Metal and WebGPU matrix backends.
 
@@ -78,7 +78,7 @@ The included launcher uses local socket pairs. On this Mac the transport was Uni
 
 For processes already running on separate machines, construct `hm.distributed.ProcessGroup(rank, world_size, streams, timeout=120)` from trusted, connected byte streams. Rank zero takes a list of connections ordered by peer rank. Each peer supplies one connection to rank zero. The group owns and closes these streams. Configure authentication, encryption and rendezvous outside Hemera. Workers must use the same byte order. A shared checkpoint directory is required for collective saves and loads.
 
-TCP follows the configured IP network. An Ethernet link or an InfiniBand interface carrying IP can transport TCP. Hemera currently implements socket communication only. The next CUDA-free option would be a host-memory RDMA transport using [Linux rdma-core](https://github.com/linux-rdma/rdma-core) with InfiniBand or [RoCE over Ethernet](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/networking_troubleshooting.html). This would require a compatible NIC, driver, fabric and registered host buffers.
+Externally launched processes can also use [the network launcher](fabric.md) with `--transport tcp` or `--transport rdma`. RDMA uses optional system rdma-core libraries over a compatible InfiniBand or RoCE route. The Linux arm64 test used software RoCE. Run with `--profile profiles/pair` to inspect transport bytes, collective timings and step duration by rank.
 
 A direct GPU-to-NIC path would also require gradients in device memory, exportable allocations, memory registration and synchronization. [Vulkan external memory](https://docs.vulkan.org/guide/latest/extensions/external.html) and [DMA-BUF registration in libibverbs](https://manpages.ubuntu.com/manpages/noble/man3/ibv_reg_mr.3.html) are interfaces to investigate on the target machine. The current WebGPU path does not expose that integration. Hardware support must be verified end to end.
 

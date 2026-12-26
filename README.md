@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.28 adds [distributed mini-GPT training and optimizer sharding](docs/distributed.md). Run `python3 -m mini_gpt.pretrain --devices cpu cpu --shard-optimizer --pack --steps 20 --out runs/pair` after building. Workers exchange FP32 gradients through host memory over local sockets. Use `--resume --out runs/pair` to restore the same workers, optimizer partitions and token cursor.
+Version 0.30 adds [training profiles and optional Linux RDMA](docs/fabric.md). Profile the bundled decoder with `python3 -m mini_gpt.pretrain --devices cpu cpu --shard-optimizer --pack --steps 20 --out runs/pair --profile profiles/pair --profile-warmup 2 --profile-steps 10`. Open `profiles/pair/report.html` for an offline comparison of the workers or use `trace.json` in Perfetto.
+
+The [distributed trainer](docs/distributed.md) uses local socket pairs by default. Externally launched workers can select TCP or rdma-core rsockets for host-memory transfers over InfiniBand or RoCE. The Linux RDMA libraries are optional and loaded on demand. Use `--resume --out runs/pair` to restore the local example.
 
 For [mixed precision and online attention](docs/precision.md), try `python3 -m mini_gpt.pretrain --precision bfloat16 --attention online --checkpoint-blocks --out runs/mixed --steps 20 --pack`. Run `python3 -m mini_gpt.compare_precision` to measure validation loss, training speed and attention memory on your CPU. FP32 remains the default.
 

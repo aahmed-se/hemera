@@ -9,6 +9,7 @@ import random
 from typing import Any, Literal, overload
 from . import _native as native
 from . import dtypes as dt
+from . import profiler
 from .devices import CPU, Device, DeviceError, DeviceTensor, _BufferTensor, _WEBGPU, upload
 from .storage import Storage, strides, contiguous, _profile, acquire_grad, release_grad
 
@@ -301,8 +302,21 @@ def _run(root, backward=False, seed=None, only=None):
     if (stats := _profile.get()) is not None:
         stats.tape_input_bytes += len(inputs) * inputs.itemsize
     workspace = acquire_grad(len(inputs)) if backward else None
-    out, grads = native.evaluate(plan, inputs, math.prod(root.shape), backward, get_backend(), seed, residents,
-                                 workspace=workspace)
+    trace = profiler._instant()
+    if trace:
+        from collections import Counter
+        codes = {v: k[1:].lower() for k, v in globals().items()
+                 if k.startswith("_") and type(v) is int and 0 < v <= 43}
+        ops = Counter(codes.get(node.op, str(node.op)) for node in indices if node.op)
+        fields = dict(backend=get_backend(), nodes=len(indices), ops=dict(ops), input_bytes=len(inputs)*4)
+        if trace.shapes:
+            fields["output_shape"] = root.shape
+        with trace.span("forward + backward" if backward else "forward", "native", **fields):
+            out, grads = native.evaluate(plan, inputs, math.prod(root.shape), backward, get_backend(), seed,
+                                         residents, workspace=workspace)
+    else:
+        out, grads = native.evaluate(plan, inputs, math.prod(root.shape), backward, get_backend(), seed,
+                                     residents, workspace=workspace)
     if not backward:
         if borrowed:
             root.saved = borrowed
