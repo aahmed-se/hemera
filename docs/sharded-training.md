@@ -1,4 +1,4 @@
-# Sharded training in Hemera 0.59
+# Sharded training in Hemera 0.60
 
 See [tensor-parallel training](tensor-training.md) to split individual weights within a layer on local streams.
 

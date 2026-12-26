@@ -81,8 +81,9 @@ class _Stage:
         self.model = model
         self.dtype = model._storage_dtype()
         self.rank = rank
-        self.stream = model.streams[rank]
-        self.size = len(model.streams)
+        self.group = model._stage_groups[rank]
+        self.stream = self.group[0]
+        self.size = len(model._stage_groups)
         self.weights = model._frozen or model._weights
         self.batches = batches
         self.valid = valid
@@ -98,7 +99,7 @@ class _Stage:
         # Keep all new contributions private until every stage has succeeded.
         self.partial = {}
         self.grads = {
-            p: p.grad for p in model.parameters() if p._stream is self.stream and p.grad is not None
+            p: p.grad for p in model.parameters() if p._stream in self.group and p.grad is not None
         }
 
     def _send(self, value, i, *, backward=False):
@@ -136,7 +137,7 @@ class _Stage:
     def _forward(self, i, payload):
         if self.rank == 0:
             boundary = None
-            x = _reverse.embedding(self.weights["embedding.weight"], self.batches[i][0], self.dtype)
+            x = self.model._embed(self.batches[i][0])
         else:
             boundary = x = receive(self.stream, payload, requires_grad=True)
         out = self.model._stage_blocks(self.rank, x)
@@ -199,7 +200,8 @@ class _Stage:
                     self._backward(i, payload)
             self.spans.append((start, perf_counter_ns()))
         start = perf_counter_ns()
-        self.stream.synchronize()
+        for stream in self.group:
+            stream.synchronize()
         self.drain_ns = perf_counter_ns() - start
 
 
@@ -214,7 +216,9 @@ def pipeline_backward(model, microbatches, window_size=None):
     valid = 0
     for ids, targets in batches:
         model._validate_batch(ids, targets)
-        for width in (model.config.width, model.config.hidden):
+        parts = getattr(model, "parts", ())
+        hidden = max((p.hidden[1] - p.hidden[0] for p in parts), default=model.config.hidden)
+        for width in (model.config.width, hidden):
             _shape((*ids.shape, width))
         valid += targets._slot.valid_tokens
     versions = {p: p._version for p in model.parameters()}
@@ -224,7 +228,7 @@ def pipeline_backward(model, microbatches, window_size=None):
             p.grad._check_live()
     if model.checkpoint_blocks:
         model._buffers(0)  # Populate the shared read-only index before launching workers.
-    size = len(model.streams)
+    size = len(model._stage_groups)
     activations = [Queue() for _ in range(size)]
     gradients = [Queue() for _ in range(size)]
     stages = [_Stage(model, r, batches, valid, activations, gradients) for r in range(size)]

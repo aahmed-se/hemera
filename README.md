@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Hemera 0.59 adds [tensor-parallel decoder training](docs/tensor-training.md). Split attention, feed-forward projections and vocabulary rows across local streams. Try `python3.15 -m mini_gpt.train_indexed --out runs/tp --tensor-parallel --devices cpu cpu --steps 3 --export`. Tied embeddings share weights and gradients. The first implementation stages communication through the host.
+Hemera 0.60 adds [combined data, pipeline and tensor parallelism](docs/parallel-training.md). Use `python3.15 -m mini_gpt.train_indexed --out runs/pair --replicas 2 --steps 3 --export` for two CPU processes. The replicas share a global sample cursor and weight each gradient by its valid targets. Restart with a different number of replicas or pipeline stages. Physical multi-GPU and multi-host validation remains open.
+
+Hemera 0.59 introduced [tensor-parallel decoder training](docs/tensor-training.md). Split attention, feed-forward projections and vocabulary rows across local streams. Try `python3.15 -m mini_gpt.train_indexed --out runs/tp --tensor-parallel --devices cpu cpu --steps 3 --export`. Tied embeddings share weights and gradients. The first implementation stages communication through the host.
 
 Hemera 0.58 introduced [online attention for resident training](docs/online-attention.md) on CPU, Metal and WebGPU. Set `--attention online` to bound score tiles along both axes. Run `python3.15 -m mini_gpt.benchmark_attention` to compare peak live buffers, time and gradients through 4,096 tokens. The default keeps the existing query-only tiling.
 

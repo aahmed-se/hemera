@@ -1,4 +1,4 @@
-# State-space and hybrid training in Hemera 0.59
+# State-space and hybrid training in Hemera 0.60
 
 Use Python 3.15+ with the matching wheel or run `make inplace PYTHON=python3.15` in the checkout. The Blood CPU tape implements selective scan and its reverse pass. This release requires native ABI 22. The example needs no external packages, downloads or CUDA runtime.
 

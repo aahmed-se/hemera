@@ -4,7 +4,7 @@ For imported decoders, see [planning inference memory](inference-memory.md) for 
 
 For imported models, see the [Hugging Face guide](huggingface.md) and [tensor parallelism](tensor-parallel.md). The following examples use the original single-device decoder.
 
-Hemera 0.59 batches independent prompts on CPU, Metal or WebGPU. The [GPU decoder](gpu-inference.md) supports dense FP32, INT4 and INT8 models. The Blood CPU decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
+Hemera 0.60 batches independent prompts on CPU, Metal or WebGPU. The [GPU decoder](gpu-inference.md) supports dense FP32, INT4 and INT8 models. The Blood CPU decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
 
 To use this batcher over HTTP, see the [local inference server](server.md).
 

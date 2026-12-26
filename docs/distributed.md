@@ -1,4 +1,6 @@
-# Distributed training with Hemera 0.59
+# Distributed training with Hemera 0.60
+
+See [combined parallel training](parallel-training.md) for global token weighting, pipeline stages with tensor shards and multi-process restart in the indexed trainer.
 
 Run the indexed mini-GPT trainer with a process per device. Each worker, also called a rank, keeps a copy of the model and computes gradients on a different subset of tokens. The optional sharded optimizer assigns each parameter's state to one rank. It works with the regular host trainer, including its CPU, Metal and WebGPU matrix backends.
 

@@ -197,6 +197,25 @@ class _MultiStreamLM(ResidentLM):
     forward_bytes: int
     backward_bytes: int
 
+    _stage_groups: tuple[tuple[Stream, ...], ...]
+
+    def pipeline_backward[B, T](
+        self,
+        microbatches: Sequence[tuple[StreamTensor[B, T], StreamTensor[B, T]]],
+        *,
+        window_size: int | None = None,
+    ) -> PipelineResult:
+        """Accumulate gradients of the valid-token mean using a bounded 1F1B schedule.
+
+        Supply (IDs, labels) on the input and output streams. Use the model and
+        streams exclusively until this returns. Call optimizer.step() once after.
+        """
+        from ._pipeline import pipeline_backward
+
+        if len(self._stage_groups) < 2:
+            raise ValueError("Pipeline training requires at least two stages")
+        return pipeline_backward(self, microbatches, window_size)
+
     def _move(self, x, destination, *, backward=False, dtype=None):
         if x._stream is destination:
             return x
@@ -251,6 +270,7 @@ class ShardedLM(_MultiStreamLM):
             raise TypeError("Expected a DecoderConfig, CausalLM or AdapterLM")
         placement = plan_shards(model, len(self.streams), layer_counts=layer_counts)
         self.mesh = DeviceMesh([s.device for s in self.streams])
+        self._stage_groups = tuple((s,) for s in self.streams)
         self.layer_counts = tuple(placement["layer_counts"])
         self._output_rank = placement["output_rank"]
         self._ranks = tuple(r for r, n in enumerate(self.layer_counts) for _ in range(n))
@@ -290,12 +310,16 @@ class ShardedLM(_MultiStreamLM):
             return self.streams[self._ranks[int(name.split(".")[1])]]
         return self.streams[0] if name == "embedding.weight" else self.output_stream
 
+    def _embed(self, ids):
+        weights = self._frozen or self._weights
+        return embedding(weights["embedding.weight"], ids, self._storage_dtype())
+
     def _hidden(self, ids):
         batch, time = ids.shape
         for size in (self.config.width, self.config.hidden):
             _shape((batch, time, size))
         weights = self._frozen or self._weights
-        x = embedding(weights["embedding.weight"], ids, self._storage_dtype())
+        x = self._embed(ids)
         for rank, stream in enumerate(self.streams):
             x = self._stage_blocks(rank, self._move(x, stream))
         return nn.rms_norm(expand(self._move(x, self.output_stream)), weights["norm.weight"])
@@ -309,21 +333,6 @@ class ShardedLM(_MultiStreamLM):
             self._plans[stream] = plan
         first = self._stops[rank - 1] if rank else 0
         return self._run_blocks(x, plan, range(first, self._stops[rank]))
-
-    def pipeline_backward[B, T](
-        self,
-        microbatches: Sequence[tuple[StreamTensor[B, T], StreamTensor[B, T]]],
-        *,
-        window_size: int | None = None,
-    ) -> PipelineResult:
-        """Accumulate gradients of the valid-token mean using a bounded 1F1B schedule.
-
-        Supply (IDs, labels) on the input and output streams. Use the model and
-        streams exclusively until this returns. Call optimizer.step() once after.
-        """
-        from ._pipeline import pipeline_backward
-
-        return pipeline_backward(self, microbatches, window_size)
 
     def shard_report(self, optimizer=None):
         """Actual persistent payload and stream high-water mark for each rank."""

@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.60 (development) | [Combined parallel training](docs/parallel-training.md) with process groups, tensor-sliced pipeline stages, valid-token weighting, coordinated retries and restart across data and pipeline partitions. Blood ABI 22. |
 | 0.59 (development) | [Tensor-parallel training](docs/tensor-training.md) with vocabulary-parallel cross entropy, grouped attention and feed-forward splits, tied weights, a memory planner and rank-local checkpoints. Blood ABI 22. |
 | 0.58 (development) | [Online attention on resident streams](docs/online-attention.md) with bounded score tiles, FP32 row statistics, grouped-query reverse replay and a 4,096-token memory audit. Blood ABI 21. |
 | 0.57 (development) | [Compact activation storage](docs/activation-storage.md) on CPU, Metal and WebGPU. FP16 and BF16 checkpoint boundaries and stage transfers, FP32 gradient accumulation, overflow retry and benchmark. Blood ABI 20. |

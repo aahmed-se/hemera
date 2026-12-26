@@ -35,7 +35,8 @@ def verify(root: Path):
         state = hm.load(root / "model.safetensors")
         if "tensor_ranks" in plan:
             ranks = plan["tensor_ranks"]
-            if type(ranks) is not int or ranks != len(report["devices"]):
+            if (type(ranks) is not int or ranks < 2 or not report["devices"]
+                    or len(report["devices"]) % ranks or len(report["devices"]) // ranks > cfg.layers):
                 raise ValueError("Inconsistent tensor-parallel rank count")
             hm.plan_tensor_parallel(cfg, ranks)
             streams = [stack.enter_context(hm.Stream("cpu")) for _ in range(ranks)]

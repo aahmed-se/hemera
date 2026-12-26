@@ -1,4 +1,4 @@
-# Online attention for resident training in Hemera 0.59
+# Online attention for resident training in Hemera 0.60
 
 Use `--attention online` when score storage limits your context length. It caps the number of keys in each score tile at 128. It also adds dispatches, so choose the default when the query-tiled implementation already fits and runs faster. Both compute full causal attention over each visible prefix.
 

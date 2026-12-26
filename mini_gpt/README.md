@@ -6,6 +6,10 @@ Start with a tiny byte-level decoder, watch it learn the patterns in a text file
 
 Run `python3.15 -m mini_gpt.train_hybrid --steps 20 --checkpoint runs/hybrid.json`. Add `--resume` to continue from the saved model and AdamW state. Use `--layout ssm,ssm` and another checkpoint path for a purely recurrent decoder. See [state-space training](../docs/state-space.md) for chunking and verification.
 
+## Combine data, pipeline and tensor parallelism
+
+Run `python3.15 -m mini_gpt.train_indexed --out runs/combined --replicas 2 --pipeline --tensor-parallel --layer-counts 1 1 --devices cpu cpu cpu cpu --accumulation 5 --steps 3 --export`. See [combined training](../docs/parallel-training.md) for TCP launch, changing the replica count and checking restart accuracy.
+
 ## Split individual weights across streams
 
 Try `python3.15 -m mini_gpt.train_indexed --out runs/tp --devices cpu cpu --tensor-parallel --attention online --steps 3 --export`. Run `python3.15 -m mini_gpt.verify_indexed runs/tp` to check the export. The [tensor-parallel training guide](../docs/tensor-training.md) covers host transfers, the memory planner and the oversized embedding test.
@@ -90,7 +94,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.59 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.60 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

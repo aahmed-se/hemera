@@ -1,4 +1,6 @@
-# Resident training in Hemera 0.59
+# Resident training in Hemera 0.60
+
+See [combined parallel training](parallel-training.md) for global token weighting, pipeline stages with tensor shards and multi-process restart in the indexed trainer.
 
 See [tensor-parallel training](tensor-training.md) to split individual weights within a layer on local streams.
 

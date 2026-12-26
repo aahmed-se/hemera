@@ -1,6 +1,8 @@
-# Tensor-parallel training in Hemera 0.59
+# Tensor-parallel training in Hemera 0.60
 
-Use `TensorParallelLM` when a vocabulary table or projection cannot fit as a single tensor. Every stream owns a slice of each matrix, its gradients and its optimizer slots. The first implementation runs in one process and stages communication through host memory. It needs Python 3.15+ with the ABI 22 wheel, or a source build from `make inplace PYTHON=python3.15`.
+See [combined parallel training](parallel-training.md) for global token weighting, pipeline stages with tensor shards and multi-process restart in the indexed trainer.
+
+Use `TensorParallelLM` when a vocabulary table or projection cannot fit as a single tensor. Every stream owns a slice of each matrix, its gradients and its optimizer slots. Each replica uses local streams and stages communication through host memory. It needs Python 3.15+ with the ABI 22 wheel, or a source build from `make inplace PYTHON=python3.15`.
 
 ## Quick start
 
@@ -20,7 +22,7 @@ python3.15 -m mini_gpt.train_indexed --out runs/indexed-tp --devices cpu cpu --r
 python3.15 -m mini_gpt.verify_indexed runs/indexed-tp
 ```
 
-Indexed resume remembers the split. Supply the same number of devices. The CPU verifier reconstructs the same partition from the exported dense weights to match the reduction order. Under `--export`, every logical weight must fit the ordinary tensor limit. For larger weights use the sharded checkpoint directory.
+Indexed resume remembers the split. Supply the same number of tensor ranks per stage. The CPU verifier reconstructs the same partition from the exported dense weights to match the reduction order. Under `--export`, every logical weight must fit the ordinary tensor limit. For larger weights use the sharded checkpoint directory.
 
 ## Python API
 
@@ -50,7 +52,7 @@ with hm.Stream("cpu") as a, hm.Stream("cpu") as b:
 - Each rank owns at least one whole KV group, one feed-forward channel and one vocabulary row. Their counts may be uneven. The rank count ranges from 2 to the smallest of 64, the KV head count, hidden width and vocabulary size. A single KV head currently cannot span multiple ranks.
 - Use `net.loss(ids, targets)` for training. Use `net.logits_shards(ids)` for the separate ranks' vocabulary intervals, or `net(ids)` for a differentiable full-logit gather when it fits. Full logits use explicit host staging.
 - `net.state_dict()` preserves shard names and shapes. `net.dense_state_dict()` and `net.dense_state_dict(gradients=True)` explicitly gather small models for comparison. Sharded checkpoints preserve each owner's optimizer slots. Load with `hm.load_sharded_checkpoint` and the same number of ranks.
-- AdamW and SGD operate independently on parameter slices. Muon needs a whole matrix for its orthogonalization. The decoder helper rejects this split. Pipeline composition, multi-host collectives and dynamic resharding of the optimizer are future work.
+- AdamW and SGD operate independently on parameter slices. Muon needs a whole matrix for its orthogonalization. The decoder helper rejects this split. Pass `layer_counts` to group consecutive streams into pipeline stages with equal tensor degrees. The planner below describes one tensor group. Changing the tensor degree of an existing optimizer remains future work.
 
 ## What crosses streams
 

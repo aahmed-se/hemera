@@ -1,10 +1,11 @@
 """Pretrain a resident decoder from a fingerprinted, indexed BPE corpus."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, replace
 import hashlib
 import json
+import math
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -29,13 +30,30 @@ def read(path):
     return json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
 
 
-def _prepare(args) -> dict:
+def _tensor_ranks(args):
+    stages = len(args.layer_counts or [1])
+    if args.pipeline and stages < 2:
+        raise ValueError("Use --layer-counts to specify tensor-parallel pipeline stages")
+    ranks, remainder = divmod(len(args.devices), stages)
+    if remainder or ranks < 2:
+        raise ValueError("Provide the same number of devices per stage, at least two for tensor parallelism")
+    return ranks
+
+
+def _validate_layout(args, settings):
+    if args.pipeline and len(args.devices) < 2:
+        raise ValueError("Pipeline training requires multiple devices")
+    if settings["accumulation"] < args.replicas * (2 if args.pipeline else 1):
+        raise ValueError("Global accumulation must cover each replica, twice for pipeline training")
+
+
+def _prepare(args, *, read_only=False) -> dict:
     root = args.out
     files = {"train": args.text, "validation": args.validation}
     sources = {k: digest(p) for k, p in files.items()}
     if sources["train"] == sources["validation"]:
         raise ValueError("Require separate training and validation splits")
-    if args.resume:
+    if args.resume or read_only:
         plan = read(root / "plan.json")
         if plan["sources"] != sources or plan["tokenizer_sha256"] != digest(root / "tokenizer.json"):
             raise ValueError("Corpus or tokenizer differs from the saved run")
@@ -49,6 +67,9 @@ def _prepare(args) -> dict:
         key: default if getattr(args, key) is None else getattr(args, key)
         for key, default in _DEFAULTS.items()
     }
+    if args.accumulation is None and args.replicas > 1:
+        settings["accumulation"] = args.replicas * (2 if args.pipeline else 1)
+    _validate_layout(args, settings)
     if min(settings[k] for k in ("length", "batch_size", "accumulation", "eval_batches")) < 1:
         raise ValueError("Positive sizes required")
     if not 256 <= settings["vocab_size"] <= 8192:
@@ -57,8 +78,6 @@ def _prepare(args) -> dict:
         raise ValueError("The 10m preset supports up to 512 tokens")
     if not 0 < settings["clip"] <= 3.40282346e38 or settings["total_steps"] < args.steps:
         raise ValueError("Expected a positive finite clip limit and enough schedule steps")
-    if args.pipeline and (len(args.devices) < 2 or settings["accumulation"] < 2):
-        raise ValueError("Use at least two devices and microbatches with --pipeline")
     schedule = hm.LRSchedule(
         settings["lr"], settings["total_steps"], settings["warmup"], minimum=settings["lr"] / 10
     )
@@ -67,8 +86,10 @@ def _prepare(args) -> dict:
     )
     cfg = replace(decoder(tok.vocab_size, settings["preset"]), dropout=0.0,
                   context_length=settings["length"], attention=settings["attention"])
+    if args.layer_counts and (min(args.layer_counts) < 1 or sum(args.layer_counts) != cfg.layers):
+        raise ValueError("Positive layer counts must cover every block")
     if args.tensor_parallel:
-        hm.plan_tensor_parallel(cfg, len(args.devices), batch_size=settings["batch_size"],
+        hm.plan_tensor_parallel(cfg, _tensor_ranks(args), batch_size=settings["batch_size"],
                                 loss_chunk_size=args.loss_chunk_size)
     root.mkdir(parents=True, exist_ok=True)
     tok.save(root / "tokenizer.json")
@@ -85,7 +106,7 @@ def _prepare(args) -> dict:
         cache={k: digest(root / (k + ".hmt")) for k in files},
     )
     if args.tensor_parallel:
-        plan["tensor_ranks"] = len(args.devices)
+        plan["tensor_ranks"] = _tensor_ranks(args)
     write(root / "plan.json", plan)
     return plan
 
@@ -98,8 +119,34 @@ def _probe(model, data):
 
 
 def train(args):
-    if args.tensor_parallel and (args.layer_counts or args.pipeline or len(args.devices) < 2):
-        raise ValueError("Tensor parallelism requires multiple devices without layer splits or pipeline")
+    if not 1 <= args.replicas <= 64 or not 0 < args.timeout < math.inf:
+        raise ValueError("Use 1 to 64 replicas and a positive, finite timeout")
+    if args.transport == "local":
+        if any(v is not None for v in (args.rank, args.master_addr, args.master_port, args.local_addr, args.job_id)):
+            raise ValueError("Network options require --transport tcp or rdma")
+        if args.replicas == 1:
+            return _worker(None, args)
+        if any(d != "cpu" for d in args.devices):
+            raise ValueError("For separate GPU placements launch one --transport tcp process per replica")
+        return hm.distributed.run(_worker, args, world_size=args.replicas, timeout=args.timeout)
+    if args.rank is None or args.master_addr is None or args.master_port is None:
+        raise ValueError("Network training requires --rank, --master-addr and --master-port")
+    with hm.distributed.connect(
+        args.rank, args.replicas, master_addr=args.master_addr, master_port=args.master_port,
+        local_addr=args.local_addr, job_id=0 if args.job_id is None else args.job_id,
+        transport=args.transport, timeout=args.timeout,
+    ) as group:
+        return _worker(group, args)
+
+
+def _worker(group, args):
+    leader = group is None or group.rank == 0
+    if group is not None:
+        group.barrier(tag="indexed run settings", layout=[
+            args.resume, args.steps, args.eval_every, args.save_every, args.retries,
+            args.pipeline, args.tensor_parallel, args.layer_counts, args.export, len(args.devices),
+            {k: getattr(args, k) for k in _DEFAULTS},
+        ])
     if args.window_size is not None and (not args.pipeline or args.window_size < 2):
         raise ValueError("A window of two or more requires --pipeline")
     if (
@@ -109,14 +156,19 @@ def train(args):
     ):
         raise ValueError("Expected positive step intervals and 0..64 workers")
     root = args.out
-    plan = _prepare(args)
+    plan = _prepare(args) if leader else {}
+    if group is not None:
+        group.barrier(tag="indexed caches prepared")
+        if not leader:
+            plan = _prepare(args, read_only=True)
     ranks = plan.get("tensor_ranks")
     if ranks is not None:
-        if len(args.devices) != ranks or args.pipeline or args.layer_counts:
-            raise ValueError("Resume tensor-parallel runs with the same rank count and no pipeline")
+        if _tensor_ranks(args) != ranks:
+            raise ValueError("Resume tensor-parallel runs with the same tensor rank count per stage")
     elif args.tensor_parallel:
         raise ValueError("Cannot switch an existing checkpoint to tensor parallelism")
     settings = plan["settings"]
+    _validate_layout(args, settings)
     cfg = hm.nn.DecoderConfig(**plan["config"])
     if hm.BPETokenizer.load(root / "tokenizer.json").vocab_size != cfg.vocab_size:
         raise ValueError("Wrong vocabulary size")
@@ -146,7 +198,7 @@ def train(args):
         opts = dict(checkpoint_blocks=args.checkpoint_blocks, loss_chunk_size=args.loss_chunk_size,
                     activation_dtype=settings.get("activation_dtype", "float32"))
         if ranks is not None:
-            model = hm.TensorParallelLM(cfg, streams, **opts)
+            model = hm.TensorParallelLM(cfg, streams, layer_counts=args.layer_counts, **opts)
         elif len(streams) > 1:
             model = hm.ShardedLM(cfg, streams, layer_counts=args.layer_counts, **opts)
         else:
@@ -166,12 +218,13 @@ def train(args):
             precision=settings["precision"],
             recipe=plan,
             window_size=args.window_size,
+            group=group,
         )
         first = trainer.load(root / "checkpoint") if args.resume else 0
         if first + args.steps > trainer.schedule.total_steps:
             raise ValueError("Requested updates exceed the saved schedule")
         metrics = root / "metrics.jsonl"
-        if args.resume:
+        if args.resume and leader:
             with metrics.open() as f:
                 prior = [json.loads(f.readline()) for _ in range(first)]
             if any(r["step"] != i for i, r in enumerate(prior, 1)) or (
@@ -181,8 +234,16 @@ def train(args):
             with atomic_write(metrics, binary=False) as f:
                 for row in prior:
                     print(json.dumps(row, allow_nan=False), file=f)
-        initial = trainer.evaluate(validation, settings["eval_batches"])
-        print(f"Starting at update {first}, validation loss {initial['loss']:.6f}", flush=True)
+
+        def evaluate():
+            if group is None:
+                return trainer.evaluate(validation, settings["eval_batches"])
+            result = trainer.evaluate(validation, settings["eval_batches"]) if leader else None
+            return group.all_gather(result, tag="indexed validation", layout=trainer.step_index)[0]
+
+        initial = evaluate()
+        if leader:
+            print(f"Starting at update {first}, validation loss {initial['loss']:.6f}", flush=True)
         start_tokens = trainer.tokens
         timings = []
         row: dict = {}
@@ -190,16 +251,17 @@ def train(args):
         for stream in streams:
             stream.reset_peak_memory_stats()
         start = perf_counter()
-        with metrics.open("a", encoding="utf-8") as f:
+        with metrics.open("a", encoding="utf-8") if leader else nullcontext(None) as f:
             for step in range(first + 1, first + args.steps + 1):
                 row = trainer.update(max_retries=args.retries)
                 timings.append(row["seconds"])
                 peak = max(peak, row["peak_live_bytes"])
                 final = step == first + args.steps
                 if step % args.eval_every == 0 or final:
-                    row["validation"] = trainer.evaluate(validation, settings["eval_batches"])
-                print(json.dumps(row, allow_nan=False), file=f, flush=True)
-                if row.get("validation") or step % 10 == 0 or step == first + 1:
+                    row["validation"] = evaluate()
+                if f is not None:
+                    print(json.dumps(row, allow_nan=False), file=f, flush=True)
+                if leader and (row.get("validation") or step % 10 == 0 or step == first + 1):
                     print(
                         f"Update {step}  tokens {trainer.tokens}  loss {row['loss']:.5f}  "
                         f"validation {row.get('validation', {}).get('loss', '-')}  {row['seconds']:.3f}s",
@@ -207,7 +269,14 @@ def train(args):
                     )
                 if step % args.save_every == 0 or final:
                     trainer.save(root / "checkpoint")
-                    print(f"Checkpoint {step}", flush=True)
+                    if leader:
+                        print(f"Checkpoint {step}", flush=True)
+        placement = dict(devices=[str(s.device) for s in streams], peak_live_bytes=peak,
+                         layers=list(getattr(model, "layer_counts", (cfg.layers,))))
+        replicas = [placement] if group is None else group.all_gather(placement, tag="indexed placement")
+        if group is not None and not leader:
+            group.barrier(tag="indexed result published")
+            return None
         report = dict(
             version=hm.__version__,
             plan=plan,
@@ -230,6 +299,11 @@ def train(args):
             peak_live_bytes=peak,
             logits_sha256=_probe(model, validation),
         )
+        if group is not None:
+            report["data_parallel"] = dict(
+                replicas=replicas, transport=group.transport, global_accumulation=settings["accumulation"],
+                gradient_bytes_per_update=row["data_parallel"]["gradient_bytes"],
+            )
         if isinstance(model, hm.TensorParallelLM):
             report["tensor_parallel"] = model.shard_report(opt)
         if args.export:
@@ -238,6 +312,8 @@ def train(args):
             hm.save(state, target)
             report["export_sha256"] = digest(target)
         write(root / "result.json", report)
+        if group is not None:
+            group.barrier(tag="indexed result published")
         return report
 
 
@@ -268,6 +344,14 @@ def main(argv=None):
     p.add_argument("--resume", action="store_true")
     p.add_argument("--export", action="store_true")
     p.add_argument("--devices", nargs="+", default=["cpu"])
+    p.add_argument("--replicas", type=int, default=1, help="Data workers sharing a global accumulation window")
+    p.add_argument("--transport", choices=("local", "tcp", "rdma"), default="local")
+    p.add_argument("--rank", type=int)
+    p.add_argument("--master-addr")
+    p.add_argument("--master-port", type=int)
+    p.add_argument("--local-addr")
+    p.add_argument("--job-id", type=int)
+    p.add_argument("--timeout", type=float, default=60.)
     p.add_argument("--pipeline", action="store_true")
     p.add_argument("--tensor-parallel", action="store_true",
                    help="Split projections and vocabulary within each layer across --devices")
@@ -295,7 +379,8 @@ def main(argv=None):
         p.add_argument("--" + name, type=int, default=value)
     try:
         report = train(p.parse_args(argv))
-        print(json.dumps(report, indent=2, allow_nan=False))
+        if report is not None:
+            print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, RuntimeError, ValueError, FloatingPointError, MemoryError, KeyError, TypeError) as exc:
         p.error(str(exc))
 

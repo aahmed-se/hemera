@@ -9,9 +9,11 @@ from time import perf_counter
 
 from . import optim, profiler
 from ._activation import _force_fp32
+from ._resident_group import ResidentGroup
+from .distributed import ProcessGroup
 from ._sharded_checkpoint import _manifest, load_sharded_checkpoint, save_sharded_checkpoint
 from .resident import ResidentLM
-from .sharded import ShardedLM, _MultiStreamLM
+from .sharded import _MultiStreamLM
 from .tensor import _rng, autocast, no_grad
 from .tokens import TokenDataset
 from .trainer import LRSchedule
@@ -22,7 +24,11 @@ def _digest(record):
 
 
 class ResidentTrainer:
-    """Own the indexed data cursor. The caller owns the model and streams."""
+    """Own the indexed data cursor. The caller owns the model and streams.
+
+    With a process group, accumulation counts global microbatches. All replicas
+    supply the same unpartitioned dataset and enter update, save and load together.
+    """
 
     def __init__(
         self,
@@ -38,6 +44,7 @@ class ResidentTrainer:
         precision: str = "float32",
         recipe: dict | None = None,
         window_size: int | None = None,
+        group: ProcessGroup | None = None,
     ):
         if not isinstance(model, ResidentLM) or not isinstance(data, TokenDataset) or not len(data):
             raise ValueError("Expected a resident decoder and nonempty indexed dataset")
@@ -50,7 +57,7 @@ class ResidentTrainer:
         if type(accumulation_steps) is not int or accumulation_steps < 1:
             raise ValueError("Expected positive accumulation")
         if type(pipeline) is not bool or (
-            pipeline and (not isinstance(model, ShardedLM) or accumulation_steps < 2)
+            pipeline and (not isinstance(model, _MultiStreamLM) or len(model._stage_groups) < 2 or accumulation_steps < 2)
         ):
             raise ValueError("Pipeline training requires a sharded model and at least two microbatches")
         if precision not in ("float32", "float16", "bfloat16") or not 0 < max_grad_norm <= 3.40282346e38:
@@ -86,6 +93,8 @@ class ResidentTrainer:
         if model.activation_dtype != "float32":
             self._options["activation_dtype"] = str(model.activation_dtype)
         self._options = json.loads(json.dumps(self._options, allow_nan=False))
+        self._replicas = ResidentGroup(self, group) if group is not None else None
+        self.group = group
 
     @property
     def cursor(self):
@@ -95,22 +104,27 @@ class ResidentTrainer:
         epoch, index = self.cursor
         rows = []
         digest = hashlib.sha256(bytes.fromhex(self.order_hash))
-        while len(rows) < self.accumulation_steps:
+        # The cursor and sample digest describe a global window. Stage only
+        # this replica's microbatches, even when the window wraps an epoch.
+        ordinal = 0
+        while ordinal < self.accumulation_steps:
             for x, y in self.data.iter_from(epoch, index):
                 count = y.numel() - y._packed().count(-100)
                 if not count:
                     raise ValueError("Empty training microbatch")
                 digest.update(x._packed())
                 digest.update(y._packed())
-                rows.append((self.model.input_stream.tokens(x), self.model.output_stream.tokens(y), count))
-                if len(rows) == self.accumulation_steps:
+                if self.group is None or ordinal % self.group.world_size == self.group.rank:
+                    rows.append((self.model.input_stream.tokens(x), self.model.output_stream.tokens(y), count))
+                ordinal += 1
+                if ordinal == self.accumulation_steps:
                     break
             epoch, index = epoch + 1, 0
         return rows, digest.hexdigest()
 
     def _backward(self, rows, total):
         if self.pipeline:
-            assert isinstance(self.model, ShardedLM)
+            assert isinstance(self.model, _MultiStreamLM)
             result = self.model.pipeline_backward([(x, y) for x, y, _ in rows], window_size=self.window_size)
             return result.loss.cpu().item(), result.summary()
         losses = []
@@ -128,7 +142,7 @@ class ResidentTrainer:
             raise ValueError("Invalid retry limit or exhausted learning-rate schedule")
         started = perf_counter()
         rows, digest = self._window()
-        total = sum(count for _, _, count in rows)
+        local = sum(count for _, _, count in rows)
         lr = self.schedule(self.step_index)
         state = _rng.getstate()
         for attempt in range(max_retries + 1):
@@ -140,15 +154,27 @@ class ResidentTrainer:
             storage = "float32" if fallback else str(self.model.activation_dtype)
             before = self._traffic()
             try:
-                with _force_fp32.set(fallback), autocast(
-                    precision if precision != "float32" else "float16",
-                    enabled=precision != "float32",
-                ):
-                    loss, pipeline = self._backward(rows, total)
+                try:
+                    with _force_fp32.set(fallback), autocast(
+                        precision if precision != "float32" else "float16",
+                        enabled=precision != "float32",
+                    ):
+                        loss, pipeline = self._backward(rows, local)
+                except FloatingPointError:
+                    if self._replicas is None:
+                        raise
+                    loss, pipeline = math.nan, None
+                total, communication = local, None
+                if self._replicas is not None:
+                    loss, total, communication = self._replicas.reduce(
+                        loss, local, self.step_index, digest, attempt, max_retries
+                    )
                 if not math.isfinite(loss):
                     raise FloatingPointError("Nonfinite resident loss")
                 with profiler.record_function("global gradient norm", category="training"):
                     norm = optim.clip_grad_norm_(self.optimizer.params, self.max_grad_norm)
+                if self.group is not None:
+                    self.group.barrier(tag="resident optimizer ready", layout=[self.step_index, lr, norm])
             except FloatingPointError:
                 self.optimizer.zero_grad()
                 _rng.setstate(state)
@@ -164,6 +190,8 @@ class ResidentTrainer:
                 raise
             for stream in self.streams:
                 stream.synchronize()
+            if self.group is not None:
+                self.group.barrier(tag="resident optimizer complete", layout=[self.step_index, digest, total])
             self.step_index += 1
             self.tokens += total
             self.order_hash = digest
@@ -183,6 +211,7 @@ class ResidentTrainer:
                 order_hash=digest,
                 seconds=perf_counter() - started,
                 pipeline=pipeline,
+                **({"data_parallel": communication} if communication is not None else {}),
                 peak_live_bytes=max(s.stats.peak_live_bytes for s in self.streams),
             )
         raise RuntimeError("No training attempt")
@@ -202,6 +231,14 @@ class ResidentTrainer:
         return dict(options=self._options, progress=progress, checksum=_digest([self._options, progress]))
 
     def save(self, path):
+        if self._replicas is not None:
+            self._replicas.verify(self, "resident checkpoint consensus")
+        if self.group is None or self.group.rank == 0:
+            self._save(path)
+        if self.group is not None:
+            self.group.barrier(tag="resident checkpoint published", layout=self.step_index)
+
+    def _save(self, path):
         save_sharded_checkpoint(
             path,
             self.model,
@@ -247,8 +284,12 @@ class ResidentTrainer:
                 continue
             if not isinstance(slot, list) or len(slot) != 3 or slot[2] != step:
                 raise ValueError("Inconsistent AdamW update count")
+        if self.group is not None:
+            self.group.barrier(tag="resident checkpoint index", layout=_digest(record))
         load_sharded_checkpoint(path, self.model, self.optimizer, expected_metadata=expected)
         self.step_index, self.tokens, self.order_hash = step, tokens, order_hash
+        if self._replicas is not None:
+            self._replicas.verify(self, "resident checkpoint loaded")
         return step
 
     def evaluate(self, data: TokenDataset, batches: int | None = None):

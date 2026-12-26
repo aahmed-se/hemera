@@ -1,4 +1,4 @@
-# Hemera training roadmap after v0.59
+# Hemera training roadmap after v0.60 development
 
 Use the 10M-parameter decoder baseline to prepare for a 100M-parameter run across devices. These are engineering milestones. A short run cannot establish model quality.
 
@@ -16,11 +16,13 @@ The [indexed training guide](indexed-resident.md) covers v0.53 schedule tuning, 
 
 [Tensor-parallel training](tensor-training.md) in v0.59 partitions decoder projections and vocabulary rows within each layer. Two CPU ranks trained a 16,777,472-element tied table. Dense parity checks also covered three CPU ranks and CPU paired with Metal or WebGPU. The current reductions use host staging.
 
+[Combined parallel training](parallel-training.md) in v0.60 connects data replicas to pipeline stages with tensor-sliced blocks. Local processes and loopback TCP passed uneven-batch, replay and partition changes. Two processes also shared one Apple GPU. Physical scaling tests remain open.
+
 ## Scaling after the baseline
 
 | Version | Deliverable | Evidence needed to close the phase |
 |---|---|---|
-| v0.60 | Combine data parallelism with local pipeline and tensor stages | Validate two physical accelerators, then two hosts over TCP. Verify global token weighting, timeouts, worker failure and restart with a different partition. Measure Linux verbs separately on an RDMA pair. |
+| v0.60 | Hardware validation for combined training | Use two physical accelerators, then two hosts over TCP. Repeat restart and worker failure tests on those systems. Measure Linux verbs separately on an RDMA pair. |
 | v0.61 | Reproducible 100M-parameter training demonstration | Run the same evaluation and restart checks as the 10M baseline. Report the actual hardware, data license, token budget, validation curve, cost per million tokens and single-device comparison where the model fits. |
 
 Start physical two-GPU validation as soon as hardware is available. Keep its results separate from CPU simulation. A Vulkan device plan alone cannot establish NVIDIA performance. Report host-staged transfers explicitly and reserve claims about direct GPU networking for a measured device-to-NIC path.

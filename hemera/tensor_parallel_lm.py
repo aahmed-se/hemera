@@ -2,6 +2,7 @@
 from array import array
 from collections.abc import Sequence
 from dataclasses import replace
+from itertools import accumulate
 
 from . import nn, profiler
 from ._activation import _cast, expand
@@ -21,11 +22,12 @@ class TensorParallelLM(_MultiStreamLM):
     """Split every projection over streams. Rank zero owns residuals and normalization.
 
     Supply a DecoderConfig for direct initialization or a stock CausalLM to split.
-    Input tokens and labels live on input_stream (rank zero). Use loss() to avoid
+    Group streams by stage with layer_counts. Upload labels on output_stream. Use loss() to avoid
     gathering logits. State dictionaries and checkpoints retain physical shards.
     """
 
     def __init__(self, model: nn.CausalLM | nn.DecoderConfig, streams: Sequence[Stream], *,
+                 layer_counts: Sequence[int] | None = None,
                  tile_rows: int = 32, checkpoint_blocks: bool | None = None,
                  loss_chunk_size: int | None = None, activation_dtype: DType | str = float32):
         if type(model) not in (nn.DecoderConfig, nn.CausalLM):
@@ -35,13 +37,23 @@ class TensorParallelLM(_MultiStreamLM):
                 or len(set(self.streams)) != len(self.streams)):
             raise ValueError("Pass distinct open streams for each rank")
         cfg = model.config if isinstance(model, nn.CausalLM) else model
-        ranks = len(self.streams)
+        self.layer_counts = (cfg.layers,) if layer_counts is None else tuple(layer_counts)
+        stages = len(self.layer_counts)
+        if (not stages or any(type(n) is not int or n < 1 for n in self.layer_counts)
+                or sum(self.layer_counts) != cfg.layers or len(self.streams) % stages):
+            raise ValueError("Split all layers into positive stages with equal tensor ranks per stage")
+        ranks = len(self.streams) // stages
+        self._stops = tuple(accumulate(self.layer_counts))
+        self._ranks = tuple(i for i, n in enumerate(self.layer_counts) for _ in range(n))
+        self._output_rank = 0 if cfg.tie_embeddings else stages - 1
+        self._stage_groups = tuple(self.streams[i*ranks:(i+1)*ranks] for i in range(stages))
+        self._groups = {stage[0]: stage for stage in self._stage_groups if stage}
         plan_tensor_parallel(cfg, ranks, sequence_length=1)
         self.mesh = DeviceMesh([s.device for s in self.streams])
         self.parts = tuple(partitions(cfg, ranks))
         self._layout = tuple(weights(cfg, self.parts))
         self.forward_bytes = self.backward_bytes = 0
-        self._plans: tuple[GroupedAttention, ...] = ()
+        self._plans: dict[int, tuple[GroupedAttention, ...]] = {}
         self._spans = tuple(p.vocab for p in self.parts)
         self._tile_limit = _LIMIT // max(b-a for a, b in self._spans)
         if isinstance(model, nn.CausalLM) and checkpoint_blocks is None and activation_dtype == float32:
@@ -51,30 +63,39 @@ class TensorParallelLM(_MultiStreamLM):
         self._weights = {}
         group = object()
         for spec in self._layout:
+            if spec.name.startswith("blocks."):
+                stage = self._ranks[int(spec.name.split(".")[1])]
+            else:
+                stage = 0 if spec.name == "embedding.weight" else self._output_rank
             values = spec.initialize() if named is None else spec.split(named[spec.name])
             for (rank, name, _), t in zip(spec.pieces(), values, strict=True):
-                param = self.streams[rank].parameter(t)
+                param = self._stage_groups[stage][rank].parameter(t)
                 param._shard_group = group
                 self._weights[name] = param
 
+    @property
+    def output_stream(self):
+        return self._stage_groups[self._output_rank][0]
+
     def _broadcast(self, x):
+        group = self._groups[x._stream]
         # A single read of the source feeds all receivers. The reverse
         # edges send their input adjoints back to the original stream.
-        with profiler.record_function("tensor broadcast", category="stream", ranks=len(self.streams),
-                                      payload_bytes=x.nbytes * (len(self.streams)-1)):
+        with profiler.record_function("tensor broadcast", category="stream", ranks=len(group),
+                                      payload_bytes=x.nbytes * (len(group)-1)):
             data = x.cpu()
             result = [x]
-            for stream in self.streams[1:]:
+            for stream in group[1:]:
                 y = stream.upload(data)
                 self.forward_bytes += x.nbytes
                 result.append(record(y, "stage_transfer", (x,), (self._move,)))
             return result
 
     def _sum(self, values):
-        with profiler.record_function("tensor sum", category="stream", ranks=len(self.streams)):
+        with profiler.record_function("tensor sum", category="stream", ranks=len(values)):
             total = values[0]
             for value in values[1:]:
-                total = total + self._move(value, self.stream)
+                total = total + self._move(value, total._stream)
             return total
 
     def _embed(self, ids):
@@ -117,22 +138,29 @@ class TensorParallelLM(_MultiStreamLM):
         return x + self._sum(outputs)
 
     def _hidden(self, ids):
-        batch, time = ids.shape
+        x = self._embed(ids)
+        for stage, group in enumerate(self._stage_groups):
+            x = self._stage_blocks(stage, self._move(x, group[0]))
+        return nn.rms_norm(expand(self._move(x, self.output_stream)), self._weights["norm.weight"])
+
+    def _stage_blocks(self, stage, x):
+        batch, time, _ = x.shape
         cfg = self.config
         _shape((batch, time, cfg.width))
         for part in self.parts:
             _shape((batch, time, part.hidden[1] - part.hidden[0]))
-        if not self._plans or (self._plans[0].batch, self._plans[0].time) != (batch, time):
+        cached = self._plans.get(stage)
+        if not cached or (cached[0].batch, cached[0].time) != (batch, time):
             plans = []
             head = cfg.width // cfg.heads
-            for s, part in zip(self.streams, self.parts, strict=True):
+            for s, part in zip(self._stage_groups[stage], self.parts, strict=True):
                 width = part.queries[1] - part.queries[0]
                 local = replace(cfg, width=width, heads=width // head,
                                 kv_heads=(part.keys[1] - part.keys[0]) // head)
                 plans.append(GroupedAttention(s, local, batch, time, self._tile_rows))
-            self._plans = tuple(plans)
-        hidden = self._run_blocks(self._embed(ids), self._plans, range(cfg.layers))
-        return nn.rms_norm(expand(hidden), self._weights["norm.weight"])
+            cached = self._plans[stage] = tuple(plans)
+        start = self._stops[stage - 1] if stage else 0
+        return self._run_blocks(x, cached, range(start, self._stops[stage]))
 
     def _heads(self):
         name = "embedding" if self.config.tie_embeddings else "head"
@@ -195,7 +223,8 @@ class TensorParallelLM(_MultiStreamLM):
             grads = sum(p.grad.nbytes for p in params if p.grad is not None)
             slots = sum(_slot_bytes(optimizer, p) for p in params)
             stats = stream.stats
-            result.append(dict(rank=i, device=str(stream.device), model_bytes=size, gradient_bytes=grads,
+            result.append(dict(rank=i, stage=i // len(self.parts), tensor_rank=i % len(self.parts),
+                               device=str(stream.device), model_bytes=size, gradient_bytes=grads,
                                optimizer_bytes=slots, total_bytes=size+grads+slots, live_bytes=stats.live_bytes,
                                peak_live_bytes=stats.peak_live_bytes, largest_weight_elements=max(p.numel() for p in params)))
         return result

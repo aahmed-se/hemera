@@ -1,4 +1,6 @@
-# Pipeline training in Hemera 0.59
+# Pipeline training in Hemera 0.60
+
+See [combined parallel training](parallel-training.md) for global token weighting, pipeline stages with tensor shards and multi-process restart in the indexed trainer.
 
 Use one local stream per stage and several microbatches per optimizer update. The caller chooses the schedule. Start with sequential sharding, measure both schedules at the same effective batch size and check the memory cost before switching.
 
