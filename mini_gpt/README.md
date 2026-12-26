@@ -4,7 +4,7 @@ Start with a tiny byte-level decoder, watch it learn the patterns in a text file
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.22 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.24 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2
@@ -14,6 +14,10 @@ python3 -m mini_gpt.score_stream runs/indexed
 ```
 
 Use `--preset 10m --backend parallel --checkpoint-blocks` for a larger model on the Blood CPU backend. Add `--plan-only` to [check its memory budget](../docs/planning.md) without creating a run. With `--pack`, each sequence can span multiple lines. Omit that flag for document isolation.
+
+## Train a mixture of experts
+
+Run `python3 -m mini_gpt.pretrain --preset moe --steps 20 --pack --out runs/moe`. Use `python3 -m mini_gpt.compare_moe` for a paired comparison with the dense decoder. The [MoE guide](../docs/moe.md) covers routing, grouped products, checkpoints and diagnostics.
 
 ## Compare AdamW and Muon
 

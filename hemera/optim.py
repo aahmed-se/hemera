@@ -175,13 +175,14 @@ class MuonWithAdamW:
 
     @classmethod
     def for_decoder(cls, model, **options):
-        """Route hidden projection matrices to Muon, including all seven projections per block."""
+        """Route hidden projection matrices to Muon, including experts. Keep token routers on AdamW."""
         from .nn.decoder import CausalLM
         if not isinstance(model, CausalLM):
             raise TypeError("Expected a CausalLM. Supply explicit groups for other models")
         matrices, other = [], []
         for name, p in model.named_parameters():
-            (matrices if p.ndim == 2 and name.startswith("blocks.") else other).append(p)
+            hidden = p.ndim == 2 and name.startswith("blocks.") and not name.endswith(".router.weight")
+            (matrices if hidden else other).append(p)
         return cls(matrices, other, **options)
 
     @property

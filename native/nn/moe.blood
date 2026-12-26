@@ -1,0 +1,177 @@
+namespace hemera
+
+// Insertion into a short sorted list. Equal logits keep the lowest IDs.
+priv fn best_routes(a: Matrix, k: u64) -> Matrix fails { Error } {
+    if a.dims.len() != 2 || k == 0 || k > a.dims[1] { fail Error.Shape }
+    let n = a.dims[1]
+    let result = zeros([a.dims[0], k])?
+    for row in 0..a.dims[0] {
+        let offset = row * k
+        for col in 0..n {
+            let value = a.data[row * n + col]
+            if !value.is_finite() { fail Error.NonfiniteLogits }
+            let pos = if col < k { col } else { k }
+            while pos > 0 {
+                let prev = result.data[offset + pos - 1]
+                if value <= a.data[row * n + prev.to_u64()] { break }
+                if pos < k { result.data[offset + pos] = prev }
+                pos -= 1
+            }
+            if pos < k { result.data[offset + pos] = col.to_f32() }
+        }
+    }
+    move result
+}
+
+priv fn expert_id(v: f32, n: u64) -> u64 fails { Error } {
+    if !v.is_finite() || v < 0.0f32 || v >= n.to_f32() || std.f32.floor(v) != v { fail Error.Shape }
+    v.to_u64()
+}
+
+priv fn route_histogram(ids: Matrix, valid: Matrix, experts: u64) -> Matrix fails { Error } {
+    if ids.dims.len() != 2 || valid.data.len() != ids.dims[0] { fail Error.Shape }
+    let totals = zeros([experts])?
+    for i in 0..ids.data.len() {
+        let e = expert_id(ids.data[i], experts)?
+        let flag = valid.data[i / ids.dims[1]]
+        if flag != 0.0f32 && flag != 1.0f32 { fail Error.Shape }
+        totals.data[e] += flag
+    }
+    move totals
+}
+
+pub fn Tape.topk_ids(mut t: Tape, logits: Tensor, k: u64) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .TopK, logits, logits, k, [])?
+}
+
+pub fn Tape.route_counts(mut t: Tape, ids: Tensor, valid: Tensor, experts: u64) -> Tensor needs { Compute } fails { Error } {
+    record(mut t, .Histogram, ids, valid, experts, [])?
+}
+
+/// Stable counting sort packs selected rows once for all three projections.
+/// Weights are gate, up, down per expert. Restore token and choice order.
+pub fn Tape.routed_swiglu(mut t: Tape, x: Tensor, ids: Tensor, weights: [Tensor])
+        -> Tensor needs { Compute } fails { Error } {
+    let (tokens, width) = t.shape(x)?
+    let (rows, k) = t.shape(ids)?
+    let n = weights.len() / 3
+    if rows != tokens || t.dims(x)?.len() != 2 || t.dims(ids)?.len() != 2 ||
+            n < k || n > MAX_ITEMS || weights.len() != n * 3 { fail Error.Shape }
+    let total = tokens * k
+    let _ = size(total, width)?
+    let sizes = Vec.filled(n, 0u64)
+    for v in t.values(ids)? {
+        let e = expert_id(v, n)?
+        sizes[e] += 1
+    }
+    let next = Vec.filled(n, 0u64)
+    let gate: Vec<Tensor> = []
+    let up: Vec<Tensor> = []
+    let down: Vec<Tensor> = []
+    let (hidden, _d) = t.shape(weights[0])?
+    for e in 0..n {
+        if e > 0 { next[e] = next[e - 1] + sizes[e - 1] }
+        if !same(t.dims(weights[3 * e])?, [hidden, width]) ||
+                !same(t.dims(weights[3 * e + 1])?, [hidden, width]) ||
+                !same(t.dims(weights[3 * e + 2])?, [width, hidden]) { fail Error.Shape }
+        gate.push(weights[3 * e])
+        up.push(weights[3 * e + 1])
+        down.push(weights[3 * e + 2])
+    }
+    let gather_ids = Vec.filled(total, 0.0f32)
+    let inverse = Vec.filled(total, 0.0f32)
+    for i in 0..total {
+        let e = t.nodes[ids.id].value.data[i].to_u64()
+        let slot = next[e]
+        next[e] += 1
+        gather_ids[slot] = (i / k).to_f32()
+        inverse[i] = slot.to_f32()
+    }
+    let input_ids = t.nd([total], gather_ids)?
+    let output_ids = t.nd([tokens, k], inverse)?
+    let packed = t.gather(x, input_ids)?
+    let a = t.grouped_linear(packed, gate, sizes)?
+    let b = t.grouped_linear(packed, up, sizes)?
+    let mid = t.swiglu(a, b)?
+    let result = t.grouped_linear(mid, down, sizes)?
+    t.gather(result, output_ids)?
+}
+
+/// Native FP32 layer. Add the auxiliary loss once per layer during training.
+pub struct MoEResult {
+    pub output: Tensor, pub ids: Tensor, pub gates: Tensor, pub counts: Tensor,
+    pub balance: Tensor, pub z_loss: Tensor, pub auxiliary_loss: Tensor
+}
+
+@derive(Copy)
+pub struct MoEConfig {
+    pub top_k: u64 = 2, pub balance_loss: f32 = 0.01f32, pub router_z_loss: f32 = 0.001f32
+}
+
+priv fn selected_scores(mut t: Tape, scores: Tensor, indices: Tensor, count: u64)
+        -> Tensor needs { Compute } fails { Error } {
+    let flat = t.reshape(scores, [count])?
+    t.gather(flat, indices)?
+}
+
+/// Inputs are [tokens, width]. Both expert lists contain gate/up/down triples.
+pub fn Tape.moe(mut t: Tape, x: Tensor, router: Tensor, weights: [Tensor],
+        config: MoEConfig, shared: [Tensor], valid: Option<Tensor> = .None)
+        -> MoEResult needs { Compute } fails { Error } {
+    let (rows, width) = t.shape(x)?
+    let (n, _inner) = t.shape(router)?
+    let k = config.top_k
+    if weights.len() != 3 * n || shared.len() % 3 != 0 || k == 0 || k > n ||
+            !config.balance_loss.is_finite() || config.balance_loss < 0.0f32 ||
+            !config.router_z_loss.is_finite() || config.router_z_loss < 0.0f32 { fail Error.Shape }
+    let active = match valid { .Some(v) => v, .None => t.ones([rows, 1])? }
+    if !same(t.dims(active)?, [rows, 1]) { fail Error.Shape }
+    let total = 0.0f32
+    for flag in t.values(active)? { total += flag }
+    if total == 0.0f32 { total = 1.0f32 }
+    let logits = t.grouped_linear(x, [router], [rows])?
+    let ids = t.topk_ids(logits, k)?
+    let counts = t.route_counts(ids, active, n)?
+    let offsets = Vec.filled(rows, 0.0f32)
+    for row in 0..rows { offsets[row] = (row * n).to_f32() }
+    let base = t.nd([rows, 1], offsets)?
+    let indices = t.add(ids, base)?
+    let lp = t.log_softmax(logits)?
+    let scores = selected_scores(mut t, logits, indices, n * rows)?
+    let selected = selected_scores(mut t, lp, indices, n * rows)?
+    let gates = if k == 1 { t.exp(selected)? } else { t.softmax(scores)? }
+    let outputs = t.routed_swiglu(x, ids, weights)?
+    let factors = t.reshape(gates, [rows, k, 1])?
+    let weighted = t.mul(outputs, factors)?
+    let summed = t.sum_dim(weighted, 1)?
+    let output = t.reshape(summed, [rows, width])?
+    for i in 0..(shared.len() / 3) {
+        let gate = t.grouped_linear(x, [shared[i * 3]], [rows])?
+        let up = t.grouped_linear(x, [shared[i * 3 + 1]], [rows])?
+        let mid = t.swiglu(gate, up)?
+        let y = t.grouped_linear(mid, [shared[i * 3 + 2]], [rows])?
+        if !same(t.dims(y)?, [rows, width]) { fail Error.Shape }
+        output = t.add(output, y)?
+    }
+    let probs = t.exp(lp)?
+    let kept = t.mul(probs, active)?
+    let mass = t.sum_dim(kept, 0)?
+    let terms = t.mul(mass, counts)?
+    let sum = t.sum(terms)?
+    let scale = t.scalar(n.to_f32() / (total * total * k.to_f32()))?
+    let balance = t.mul(sum, scale)?
+    let top = t.slice(scores, 1, 0, 1, 1, false)?
+    let prob = t.slice(selected, 1, 0, 1, 1, false)?
+    let log_z = t.sub(top, prob)?
+    let squared = t.mul(log_z, log_z)?
+    let masked = t.mul(squared, active)?
+    let z_sum = t.sum(masked)?
+    let denominator = t.scalar(total)?
+    let z_loss = t.div(z_sum, denominator)?
+    let alpha = t.scalar(config.balance_loss)?
+    let beta = t.scalar(config.router_z_loss)?
+    let a = t.mul(balance, alpha)?
+    let b = t.mul(z_loss, beta)?
+    let auxiliary_loss = t.add(a, b)?
+    MoEResult { output, ids, gates, counts, balance, z_loss, auxiliary_loss }
+}

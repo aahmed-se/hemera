@@ -24,7 +24,7 @@ class RunPlan:
 
 
 def decoder(vocab_size: int, preset: str):
-    if preset == "mini":
+    if preset in ("mini", "moe"):
         return replace(CONFIG, vocab_size=vocab_size)
     # Tied embedding, two RMSNorm vectors, GQA and three SwiGLU matrices per layer.
     layers = max(1, math.ceil((10_000_000 - (vocab_size + 1) * 320) / 1_106_560))
@@ -64,6 +64,10 @@ def prepare(args):
     tokenizer = hm.BPETokenizer.train(documents(args.text, args.arrow, args.column),
                                       vocab_size=args.vocab_size, max_bytes=65536)
     cfg = decoder(tokenizer.vocab_size, args.preset)
+    if args.preset == "moe":
+        moe = hm.nn.MoEConfig(experts=args.experts, top_k=args.top_k, shared_experts=args.shared_experts,
+                              balance_loss=args.balance_loss, router_z_loss=args.router_z_loss)
+        cfg = replace(cfg, hidden=args.expert_hidden, moe=moe)
     preflight(args, cfg, args.batch_size, args.accumulate, args.checkpoint_blocks, args.optimizer)
     if args.plan_only:
         return None
@@ -72,7 +76,7 @@ def prepare(args):
                       tokenizer=tokenizer, workers=args.workers)
     tokenizer.save(path / "tokenizer.json")
     digest = hashlib.sha256((path / "tokenizer.json").read_bytes()).hexdigest()
-    plan = RunPlan(asdict(cfg), args.batch_size, args.accumulate, asdict(schedule),
+    plan = RunPlan(cfg.to_dict(), args.batch_size, args.accumulate, asdict(schedule),
                    args.pack, args.checkpoint_blocks, digest, args.optimizer, args.muon_lr)
     (path / "plan.json").write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
     return plan
@@ -112,6 +116,9 @@ def train(args):
         trainer.load(checkpoint)
     print(f"{sum(p.numel() for p in model.parameters()):,} parameters, {dataset.token_count:,} cached IDs, "
           f"{hm.get_backend()} CPU, {type(optimizer).__name__}", flush=True)
+    if cfg.moe is not None:
+        print(f"Top-{cfg.moe.top_k} of {cfg.moe.experts} routed experts, {cfg.moe.shared_experts} shared, "
+              f"{trainer.memory_plan().active_parameter_count:,} active parameters per token")
     remaining = args.steps
     while remaining:
         chunk = min(remaining, args.save_every)
@@ -123,6 +130,13 @@ def train(args):
         print(f"Update {trainer.step}   Targets {trainer.tokens:,}   {rates}   "
               f"Mean update loss {sum(losses) / chunk:.5f}", flush=True)
         remaining -= chunk
+    if cfg.moe is not None:
+        model.eval()
+        with hm.no_grad():
+            x, y = next(iter(dataset.iter_from(0, 0)))
+            _, routes = model.forward_with_routing(x, targets=y)
+            for i, route in enumerate(routes):
+                print(f"Layer {i} expert assignments on first batch {list(map(int, route.counts._read()))}")
     hm.save_safetensors(dict(model.named_parameters()), root / "model.safetensors",
                         metadata={"tokenizer": "tokenizer.json", "vocab_size": str(cfg.vocab_size)})
 
@@ -143,7 +157,14 @@ def main(argv=None):
     source.add_argument("--text", type=Path)
     source.add_argument("--arrow", type=Path)
     init.add_argument("--column")
-    init.add_argument("--preset", choices=("mini", "10m"))
+    init.add_argument("--preset", choices=("mini", "moe", "10m"))
+    sparse = p.add_argument_group("MoE preset options")
+    sparse.add_argument("--experts", type=int)
+    sparse.add_argument("--top-k", type=int)
+    sparse.add_argument("--shared-experts", type=int)
+    sparse.add_argument("--expert-hidden", type=int)
+    sparse.add_argument("--balance-loss", type=float)
+    sparse.add_argument("--router-z-loss", type=float)
     init.add_argument("--vocab-size", type=int)
     init.add_argument("--batch-size", type=int)
     init.add_argument("--accumulate", type=int)
@@ -159,7 +180,11 @@ def main(argv=None):
         p.error("--muon-lr requires --optimizer muon")
     if args.steps < 1 or args.save_every < 1:
         p.error("Expected positive steps and save interval")
-    defaults = dict(text=TRAIN, arrow=None, column="text", preset="mini", vocab_size=320,
+    expert_defaults = dict(experts=4, top_k=2, shared_experts=0, expert_hidden=32,
+                           balance_loss=0.01, router_z_loss=0.001)
+    if args.preset != "moe" and any(getattr(args, key) is not None for key in expert_defaults):
+        p.error("Expert settings require a new run with --preset moe")
+    defaults = dict(**expert_defaults, text=TRAIN, arrow=None, column="text", preset="mini", vocab_size=320,
                     batch_size=1 if args.preset == "10m" else 2, accumulate=1,
                     lr=0.0003 if args.preset == "10m" else 0.003, optimizer="adamw", muon_lr=0.02,
                     total_steps=500, warmup=5, pack=False, checkpoint_blocks=False)

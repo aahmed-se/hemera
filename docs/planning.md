@@ -1,6 +1,6 @@
 # Plan a decoder training step
 
-Use the 0.22 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
+Use the 0.24 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
 
 ## Mini-GPT
 
@@ -26,6 +26,8 @@ estimate.validate()
 ```
 
 This configuration has 10,367,680 parameters. Its FP32 weights, gradients and two AdamW moment arrays total 158.2 MiB. One FP32 logits tensor occupies another 16 MiB. Checkpointing reduces saved block activations and budgets one block for replay. Accumulation keeps all input batches in the group but runs a single tape at a time.
+
+A [mixture of experts](moe.md) plan includes all experts in parameter, gradient and optimizer storage. `active_parameter_count` excludes the unselected routed experts per token. Routing activations and temporary packed products have separate allowances. GPU transfer estimates are conservative because assignment counts vary between batches.
 
 Use `optimizer="muon"` for the [hybrid decoder split](muon.md). Hidden matrices use one velocity buffer each. AdamW parameters keep two moment buffers. The scratch estimate includes temporary matrix products for the largest Muon update. Pass a live optimizer instance to plan a custom grouping.
 

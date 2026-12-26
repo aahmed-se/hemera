@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.22 adds [Muon with AdamW](docs/muon.md) for mini-GPT. Use `--optimizer muon` for hidden projection matrices and keep AdamW for embeddings, normalization weights and the output head. AdamW remains the default. Run `python3 -m mini_gpt.compare_optimizers` to compare held-out loss, throughput and optimizer state on the same training batches.
+Version 0.24 includes [sparse mixture of experts and grouped matrix products](docs/moe.md). The mini-MoE preset selects two of four experts for each token. Run `python3 -m mini_gpt.pretrain --preset moe --steps 20 --pack --out runs/moe` to train with the bundled data. Use `python3 -m mini_gpt.compare_moe` to measure dense and sparse decoder performance.
+
+For [Muon with AdamW](docs/muon.md), use `--optimizer muon` for hidden projection matrices and keep AdamW for embeddings, normalization weights and the output head. AdamW remains the default. Run `python3 -m mini_gpt.compare_optimizers` to compare held-out loss, throughput and optimizer state on the same training batches.
 
 The [resident decoder](mini_gpt/resident.py) takes integer token IDs and trains with tied embeddings, RMSNorm, rotary attention, SwiGLU and masked token loss. [Training on a stream](docs/resident-training.md) keeps the forward pass, gradients, parameters and optimizer buffers on the selected device. Try `--device metal` on a compatible Mac or `--device nvidia:0` with the WebGPU extra and an NVIDIA Vulkan driver.
 

@@ -1,0 +1,38 @@
+namespace hemera
+
+test "grouped products handle empty experts and shared weights in reverse" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.tensor(3, 2, [1.0f32, 2.0f32, 1.0f32, 1.0f32, 2.0f32, 3.0f32])?
+        let w = t.tensor(1, 2, [2.0f32, 3.0f32])?
+        let idle = t.zeros([1, 2])?
+        assert (try t.grouped_linear(x, [w, w], [1, 1])) is .Err(Error.Shape)
+        let y = t.grouped_linear(x, [w, idle, w], [1, 0, 2])?
+        let loss = t.sum(y)?
+        t.backward(loss)?
+        assert t.item(loss)? == 26.0f32
+        assert t.grad(w)?[0] == 4.0f32 && t.grad(w)?[1] == 6.0f32
+        assert t.grad(idle)?[0] == 0.0f32 && t.grad(idle)?[1] == 0.0f32
+        assert t.grad(x)?[4] == 2.0f32 && t.grad(x)?[5] == 3.0f32
+    }
+}
+
+test "top one preserves task gradient and auxiliary losses skip padding" {
+    provide { Reference } {
+        let t = Tape.new()
+        let x = t.tensor(2, 1, [1.0f32, -1.0f32])?
+        let w = t.ones([1, 1])?
+        let router = t.zeros([2, 1])?
+        let valid = t.tensor(2, 1, [1.0f32, 0.0f32])?
+        let result = t.moe(x, router, [w, w, w, w, w, w], MoEConfig { top_k: 1 }, [w, w, w], .Some(valid))?
+        assert t.values(result.counts)?[0] == 1.0f32 && t.values(result.counts)?[1] == 0.0f32
+        assert t.values(result.gates)?[0] == 0.5f32
+        assert t.item(result.balance)? == 1.0f32
+        assert (t.item(result.z_loss)? - 0.480453f32).abs() < 0.00001f32
+        assert (t.values(result.output)?[0] - 1.096588f32).abs() < 0.00001f32
+        let loss = t.sum(result.output)?
+        t.backward(loss)?
+        assert t.grad(router)?[0] > 0.1f32
+        assert (try t.topk_ids(router, 2)) is .Err(Error.Shape)
+    }
+}

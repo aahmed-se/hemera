@@ -1,6 +1,6 @@
 Package {
     name: "hemera"
-    version: "0.22.0-dev.0"
+    version: "0.24.0-dev.0"
     entry: "hemera.demo.main"
     toolchain: "0.0.22"
     deps: [Dep { name: "arrow", source: .Blood, caps: [] }]

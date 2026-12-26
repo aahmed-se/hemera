@@ -1,7 +1,6 @@
 """Versioned JSON training checkpoints and Safetensors model weights."""
 from array import array
 from copy import copy
-from dataclasses import asdict
 import json
 import math
 import random
@@ -127,7 +126,7 @@ def save_checkpoint(path, model, optimizer=None, *, epoch=0):
         raise ValueError("Expected a nonnegative integer epoch")
     record = {"version": 1, "tensors": _records(model.state_dict()), "epoch": epoch}
     if isinstance(model, CausalLM):
-        record["decoder_config"] = asdict(model.config)
+        record["decoder_config"] = model.config.to_dict()
     record["rng_state"] = _rng.getstate()
     if optimizer is not None:
         record["optimizer"] = _optimizer_record(model, optimizer)
@@ -181,7 +180,7 @@ def load_checkpoint(path, model, optimizer=None):
         raise ValueError("Use load() for Safetensors weights. Training checkpoints require JSON")
     state, record = _read(path)
     if "decoder_config" in record and (
-            not isinstance(model, CausalLM) or asdict(model.config) != record["decoder_config"]):
+            not isinstance(model, CausalLM) or model.config.to_dict() != record["decoder_config"]):
         raise ValueError("Decoder configuration does not match the training checkpoint")
     epoch = record.get("epoch", 0)
     if type(epoch) is not int or epoch < 0:

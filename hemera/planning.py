@@ -82,6 +82,12 @@ class TrainingPlan:
     largest_buffer_bytes: int
     upload_bytes: int
     readback_bytes: int
+    inactive_expert_bytes: int = 0
+
+    @property
+    def active_parameter_count(self):
+        """Weights used per token, counting the entire vocabulary projection."""
+        return (self.parameter_bytes - self.inactive_expert_bytes) // 4
 
     @property
     def parameter_count(self):
@@ -148,6 +154,8 @@ class TrainingPlan:
                  f"Estimated host peak {mib(self.host_peak_bytes)} for tensor storage"]
         if self.hardware.host_reserve_bytes:
             lines.append(f"Additional host reserve {mib(self.hardware.host_reserve_bytes)}")
+        if self.inactive_expert_bytes:
+            lines.append(f"Active parameters per token {self.active_parameter_count:,} of {self.parameter_count:,}")
         if self.device_peak_bytes:
             lines += [f"Estimated device peak {mib(self.device_peak_bytes)} "
                       f"({mib(self.resident_bytes)} cached weights)",
@@ -206,17 +214,21 @@ def _optimizer_bytes(model, optimizer, weights):
     return slots * sum(p.nbytes for p in optimizer.params)
 
 
-def _hidden_projections(cfg):
+def _hidden_projections(cfg, *, routed=True):
     # (number of matrices, input width, output width)
     d, layers = cfg.width, cfg.layers
     yield 2 * layers, d, d
     yield 2 * layers, d, d // cfg.heads * cfg.kv_heads
-    yield 2 * layers, d, cfg.hidden
-    yield layers, cfg.hidden, d
+    experts = (cfg.moe.experts * routed + cfg.moe.shared_experts) if cfg.moe else 1
+    if experts:
+        yield 2 * layers * experts, d, cfg.hidden
+        yield layers * experts, cfg.hidden, d
 
 
-def _projections(cfg):
-    yield from _hidden_projections(cfg)
+def _projections(cfg, *, routed=True):
+    yield from _hidden_projections(cfg, routed=routed)
+    if cfg.moe is not None:
+        yield cfg.layers, cfg.width, cfg.moe.experts
     yield 1, cfg.width, cfg.vocab_size
 
 
@@ -237,7 +249,7 @@ def _gpu_buffers(cfg, batch, tokens, precision, accumulation, device):
     # FP16 dX re-uploads a rounded weight as FP32. BF16 uses explicit
     # round nodes and ordinary FP32 matmuls, bypassing the projection cache.
     cached = workspace = largest = upload = readback = 0
-    for count, src, dst in _projections(cfg):
+    for count, src, dst in _projections(cfg, routed=False):
         x, y, w = tokens * src, tokens * dst, src * dst
         a, b = (2 * x, 2 * w) if precision == float16 else (4 * x, 4 * w)
         if device != "metal":  # WebGPU pads odd half buffers to four bytes.
@@ -302,7 +314,7 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | Muon
         checkpoint_blocks = getattr(model, "checkpoint_blocks", False)
     if type(checkpoint_blocks) is not bool or type(cfg.tie_embeddings) is not bool:
         raise TypeError("Expected boolean checkpoint_blocks and tie_embeddings")
-    fused = not gpu and dtype == float32 and cfg.tie_embeddings
+    fused = not gpu and dtype == float32 and cfg.tie_embeddings and cfg.moe is None
     if checkpoint_blocks and not fused:
         raise ValueError("Checkpointing requires the built-in tied FP32 CPU decoder")
     if max(cfg.context_length, cfg.layers, cfg.width, cfg.hidden, cfg.vocab_size, batch_size) >= 2**64:
@@ -314,9 +326,18 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | Muon
         cfg, batch_size, steps, checkpoint_blocks)
     if not cfg.tie_embeddings:
         weights += 4 * cfg.width * cfg.vocab_size
+    inactive = 0
+    if cfg.moe is not None:
+        moe = cfg.moe
+        if max(tokens * moe.experts, cfg.width * moe.experts,
+               tokens * moe.top_k * max(cfg.width, cfg.hidden)) > _LIMIT:
+            raise ValueError("Router or packed expert activations exceed the tensor limit")
+        expert = 4 * cfg.layers * 3 * cfg.width * cfg.hidden
+        inactive = expert * (moe.experts - moe.top_k)
+        weights += expert * (moe.experts + moe.shared_experts - 1) + 4 * cfg.layers * cfg.width * moe.experts
     slots = _optimizer_bytes(model, optimizer, weights)
     batched = gpu or dtype != float32
-    largest_weight = max(src * dst for _, src, dst in _projections(cfg))
+    largest_weight = max(src * dst for _, src, dst in _projections(cfg, routed=False))
     if batched and batch_size * largest_weight > _LIMIT:
         raise ValueError(f"Batched weight gradient exceeds {_LIMIT:,} elements, reduce batch_size")
     extra = 0
@@ -327,8 +348,29 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | Muon
     scratch += _muon_workspace(cfg, optimizer)
     cached, workspace, largest, sent, received = (
         _gpu_buffers(cfg, batch_size, tokens, dtype, accumulation_steps, hw.device) if gpu else (0,) * 5)
+    if cfg.moe is not None:
+        # Conservative upper bound for the selected rows, pack/unpack indices,
+        # router reductions, batched projections and their adjoints. The grouped
+        # path is always FP32, including under autocast.
+        moe = cfg.moe
+        routed = tokens * moe.top_k
+        d, h, layers = cfg.width, cfg.hidden, cfg.layers
+        extra += 4 * layers * (2 * tokens + 12)
+        activations += 4 * layers * (
+            tokens * (5 * moe.experts + 12 + 4 * d) + 2 * moe.experts
+            + routed * (10 + 5 * d + 3 * h) + moe.shared_experts * tokens * (5 * h + 2 * d))
+        packed = 2 * routed * (d + h)
+        matrices = min(moe.experts, routed) * d * h
+        scratch += 4 * (3 * packed + 3 * matrices + moe.experts * d * h)
+        if gpu:
+            # Each batched product uploads its FP32 inputs and returns its output.
+            # Routed weights are packed once per product, outside the dense cache.
+            workspace = max(workspace, 4 * (packed + matrices))
+            largest = max(largest, 4 * min(_LIMIT, max(2 * routed * max(d, h), matrices)))
+            sent += 24 * layers * accumulation_steps * (packed + matrices)
+            received += 12 * layers * accumulation_steps * (packed + matrices)
     return TrainingPlan(
-        hardware=hw, precision=dtype, batch_size=batch_size, sequence_length=steps,
+        inactive_expert_bytes=inactive, hardware=hw, precision=dtype, batch_size=batch_size, sequence_length=steps,
         accumulation_steps=accumulation_steps, checkpoint_blocks=checkpoint_blocks,
         parameter_bytes=weights, optimizer_bytes=slots, batch_bytes=inputs * accumulation_steps,
         auxiliary_bytes=extra, tape_input_bytes=weights + inputs + extra,

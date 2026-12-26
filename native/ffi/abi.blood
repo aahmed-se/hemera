@@ -1,6 +1,6 @@
 namespace hemera
 
-// ABI 4. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
+// ABI 5. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
 // Code 31 is FP16-input matmul. Leaves are (0, rank, dims...), reshapes (18, src, rank, dims...).
 // Windows carry kernel, stride and padding, swaps carry two axes. Other
 // instructions are (op, src, rhs_or_axis). References index previous
@@ -104,6 +104,31 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
                 let decoded = decode_graph(mut tape, tensors, tensors[a], program[pc..pc + words], b, code == 35, code == 38)?
                 tensors.push(decoded)
                 pc += words
+            } else if code == 40 || code == 43 {
+                // [40, x, groups, weight IDs..., row counts...]
+                // [43, x, number of weights, routes, gate0, up0, down0, ...]
+                if b == 0 || b > program.len() - pc { fail Error.InvalidProgram }
+                let routes = if code == 43 { program[pc] } else { 0u64 }
+                if code == 43 { pc += 1 }
+                if routes >= tensors.len() || b > program.len() - pc { fail Error.InvalidProgram }
+                let refs: Vec<Tensor> = []
+                for i in 0..b {
+                    let idx = program[pc + i]
+                    if idx >= tensors.len() { fail Error.InvalidProgram }
+                    refs.push(tensors[idx])
+                }
+                pc += b
+                if code == 40 {
+                    if b > program.len() - pc { fail Error.InvalidProgram }
+                    tensors.push(tape.grouped_linear(tensors[a], refs, program[pc..pc + b])?)
+                    pc += b
+                } else { tensors.push(tape.routed_swiglu(tensors[a], tensors[routes], refs)?) }
+            } else if code == 41 {
+                tensors.push(tape.topk_ids(tensors[a], b)?)
+            } else if code == 42 {
+                if b >= tensors.len() || pc == program.len() { fail Error.InvalidProgram }
+                tensors.push(tape.route_counts(tensors[a], tensors[b], program[pc])?)
+                pc += 1
             } else if code == 36 {
                 if program.len() - pc < 4 || program[pc + 3] > 1 { fail Error.InvalidProgram }
                 tensors.push(tape.slice(tensors[a], b, program[pc], program[pc + 1], program[pc + 2], program[pc + 3] == 1)?)
@@ -179,7 +204,7 @@ priv fn evaluate(program: [u64], weights: [u64], data: [f32], seed: [f32], mut r
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 4 }
+pub fn abi_version() -> i32 { 5 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }

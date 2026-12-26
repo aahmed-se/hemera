@@ -25,6 +25,7 @@ _UNFOLD, _MAXPOOL, _AVGPOOL, _SWAP, _RSQRT, _CAUSAL, _GATHER = range(20, 27)
 _ROPE, _MASK_KEYS, _TOKEN_LOSS, _ATTENTION, _MM16 = range(27, 32)
 _DECODER, _GREEDY = 34, 35
 _SLICE, _ROUND, _CHECKPOINT_DECODER = 36, 37, 38
+_GROUPED, _TOPK, _HISTOGRAM, _ROUTED = 40, 41, 42, 43
 
 
 def available_backends():
@@ -265,6 +266,12 @@ def _run(root, backward=False, seed=None, only=None):
                 plan.extend((node.op, src, len(parents) - 1, *node.axis[:4]))
                 plan.extend(indices[p] for p in parents[1:])
                 plan.extend(node.axis[4:])
+            elif node.op == _GROUPED:
+                plan.extend((_GROUPED, src, len(parents) - 1, *(indices[p] for p in parents[1:]), *node.axis))
+            elif node.op == _ROUTED:
+                plan.extend((_ROUTED, src, len(parents) - 2, *(indices[p] for p in parents[1:])))
+            elif node.op == _HISTOGRAM:
+                plan.extend((_HISTOGRAM, src, indices[parents[1]], node.axis))
             elif node.op == _ATTENTION:
                 refs = [indices[p] for p in node.parents]
                 plan.extend((_ATTENTION, *refs[:3], refs[3] + 1 if len(refs) == 4 else 0, node.axis))
@@ -354,7 +361,8 @@ def _op(code, shape, *operands, axis=None, dtype=dt.float32):
         if (code == _MASK_KEYS and i == 1 or code == _ATTENTION and i == 3) and p.dtype == dt.bool_:
             continue
         raise TypeError(f"Expected a floating-point tensor, got {p.dtype}. Cast explicitly with .to()")
-    expr = _Node(shape, None, any(p.track for p in parents), code, parents, axis, dtype=dtype)
+    track = code not in (_TOPK, _HISTOGRAM) and any(p.track for p in parents)
+    expr = _Node(shape, None, track, code, parents, axis, dtype=dtype)
     if not _record.get():
         data = _run(expr)
         return _leaf(shape, data if dtype is dt.float32 else dt.encode(data, dtype), dtype=dtype)

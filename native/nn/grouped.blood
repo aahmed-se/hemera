@@ -1,0 +1,113 @@
+namespace hemera
+
+@derive(Copy)
+priv struct RowGroup { weight: u64, first: u64, rows: u64 }
+
+// Bucket rows by powers of two. Padding never reaches twice the useful
+// rows, and large weights can be split across several bounded batches.
+priv fn group_product(t: Tape, x: Matrix, groups: [RowGroup], grad: [f32], mut dw: Vec<Vec<f32>>)
+        -> Matrix needs { Compute } fails { Error } {
+    let k = x.dims[1]
+    let n = t.nodes[groups[0].weight].value.dims[0]
+    let reverse = grad.len() != 0
+    let out = zeros([x.dims[0], if reverse { k } else { n }])?
+    if t.direct_groups {
+        // CPU launches are cheap. Borrow the original weights and process
+        // exact row spans, avoiding padded batches and repeated weight copies.
+        for seg in groups {
+            if seg.rows == 0 {
+                if reverse { dw.push(Vec.filled(n * k, 0.0f32)) }
+                continue
+            }
+            let a = panel(x.data, seg.first * k, seg.rows, k)?
+            if reverse {
+                let g = panel(grad, seg.first * n, seg.rows, n)?
+                let dx = Compute.gemm(g, t.nodes[seg.weight].value, Gemm {})?
+                for j in 0..dx.data.len() { out.data[seg.first * k + j] = dx.data[j] }
+                let Matrix { data, .. } = Compute.gemm(g, a, Gemm { ta: true })?
+                dw.push(move data)
+            } else {
+                let y = Compute.gemm(a, t.nodes[seg.weight].value, Gemm { tb: true })?
+                for j in 0..y.data.len() { out.data[seg.first * n + j] = y.data[j] }
+            }
+        }
+        return move out
+    }
+    if reverse {
+        for _i in 0..groups.len() { dw.push(Vec.filled(n * k, 0.0f32)) }
+    }
+    let low = 1u64
+    while low <= x.dims[0] {
+        let bucket: Vec<u64> = []
+        let m = 0u64
+        for i in 0..groups.len() {
+            let rows = groups[i].rows
+            if rows >= low && rows < 2 * low {
+                bucket.push(i)
+                if rows > m { m = rows }
+            }
+        }
+        low *= 2
+        if m == 0 { continue }
+        let largest = n * k
+        if m * k > largest { largest = m * k }
+        if m * n > largest { largest = m * n }
+        let limit = MAX_ITEMS / largest
+        if limit == 0 { fail Error.TooLarge }
+        let start = 0u64
+        while start < bucket.len() {
+            let count = if bucket.len() - start > limit { limit } else { bucket.len() - start }
+            let a = zeros([count, m, k])?
+            let w = zeros([count, n, k])?
+            for i in 0..count {
+                let seg = groups[bucket[start + i]]
+                for j in 0..(seg.rows * k) { a.data[i * m * k + j] = x.data[seg.first * k + j] }
+                for j in 0..(n * k) { w.data[i * n * k + j] = t.nodes[seg.weight].value.data[j] }
+            }
+            if reverse {
+                let g = zeros([count, m, n])?
+                for i in 0..count {
+                    let seg = groups[bucket[start + i]]
+                    for j in 0..(seg.rows * n) { g.data[i * m * n + j] = grad[seg.first * n + j] }
+                }
+                let dx = Compute.gemm(g, w, Gemm {})?
+                let batch_dw = Compute.gemm(g, a, Gemm { ta: true })?
+                for i in 0..count {
+                    let idx = bucket[start + i]
+                    let seg = groups[idx]
+                    for j in 0..(seg.rows * k) { out.data[seg.first * k + j] = dx.data[i * m * k + j] }
+                    for j in 0..(n * k) { dw[idx][j] = batch_dw.data[i * n * k + j] }
+                }
+            } else {
+                let y = Compute.gemm(a, w, Gemm { tb: true })?
+                for i in 0..count {
+                    let seg = groups[bucket[start + i]]
+                    for j in 0..(seg.rows * n) { out.data[seg.first * n + j] = y.data[i * m * n + j] }
+                }
+            }
+            start += count
+        }
+    }
+    move out
+}
+
+/// Apply [out, in] matrices to consecutive row groups. Empty groups never run.
+pub fn Tape.grouped_linear(mut t: Tape, x: Tensor, weights: [Tensor], sizes: [u64])
+        -> Tensor needs { Compute } fails { Error } {
+    let (m, k) = t.shape(x)?
+    if t.dims(x)?.len() != 2 || weights.len() == 0 || weights.len() != sizes.len() { fail Error.Shape }
+    let (n, _inner) = t.shape(weights[0])?
+    let groups: Vec<RowGroup> = []
+    let first = 0u64
+    for i in 0..sizes.len() {
+        if !same(t.dims(weights[i])?, [n, k]) || sizes[i] > m - first { fail Error.Shape }
+        groups.push(RowGroup { weight: weights[i].id, first, rows: sizes[i] })
+        first += sizes[i]
+    }
+    if first != m { fail Error.Shape }
+    let unused: Vec<Vec<f32>> = []
+    let value = group_product(t, t.nodes[x.id].value, groups, [], mut unused)?
+    let id = t.groups.len()
+    t.groups.push(move groups)
+    append_grouped(mut t, move value, id, x.id)
+}

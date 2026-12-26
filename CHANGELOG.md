@@ -2,6 +2,8 @@
 
 | Version | Main additions |
 |---|---|
+| 0.24 (development) | [Grouped matrix products](docs/moe.md) with variable row counts, CPU spans, Metal and WebGPU batches, reverse-mode gradients and paired benchmarks |
+| 0.23 (development) | [Mixture of Experts](docs/moe.md) with top-k routing, shared experts, auxiliary losses, expert counts and resumable mini-MoE training |
 | 0.22 (development) | [Muon and hybrid Muon with AdamW](docs/muon.md), resident matrix updates, optimizer memory estimates, exact training resume and a paired mini-GPT benchmark |
 | 0.21 (development) | [Resident decoder operations](docs/resident-training.md), integer token buffers, embedding lookup with repeated-ID gradients, RMSNorm, RoPE, SwiGLU and masked token cross entropy |
 | 0.20 (development) | [Resident FP32 training](docs/resident-training.md), reverse-mode stream operations, SGD, Adam and AdamW, a causal decoder example and native Metal backward and AdamW APIs |

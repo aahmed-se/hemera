@@ -18,19 +18,22 @@ priv struct Node {
 pub struct Tape {
     priv mixed: bool,
     priv blocked_attention: bool,
+    priv direct_groups: bool,
     priv owner: u64,
     priv nodes: Vec<Node>,
+    priv groups: Vec<Vec<RowGroup>>,
     priv grads: Vec<Vec<f32>>
 }
 
 pub fn Tape.new(mixed: bool = false) -> Tape {
-    Tape { mixed, blocked_attention: false, owner: std.sync.next_unique_id(), nodes: [], grads: [] }
+    Tape { mixed, blocked_attention: false, direct_groups: false, owner: std.sync.next_unique_id(), nodes: [], groups: [], grads: [] }
 }
 
-/// Allow bounded query tiles for wide attention heads on CPU compute layers.
+/// CPU tape with bounded attention tiles and unpadded grouped products.
 pub fn Tape.tiled(mixed: bool = false) -> Tape {
     let t = Tape.new(mixed)
     t.blocked_attention = true
+    t.direct_groups = true
     move t
 }
 
@@ -105,7 +108,9 @@ pub fn Tape.grad(t: Tape, x: Tensor) -> [f32] from { t } fails { Error } {
 
 priv fn forward(op: Op, a: Matrix, b: Matrix, axis: u64, dims: [u64]) -> Matrix needs { Compute } fails { Error } {
     match op {
-        .Leaf | .Attention(_) => fail Error.InvalidProgram
+        .Leaf | .Attention(_) | .Grouped(_) => fail Error.InvalidProgram
+        .TopK => best_routes(a, axis)?
+        .Histogram => route_histogram(a, b, axis)?
         .Projection(handle) => cached_projection(a, b, handle, axis == 1, true)?
         .Heads { kv, groups } => transform_heads(a.dims, a.data, kv, groups, b, axis == 1)?
         .WeightedRms => weighted_rms(a, b)?
@@ -290,4 +295,8 @@ priv fn append_leaf(mut t: Tape, move value: Matrix) -> Tensor {
 
 priv fn append_objective(mut tape: Tape, mean: f32, logits: u64, labels: u64) -> Tensor {
     tape.append(Matrix { dims: [], data: [mean] }, .TokenLoss, logits, labels, 0)
+}
+
+priv fn append_grouped(mut t: Tape, move value: Matrix, id: u64, src: u64) -> Tensor {
+    t.append(move value, Op.Grouped(id), src, src, 0)
 }

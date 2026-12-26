@@ -1,0 +1,20 @@
+namespace hemera.moe_demo
+
+/// Two of three experts per token, with gradients through the router.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.Reference, std.sys.SystemStdio } {
+        let t = hemera.Tape.new()
+        let x = t.tensor(3, 2, [1.0f32, 0.5f32, -1.0f32, 1.0f32, 0.0f32, -1.0f32])?
+        let router = t.tensor(3, 2, [1.0f32, 0.0f32, 0.0f32, 1.0f32, -1.0f32, 0.0f32])?
+        let weights: Vec<hemera.Tensor> = []
+        for i in 0..9 { weights.push(t.full([2, 2], 0.1f32 * (i + 1).to_f32())?) }
+        let result = t.moe(x, router, weights, hemera.MoEConfig {}, [])?
+        let task = t.mean(result.output)?
+        let loss = t.add(task, result.auxiliary_loss)?
+        t.backward(loss)?
+        let counts = t.values(result.counts)?
+        let grad = t.grad(router)?
+        std.sys.Stdio.eprintln("Assignments   ${counts[0]}, ${counts[1]}, ${counts[2]}")
+        std.sys.Stdio.eprintln("Loss   ${t.item(loss)?}   first router gradient   ${grad[0]}")
+    }
+}

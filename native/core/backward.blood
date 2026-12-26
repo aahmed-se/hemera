@@ -180,7 +180,9 @@ priv fn derivatives(node: Node, a: Matrix, b: Matrix, grad: Vec<f32>) -> (Vec<f3
                 }
             }
         }
-        .Leaf | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope => fail Error.InvalidProgram
+        .TopK => {}
+        .Histogram => { gb = Vec.filled(b.data.len(), 0.0f32) }
+        .Leaf | .Grouped(_) | .Projection(_) | .Attention(_) | .Matmul | .TokenLoss | .MaskKeys | .Rope => fail Error.InvalidProgram
     }
     (move ga, move gb)
 }
@@ -233,7 +235,16 @@ priv fn reverse_pass(mut t: Tape, loss: Tensor, seed: [f32], consume: bool, move
         }
         let a = t.nodes[cursor].a
         let b = t.nodes[cursor].b
-        if t.nodes[cursor].op is .Attention(spec) {
+        if t.nodes[cursor].op is .Grouped(id) {
+            let weights: Vec<Vec<f32>> = []
+            let Matrix { data, .. } = group_product(t, t.nodes[a].value, t.groups[id], grads[cursor], mut weights)?
+            accumulate(mut grads[a], move data)
+            for i in 0..weights.len() {
+                let weight = t.groups[id][i].weight
+                if grads[weight].len() == 0 { grads[weight] = weights[i].clone() }
+                else { for j in 0..weights[i].len() { grads[weight][j] += weights[i][j] } }
+            }
+        } else if t.nodes[cursor].op is .Attention(spec) {
             let (dq, dk, dv) = attention_backward(t, t.nodes[cursor], spec, grads[cursor])?
             accumulate(mut grads[a], move dq)
             accumulate(mut grads[b], move dk)

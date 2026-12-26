@@ -7,11 +7,13 @@ from .vision import Conv2d, MaxPool2d, AvgPool2d, conv2d, max_pool2d, avg_pool2d
 from .attention import (Embedding, LayerNorm, MultiheadAttention, TransformerEncoderLayer,
                         layer_norm, scaled_dot_product_attention)
 
+from .moe import MoE, MoEConfig, Routing, grouped_matmul
 from .decoder import (DecoderConfig, CausalLM, GroupedQueryAttention, DecoderBlock, RMSNorm,
                       SwiGLU, rotary_embedding, rms_norm, swiglu)
 from ..optim import clip_grad_norm_
 
 __all__ = [
+    "MoE", "MoEConfig", "Routing", "grouped_matmul",
     "DecoderConfig", "CausalLM", "GroupedQueryAttention", "DecoderBlock", "RMSNorm", "SwiGLU",
     "rotary_embedding", "rms_norm", "swiglu", "Dropout", "SiLU", "token_cross_entropy", "clip_grad_norm_",
     "Module", "Parameter", "Linear", "ReLU", "Tanh", "Sigmoid", "Softmax",

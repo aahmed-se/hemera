@@ -1,6 +1,8 @@
 # Indexed language model training
 
-Use the 0.22 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+Use the 0.24 development checkout and rebuild with `make inplace`. The CPU workflow uses Python 3.15+ and Blood 0.0.22. A new run writes its plan, learned tokenizer, token cache, trainer snapshot and model weights under the selected directory.
+
+Try `--preset moe` for a [sparse decoder with two of four experts per token](moe.md). The MoE preset supports training snapshots and resume. Activation replay with `--checkpoint-blocks` requires a dense decoder.
 
 For [hybrid Muon](muon.md), add `--optimizer muon` to a new run. Set the hidden matrix peak with `--muon-lr` and the AdamW peak with `--lr`. The trainer scales both together. Resume reads the optimizer and rates from the saved run. The default is AdamW.
 

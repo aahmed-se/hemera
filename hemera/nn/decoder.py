@@ -1,6 +1,6 @@
 """Decoder-only model and shared functional operations for host and stream tensors."""
 from array import array
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import math
 import operator
 import random
@@ -13,6 +13,7 @@ from ..tensor import (Tensor, _op, _ROPE, _DECODER, _CHECKPOINT_DECODER, _GREEDY
 from .modules import Module, Parameter, Linear, Dropout
 from .attention import Embedding, scaled_dot_product_attention
 from .losses import token_cross_entropy
+from .moe import MoE, MoEConfig, Routing
 
 if TYPE_CHECKING:
     from ..streams import StreamTensor
@@ -30,8 +31,20 @@ class DecoderConfig:
     rope_base: int = 10000
     dropout: float = 0.0
     tie_embeddings: bool = True
+    moe: MoEConfig | None = None
+
+    def to_dict(self):
+        """Keep the original dense checkpoint schema."""
+        data = asdict(self)
+        if self.moe is None:
+            del data["moe"]
+        return data
 
     def __post_init__(self):
+        if isinstance(self.moe, dict):
+            object.__setattr__(self, "moe", MoEConfig(**self.moe))
+        if self.moe is not None and not isinstance(self.moe, MoEConfig):
+            raise TypeError("Expected MoEConfig or None")
         dims = (self.vocab_size, self.context_length, self.width, self.layers, self.heads,
                 self.kv_heads, self.hidden, self.rope_base)
         if any(type(n) is not int or n <= 0 for n in dims):
@@ -161,13 +174,20 @@ class DecoderBlock(Module):
         self.attn_norm = RMSNorm(config.width)
         self.attention = GroupedQueryAttention(config)
         self.ffn_norm = RMSNorm(config.width)
-        self.ffn = SwiGLU(config.width, config.hidden)
+        self.ffn = (SwiGLU(config.width, config.hidden) if config.moe is None else
+                    MoE(config.width, config.hidden, config.moe))
         self.dropout = Dropout(config.dropout)
 
-    def forward(self, x, *, key_padding_mask=None):
+    def forward(self, x, *, key_padding_mask=None, routing=None, valid=None):
         y = self.attention(self.attn_norm(x), key_padding_mask=key_padding_mask)
         x = x + self.dropout(y)
-        return x + self.dropout(self.ffn(self.ffn_norm(x)))
+        norm = self.ffn_norm(x)
+        if routing is not None and isinstance(self.ffn, MoE):
+            output, details = self.ffn.forward_with_routing(norm, valid=valid)
+            routing.append(details)
+        else:
+            output = self.ffn(norm)
+        return x + self.dropout(output)
 
 
 def _stock(module, expected):
@@ -180,6 +200,8 @@ class CausalLM(Module):
         self.config = config
         if type(checkpoint_blocks) is not bool:
             raise TypeError("checkpoint_blocks must be a bool")
+        if config.moe is not None and checkpoint_blocks:
+            raise ValueError("Block replay is currently available for dense decoders only")
         self.checkpoint_blocks = checkpoint_blocks
         self.embedding = Embedding(config.vocab_size, config.width, std=0.02)
         self.blocks = [DecoderBlock(config) for _ in range(config.layers)]
@@ -188,7 +210,7 @@ class CausalLM(Module):
 
     def _decoder_parameters(self):
         """Lower the built-in tied decoder only. Custom modules keep their own forward."""
-        if self.head is not None or _mixed.get() or get_backend() not in ("reference", "parallel", "accelerate"):
+        if self.config.moe is not None or self.head is not None or _mixed.get() or get_backend() not in ("reference", "parallel", "accelerate"):
             return None
         return self._stock_parameters()
 
@@ -209,17 +231,31 @@ class CausalLM(Module):
                 return None
             a, f, drop = block.attention, block.ffn, block.dropout
             if (not _stock(a, GroupedQueryAttention) or a.config != cfg
-                    or a.head_dim != cfg.width // cfg.heads or not _stock(f, SwiGLU)
+                    or a.head_dim != cfg.width // cfg.heads or not _stock(f, SwiGLU if cfg.moe is None else MoE)
                     or not _stock(drop, Dropout) or drop.p != cfg.dropout or drop.training != self.training
                     or not _stock(block.attn_norm, RMSNorm) or block.attn_norm.eps != 1e-6
                     or not _stock(block.ffn_norm, RMSNorm) or block.ffn_norm.eps != 1e-6
                     or block.attn_norm.weight.shape != (d,) or block.ffn_norm.weight.shape != (d,)):
                 return None
-            for proj, size in zip((a.q, a.k, a.v, a.out, f.gate, f.up, f.down), sizes, strict=True):
+            projections = list(zip((a.q, a.k, a.v, a.out), sizes[:4], strict=True))
+            if cfg.moe is not None:
+                if (not isinstance(f, MoE) or f.config != cfg.moe or f.width != d or f.hidden != cfg.hidden
+                        or len(f.experts) != cfg.moe.experts or len(f.shared) != cfg.moe.shared_experts):
+                    return None
+                projections.append((f.router, (cfg.moe.experts, d)))
+                experts = f.experts + f.shared
+            else:
+                experts = [f]
+            for expert in experts:
+                if not isinstance(expert, SwiGLU) or not _stock(expert, SwiGLU):
+                    return None
+                projections.extend(zip((expert.gate, expert.up, expert.down), sizes[4:], strict=True))
+            for proj, size in projections:
                 if not _stock(proj, Linear) or proj.bias is not None or proj.weight.shape != size:
                     return None
             params.extend((block.attn_norm.weight, a.q.weight, a.k.weight, a.v.weight, a.out.weight,
-                           block.ffn_norm.weight, f.gate.weight, f.up.weight, f.down.weight))
+                           block.ffn_norm.weight))
+            params.extend(proj.weight for proj, _ in projections[4:])
         params.append(self.norm.weight)
         return params
 
@@ -250,15 +286,60 @@ class CausalLM(Module):
                 return logits
         if self.training and self.checkpoint_blocks:
             raise ValueError("Checkpointing requires the built-in tied FP32 CPU decoder without a padding mask")
+        return self._blocks(ids, key_padding_mask)
+
+    def _blocks(self, ids, key_padding_mask, routing=None, valid=None):
         x = self.embedding(ids)
         for block in self.blocks:
-            x = block(x, key_padding_mask=key_padding_mask)
+            if routing is None:
+                x = block(x, key_padding_mask=key_padding_mask)
+            else:
+                x = block(x, key_padding_mask=key_padding_mask, routing=routing, valid=valid)
         x = self.norm(x)
         return x @ self.embedding.weight.T if self.head is None else self.head(x)
+
+    def forward_with_routing(self, ids: Tensor, *, key_padding_mask: Tensor | None = None,
+                             targets: Tensor | None = None) -> tuple[Tensor, tuple[Routing, ...]]:
+        """Return logits and per-layer routing tensors without retaining graphs on the model."""
+        if self.config.moe is None:
+            raise ValueError("Routing requires a decoder configured with MoE")
+        if ids.ndim != 2 or ids.shape[1] > self.config.context_length:
+            raise ShapeError("Expected [batch, time] inputs within the context length")
+        for field in (key_padding_mask, targets):
+            if field is not None and (field.shape != ids.shape or field.requires_grad):
+                raise ShapeError("Expected untracked masks and targets matching the input shape")
+        valid = None
+        if key_padding_mask is not None or targets is not None:
+            flags = array("f", [1.]) * ids.numel()
+            if key_padding_mask is not None:
+                for i, value in enumerate(key_padding_mask._read()):
+                    if value not in (0, 1):
+                        raise ValueError("Expected a binary padding mask")
+                    if value:
+                        flags[i] = 0.
+            if targets is not None:
+                for i, label in enumerate(targets._read()):
+                    if label == -100:
+                        flags[i] = 0.
+            valid = _leaf(ids.shape, flags)
+        details: list[Routing] = []
+        logits = self._blocks(ids, key_padding_mask, details, valid)
+        return logits, tuple(details)
 
     @check_shapes
     def loss[B, T](self, ids: Tensor[B, T], targets: Tensor[B, T], *,
                    key_padding_mask: Tensor[B, T] | None = None) -> Tensor[()]:
+        if self.config.moe is not None and not self.training and not _record.get():
+            with _record.set(True):
+                logits = self(ids, key_padding_mask=key_padding_mask)
+            return token_cross_entropy(logits, targets)
+        if self.config.moe is not None and self.training:
+            logits, routes = self.forward_with_routing(ids, key_padding_mask=key_padding_mask, targets=targets)
+            ce = token_cross_entropy(logits, targets)
+            auxiliary = routes[0].auxiliary_loss
+            for route in routes[1:]:
+                auxiliary = auxiliary + route.auxiliary_loss
+            return ce + auxiliary / len(routes)
         # Keep logits inside the tape even in no_grad. Materialize only the
         # scalar loss, and preserve custom forward implementations.
         if (not _record.get() and key_padding_mask is None and _stock(self, CausalLM)

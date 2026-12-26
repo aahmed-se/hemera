@@ -75,7 +75,7 @@ class Trainer:
                     sequence_length=steps, accumulation_steps=self.accumulation_steps)
 
     def _options(self):
-        return dict(config=asdict(self.model.config), schedule=asdict(self.schedule) if self.schedule else None,
+        return dict(config=self.model.config.to_dict(), schedule=asdict(self.schedule) if self.schedule else None,
                     accumulation_steps=self.accumulation_steps, max_grad_norm=self.max_grad_norm,
                     dataset=self.data.signature())
 
