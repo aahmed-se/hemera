@@ -16,6 +16,10 @@ _us = [ct.POINTER(_u), _n]
 _bytes = [ct.POINTER(ct.c_uint8), _n]
 _halves = [ct.POINTER(ct.c_uint16), _n]
 for _key, _signature in {
+    "hm_decode_graph": _us * 3,
+    "hm_decode_run": _us,
+    "hm_decode_fork": _us * 2 + [_u],
+    "hm_decode_store": _us * 2 + [_u],
     "hm_paged_reserve": _us * 2 + [_u] + _us,
     "hm_metal_copy_rows": [_u, _u, _u] + _us,
     "hm_paged_step": [_i] + _us + _fs + _bytes + _us * 3 + _fs * 2,
@@ -84,7 +88,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 11:
+if _call(_lib.hm_abi) != 12:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -161,6 +165,24 @@ def paged_reserve(layout, segments, tokens, state):
     candidate = state[:]
     _checked(_lib.hm_paged_reserve, *_slice(layout), *_slice(segments), tokens, *_slice(candidate))
     return candidate
+
+
+def decode_graph(layout, buffers):
+    plan = array("Q", [0]) * 4
+    _checked(_lib.hm_decode_graph, *_slice(layout), *_slice(buffers), *_slice(plan))
+    return plan
+
+
+def decode_run(plan):
+    _checked(_lib.hm_decode_run, *_slice(plan))
+
+
+def decode_fork(buffers, runs, stride):
+    _checked(_lib.hm_decode_fork, *_slice(buffers), *_slice(runs), stride)
+
+
+def decode_store(buffers, rows, stride):
+    _checked(_lib.hm_decode_store, *_slice(buffers), *_slice(rows), stride)
 
 
 def metal_copy_rows(src, dest, cols, rows):

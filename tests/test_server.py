@@ -222,7 +222,8 @@ class Serving(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("".join(c["text"] for f in frames for c in f["choices"]), expected)
                 _, metrics = await send(s, packet("/metrics"))
                 self.assertEqual(metrics["device"], str(hm.Device(device)))
-                self.assertGreater(metrics["transfers"]["logit_bytes"], 0)
+                self.assertGreater(metrics["transfers"]["token_id_bytes"], 0)
+                self.assertEqual(metrics["transfers"]["logit_bytes"], 0)
                 self.assertEqual(metrics["batch"]["reserved_pages"], 0)
 
     async def test_stream_disconnect_and_shutdown(self):

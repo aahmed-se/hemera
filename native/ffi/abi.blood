@@ -1,6 +1,6 @@
 namespace hemera
 
-// ABI 11 adds device page reservation and Metal row copies. Codes 48–51 are fused graph instructions. Code 47 dispatches packed expert rows. Paged inference uses caller-owned buffers. Code 46 carries a packed projection. Decoder flags above dropout bits select precision and attention. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
+// ABI 12 adds persistent Metal decoding and mapped page spans. ABI 11 adds device page reservation and Metal row copies. Codes 48–51 are fused graph instructions. Code 47 dispatches packed expert rows. Paged inference uses caller-owned buffers. Code 46 carries a packed projection. Decoder flags above dropout bits select precision and attention. Codes 40–43 add grouped linear, top-k IDs, histogram and routed SwiGLU. Code 38 checkpoints decoder blocks. Code 39 projects by a transposed CPU weight.
 // Code 31 is FP16-input matmul. Leaves are (0, rank, dims...), reshapes (18, src, rank, dims...).
 // Windows carry kernel, stride and padding, swaps carry two axes. Other
 // instructions are (op, src, rhs_or_axis). References index previous
@@ -235,7 +235,7 @@ priv fn evaluate_plan(program: [u64], weights: [u64], data: [f32], seed: [f32], 
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 11 }
+pub fn abi_version() -> i32 { 12 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }

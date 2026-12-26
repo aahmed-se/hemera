@@ -1,6 +1,6 @@
 # Hemera v0.40 proposal · Hugging Face compatibility
 
-**Status as of v0.37** — planned. Hemera can read named SafeTensors and serve its own dense checkpoints. There is no Hugging Face model loader yet. HTTP client compatibility in v0.36 is independent of checkpoint compatibility.
+**Status as of v0.38** — planned. Hemera can read named SafeTensors and serve its own dense checkpoints. There is no Hugging Face model loader yet. HTTP client compatibility in v0.36 is independent of checkpoint compatibility.
 
 ## First target
 

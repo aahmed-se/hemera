@@ -10,7 +10,9 @@ pub fn paged_step(mode: i32, layout: [u64], weights: [f32], codes: [u8], request
         layers: layout[3], heads: layout[4], kv_heads: layout[5], hidden: layout[6], rope_base: layout[7] }
     let desc = layout[11..layout.len()]
     try {
-        if size(requests.len() / 2, cfg.vocab_size)? != scores.len() { return 1 }
+        if requests.len() == 0 { return 1 }
+        let rows = if state.len() == 0 { requests[0] } else { requests.len() / 2 }
+        if size(rows, cfg.vocab_size)? != scores.len() { return 1 }
         let result = if mode == 0 {
             provide { Reference } {
                 page_run(cfg, layout[8], layout[9], layout[10], desc, weights, codes, requests, ids, mut state, mut pool)?

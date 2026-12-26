@@ -4,7 +4,7 @@ namespace hemera
 // Metadata is [length per slot, owner+1 per page, logical index per page].
 // Zero owners denote free pages. No allocation proportional to slots * context.
 priv struct PageSpan {
-    slot: u64, start: u64, rows: u64, offset: u64, pages: Vec<u64>
+    slot: u64, start: u64, rows: u64, offset: u64, pages: Vec<u64>, frozen: bool
 }
 
 priv struct PageBatch {
@@ -54,7 +54,7 @@ priv fn reserve_pages(cfg: DecoderConfig, state: [u64], slots: u64, pages: u64, 
         if end > longest { longest = end }
         selected[slot] = i + 1
         next[slot] = end
-        spans.push(PageSpan { slot, start, rows, offset, pages: Vec.filled(n, pages) })
+        spans.push(PageSpan { slot, start, rows, offset, pages: Vec.filled(n, pages), frozen: false })
         offset += rows
     }
     if offset != tokens { fail Error.Shape }
@@ -119,11 +119,13 @@ priv fn page_attention(cfg: DecoderConfig, batch: PageBatch, block: u64, table: 
             let row = span.offset + r
             let pos = span.start + r
             let slot = positions[pos]
-            for j in 0..kv {
-                pool[slot + j] = k.data[row * kv + j]
-                pool[slot + kv + j] = v.data[row * kv + j]
+            if !span.frozen {
+                for j in 0..kv {
+                    pool[slot + j] = k.data[row * kv + j]
+                    pool[slot + kv + j] = v.data[row * kv + j]
+                }
+                page_rotate(mut pool, slot, cfg.kv_heads, table, pos)
             }
-            page_rotate(mut pool, slot, cfg.kv_heads, table, pos)
             page_rotate(mut q.data.view_of_mut(), row * cfg.width, cfg.heads, table, pos)
             for h in 0..cfg.heads {
                 let x = row * cfg.width + h * d
@@ -145,4 +147,34 @@ priv fn page_attention(cfg: DecoderConfig, batch: PageBatch, block: u64, table: 
         }
     }
     move out
+}
+
+// Compact spans supplied by the shared-prefix scheduler. Each mapping includes
+// every visible page, with a single optional read-only final query.
+priv fn mapped_pages(cfg: DecoderConfig, pages: u64, block: u64, requests: [u64], tokens: u64)
+        -> PageBatch fails { Error } {
+    if requests.len() == 0 || requests[0] == 0 || requests[0] > tokens { fail Error.Shape }
+    let cursor = 1u64
+    let offset = 0u64
+    let longest = 0u64
+    let spans: Vec<PageSpan> = []
+    for i in 0..requests[0] {
+        if requests.len() - cursor < 3 { fail Error.Shape }
+        let start = requests[cursor]
+        let rows = requests[cursor + 1]
+        let replay = requests[cursor + 2]
+        if start >= cfg.context_length || rows == 0 || rows > cfg.context_length - start ||
+                rows > tokens - offset || replay > 1 || (replay != 0 && rows != 1) { fail Error.Shape }
+        cursor += 3
+        let n = 1 + (start + rows - 1) / block
+        if n > pages || n > requests.len() - cursor { fail Error.Shape }
+        let map = dimensions(requests[cursor..cursor + n])
+        for page in map { if page >= pages { fail Error.Shape } }
+        spans.push(PageSpan { slot: i, start, rows, offset, pages: move map, frozen: replay != 0 })
+        offset += rows
+        cursor += n
+        if start + rows > longest { longest = start + rows }
+    }
+    if cursor != requests.len() || offset != tokens { fail Error.Shape }
+    PageBatch { spans: move spans, state: [], longest }
 }

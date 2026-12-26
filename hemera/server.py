@@ -1,4 +1,4 @@
-"""Local text generation over HTTP/1.1 with one shared Blood CPU decoder."""
+"""Local text generation over HTTP/1.1 with one shared paged decoder."""
 import asyncio
 from contextlib import asynccontextmanager, suppress
 import hmac
@@ -7,6 +7,7 @@ import json
 import math
 import re
 import time
+from typing import Literal
 
 from ._completions import APIError, parse_request
 from ._files import unique_keys
@@ -151,7 +152,8 @@ class InferenceServer:
                  tokenizer: ByteTokenizer | BPETokenizer | None = None,
                  max_batch_size: int = 8, max_batch_tokens: int | None = None, page_size: int = 4,
                  num_pages: int | None = None, max_requests: int = 32, max_tokens: int = 256,
-                 timeout: float = 60., api_key: str | None = None, profile=None, device: str | None = None):
+                 timeout: float = 60., api_key: str | None = None, profile=None, device: str | None = None,
+                 share_prefix: bool = True, kv_dtype: Literal["float32", "float16"] = "float32"):
         if not isinstance(model_id, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", model_id):
             raise ValueError("Expected a short model ID of letters, digits, dots, dashes or underscores")
         if type(timeout) not in (float, int) or not math.isfinite(timeout) or timeout <= 0:
@@ -169,7 +171,8 @@ class InferenceServer:
         self._timeout = timeout
         capacity = _positive("max_requests", max_requests)
         batch = ContinuousBatcher(model, max_batch_size=max_batch_size, max_batch_tokens=max_batch_tokens,
-                                  page_size=page_size, num_pages=num_pages, device=device)
+                                  page_size=page_size, num_pages=num_pages, device=device,
+                                  share_prefix=share_prefix, kv_dtype=kv_dtype)
         self._scheduler = Scheduler(batch, self.tokenizer, capacity, profile)
         self._clients: set[asyncio.Task] = set()
         self._socket: asyncio.Server | None = None

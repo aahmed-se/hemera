@@ -87,7 +87,8 @@ priv fn page_run(cfg: DecoderConfig, block: u64, pages: u64, slots: u64, desc: [
         codes: [u8], requests: [u64], ids: [u64], mut state: [u64], mut pool: [f32])
         -> Vec<f32> needs { Compute } fails { Error } {
     if page_cells(cfg, slots, pages, block)? != pool.len() || desc.len() != 21 * cfg.layers { fail Error.Shape }
-    let batch = reserve_pages(cfg, state, slots, pages, block, requests, ids.len())?
+    let batch = if state.len() == 0 { mapped_pages(cfg, pages, block, requests, ids.len())? }
+                else { reserve_pages(cfg, state, slots, pages, block, requests, ids.len())? }
     let d = cfg.width
     let kv = d / cfg.heads * cfg.kv_heads
     let stride = pool.len() / cfg.layers

@@ -3,6 +3,18 @@ namespace hemera
 // MPSGraph reads and writes the same FP32 MTLBuffers as the matrix backend.
 pub extern service MetalGraphSys {
     @target(os = "macos")
+    @objc("concatTensor:withTensor:dimension:name:")
+    priv fn concat(g: Object, a: Object, b: Object, axis: i64, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("reductionArgMaximumWithTensor:axis:name:")
+    priv fn argmax(g: Object, x: Object, axis: i64, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("reductionMinimumWithTensor:axis:name:")
+    priv fn minimum(g: Object, x: Object, axis: i64, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("isFiniteWithTensor:name:")
+    priv fn finite(g: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
     @objc("absoluteWithTensor:name:")
     priv fn abs(g: Object, x: Object, name: u64) -> Object;
     @target(os = "macos")

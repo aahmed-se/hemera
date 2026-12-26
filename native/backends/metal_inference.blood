@@ -1,0 +1,334 @@
+namespace hemera
+
+// An execution plan retains its graph, queue and two binding dictionaries.
+// Python owns the four references and serializes reuse of the bound buffers.
+// No process-global state or callbacks across the FFI boundary.
+@derive(Copy)
+priv struct DecodeGraph { g: Object, feeds: Object, outputs: Object }
+
+priv fn decode_bind(plan: DecodeGraph, raw: u64, rows: u64, cols: u64, dtype: u32 = 0x10000020)
+        -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
+    let n = size(rows, cols)?
+    if std.os.target() is .MacOs {
+        let buf = Object { raw }
+        let bytes = if dtype == 8 { ((n + 3) / 4) * 4 } else if dtype == 0x10000010 { n * 2 } else { n * 4 }
+        if raw == 0 || MetalSys.length(buf) != bytes { fail Error.Shape }
+        let shape = graph_shape(rows, cols)?
+        let x = MetalGraphSys.placeholder(plan.g, shape, dtype, 0)
+        bind_graph(plan.feeds, x, buf, shape, dtype)?
+        return x
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn decode_result(plan: DecodeGraph, raw: u64, tensor: Object, rows: u64, cols: u64, dtype: u32)
+        needs { MetalSys, MetalGraphSys } fails { Error } {
+    let n = size(rows, cols)?
+    if std.os.target() is .MacOs {
+        let buf = Object { raw }
+        let bytes = if dtype == 0x10000010 { n * 2 } else { n * 4 }
+        if raw == 0 || MetalSys.length(buf) != bytes { fail Error.Shape }
+        bind_graph(plan.outputs, tensor, buf, graph_shape(rows, cols)?, dtype)?
+    } else { fail Error.BackendUnavailable }
+}
+
+priv fn decode_norm(plan: DecodeGraph, x: Object, raw: u64, n: u64, d: u64)
+        -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let w = decode_bind(plan, raw, 1, d)?
+        let norm = decoder_expr(plan.g, 13, [x], [0.000001f32], n, d, graph_shape(n, d)?)?
+        return MetalGraphSys.mul(plan.g, norm, w, 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+// Packed bytes and per-block scales stay in GPU storage. Decode low nibble
+// first inside the graph. The scale index restarts at every matrix row.
+priv fn decode_linear(plan: DecodeGraph, x: Object, h: [u64], rows: u64, cols: u64)
+        -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
+    let elements = size(rows, cols)?
+    if h.len() != 4 || h[2] > 2 { fail Error.Shape }
+    if std.os.target() is .MacOs {
+        let g = plan.g
+        let fp = 0x10000020u32
+        if h[2] == 0 {
+            let w = decode_bind(plan, h[0], rows, cols)?
+            return MetalGraphSys.mm(g, x, MetalGraphSys.transpose(g, w, 0, 1, 0), 0)
+        }
+        if h[3] == 0 || h[3] > MAX_ITEMS || elements % 2 != 0 { fail Error.Shape }
+        let four = h[2] == 2
+        let count = if four { elements / 2 } else { elements }
+        let codes = decode_bind(plan, h[0], count, 1, 8)?
+        let raw = MetalGraphSys.cast_type(g, codes, fp, 0)
+        if four {
+            let sixteen = MetalGraphSys.scalar(g, 16.0f64, fp)
+            let hi = MetalGraphSys.floor(g, MetalGraphSys.div(g, raw, sixteen, 0), 0)
+            let lo = MetalGraphSys.sub(g, raw, MetalGraphSys.mul(g, hi, sixteen, 0), 0)
+            raw = MetalGraphSys.concat(g, lo, hi, 1, 0)
+        }
+        let code = MetalGraphSys.reshape(g, raw, graph_shape(rows, cols)?, 0)
+        let z = MetalGraphSys.scalar(g, if four { 7.0f64 } else { 127.0f64 }, fp)
+        let levels = MetalGraphSys.div(g, MetalGraphSys.sub(g, code, z, 0), z, 0)
+        let groups = 1 + (cols - 1) / h[3]
+        let scales = decode_bind(plan, h[1], rows, groups)?
+        if groups > 1 {
+            let j = MetalGraphSys.coord(g, 0, graph_vector(cols)?, 0)
+            let block = MetalGraphSys.scalar(g, h[3].to_f64(), fp)
+            let index = MetalGraphSys.div(g, MetalGraphSys.cast_type(g, j, fp, 0), block, 0)
+            let ids = MetalGraphSys.cast_type(g, MetalGraphSys.floor(g, index, 0), 0x20000020, 0)
+            scales = MetalGraphSys.gather(g, scales, ids, 1, 0, 0)
+        }
+        let w = MetalGraphSys.mul(g, levels, scales, 0)
+        return MetalGraphSys.mm(g, x, MetalGraphSys.transpose(g, w, 0, 1, 0), 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn decode_panel(plan: DecodeGraph, projected: Object, h: [u64], ids: Object,
+        n: u64, kv: u64, capacity: u64, old: u64, dtype: u32)
+        -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let g = plan.g
+        let x = if dtype == 0x10000010 { MetalGraphSys.cast_type(g, projected, dtype, 0) } else { projected }
+        decode_result(plan, h[1], x, n, kv, dtype)?
+        let joined = x
+        if old != 0 {
+            let pool = decode_bind(plan, h[0], capacity, kv, dtype)?
+            let prefix = MetalGraphSys.gather(g, pool, ids, 0, 0, 0)
+            joined = MetalGraphSys.concat(g, prefix, x, 0, 0)
+        }
+        if dtype == 0x10000010 { return MetalGraphSys.cast_type(g, joined, 0x10000020, 0) }
+        return joined
+    }
+    fail Error.BackendUnavailable
+}
+
+// Each historical physical row appears just once in the gathered panel.
+// A row mask keeps private tails and future positions invisible.
+priv fn decode_attention(g: Object, query: Object, keys: Object, values: Object, mask: Object,
+        cfg: DecoderConfig, n: u64, total: u64) -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let kv = cfg.kv_heads
+        let group = cfg.heads / kv
+        let d = cfg.width / cfg.heads
+        let q3 = MetalGraphSys.reshape(g, query, page_shape(n, kv, group * d)?, 0)
+        let q = MetalGraphSys.reshape(g, MetalGraphSys.transpose(g, q3, 0, 1, 0), page_shape(kv, n * group, d)?, 0)
+        let shape = page_shape(total, kv, d)?
+        let k = MetalGraphSys.transpose(g, MetalGraphSys.reshape(g, keys, shape, 0), 0, 1, 0)
+        let v = MetalGraphSys.transpose(g, MetalGraphSys.reshape(g, values, shape, 0), 0, 1, 0)
+        let dot = MetalGraphSys.mm(g, q, MetalGraphSys.transpose(g, k, 1, 2, 0), 0)
+        let scale = MetalGraphSys.scalar(g, 1.0f64 / std.f32.sqrt(d.to_f32()).to_f64(), 0x10000020)
+        let bias = MetalGraphSys.reshape(g, mask, page_shape(n, 1, total)?, 0)
+        let tiled = MetalGraphSys.expand(g, bias, page_shape(n, group, total)?, 0)
+        let scores = MetalGraphSys.add(g, MetalGraphSys.mul(g, dot, scale, 0),
+            MetalGraphSys.reshape(g, tiled, graph_shape(n * group, total)?, 0), 0)
+        let centered = MetalGraphSys.sub(g, scores, MetalGraphSys.maximum(g, scores, 2, 0), 0)
+        let exp = MetalGraphSys.exp(g, centered, 0)
+        let probs = MetalGraphSys.div(g, exp, MetalGraphSys.sum(g, exp, 2, 0), 0)
+        let mixed = MetalGraphSys.mm(g, probs, v, 0)
+        let result = MetalGraphSys.reshape(g, mixed, page_shape(kv, n, group * d)?, 0)
+        return MetalGraphSys.reshape(g, MetalGraphSys.transpose(g, result, 0, 1, 0), graph_shape(n, cfg.width)?, 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn decode_layer(plan: DecodeGraph, x: Object, pos: Object, ids: Object, mask: Object,
+        cfg: DecoderConfig, h: [u64], n: u64, capacity: u64, old: u64, dtype: u32)
+        -> Object needs { MetalSys, MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let g = plan.g
+        let d = cfg.width
+        let kv = d / cfg.heads * cfg.kv_heads
+        let p = [(d / cfg.heads).to_f32(), cfg.rope_base.to_f32()]
+        let y = decode_norm(plan, x, h[0], n, d)?
+        let q = decode_linear(plan, y, h[1..5], d, d)?
+        let k = decode_linear(plan, y, h[5..9], kv, d)?
+        let v = decode_linear(plan, y, h[9..13], kv, d)?
+        let qr = graph_rope(g, [q, pos], p, n, d, graph_shape(n, d)?)?
+        let kr = graph_rope(g, [k, pos], p, n, kv, graph_shape(n, kv)?)?
+        let keys = decode_panel(plan, kr, h[30..32], ids, n, kv, capacity, old, dtype)?
+        let values = decode_panel(plan, v, h[32..34], ids, n, kv, capacity, old, dtype)?
+        let mix = decode_attention(g, qr, keys, values, mask, cfg, n, old + n)?
+        let hidden = MetalGraphSys.add(g, x, decode_linear(plan, mix, h[13..17], d, d)?, 0)
+        let f = decode_norm(plan, hidden, h[17], n, d)?
+        let gate = decode_linear(plan, f, h[18..22], cfg.hidden, d)?
+        let up = decode_linear(plan, f, h[22..26], cfg.hidden, d)?
+        let act = MetalGraphSys.mul(g, MetalGraphSys.mul(g, gate, MetalGraphSys.sigmoid(g, gate, 0), 0), up, 0)
+        return MetalGraphSys.add(g, hidden, decode_linear(plan, act, h[26..30], d, cfg.hidden)?, 0)
+    }
+    fail Error.BackendUnavailable
+}
+
+priv fn make_decode(l: [u64], h: [u64], mut handles: [u64]) needs { MetalSys, MetalGraphSys } fails { Error } {
+    if l.len() != 14 || handles.len() != 4 { fail Error.Shape }
+    let cfg = DecoderConfig { vocab_size: l[0], context_length: l[1], width: l[2], layers: l[3],
+        heads: l[4], kv_heads: l[5], hidden: l[6], rope_base: l[7] }
+    validate_decoder(cfg)?
+    let n = l[9]
+    let old = l[10]
+    let batch = l[11]
+    if h.len() != 8 + 34 * cfg.layers || old > l[8] || l[8] > MAX_ITEMS ||
+            n > MAX_ITEMS || l[12] > 1 || l[13] > 1 { fail Error.Shape }
+    let _ = count([n, old + n, cfg.heads])?
+    let _ = count([n, cfg.hidden])?
+    let _ = count([batch, cfg.vocab_size])?
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let queue = require_object(MetalSys.queue(device))?
+        errdefer MetalSys.release(queue)
+        let g = require_object(MetalGraphSys.new_object(MetalGraphSys.graph_class()))?
+        errdefer MetalSys.release(g)
+        let plan = DecodeGraph { g, feeds: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()),
+            outputs: MetalGraphSys.dictionary(MetalGraphSys.dictionary_class()) }
+        let fp = 0x10000020u32
+        let dtype = if l[12] == 1 { 0x10000010u32 } else { fp }
+        let embedding = decode_bind(plan, h[0], cfg.vocab_size, cfg.width)?
+        let tokens = decode_bind(plan, h[1], n, 1, 0x20000020)?
+        let pos = decode_bind(plan, h[2], n, 1)?
+        let last = decode_bind(plan, h[3], batch, 1, 0x20000020)?
+        let mask = decode_bind(plan, h[4], n, n + old)?
+        let ids = tokens
+        if old > 0 {
+            ids = MetalGraphSys.reshape(g, decode_bind(plan, h[5], old, 1, 0x20000020)?, graph_vector(old)?, 0)
+        }
+        let x = MetalGraphSys.gather(g, embedding, MetalGraphSys.reshape(g, tokens, graph_vector(n)?, 0), 0, 0, 0)
+        for i in 0..cfg.layers {
+            let a = 8 + 34 * i
+            x = decode_layer(plan, x, pos, ids, mask, cfg, h[a..a + 34], n, l[8], old, dtype)?
+        }
+        let tail = MetalGraphSys.gather(g, x, MetalGraphSys.reshape(g, last, graph_vector(batch)?, 0), 0, 0, 0)
+        let y = decode_norm(plan, tail, h[6], batch, cfg.width)?
+        let scores = MetalGraphSys.mm(g, y, MetalGraphSys.transpose(g, embedding, 0, 1, 0), 0)
+        if l[13] == 1 {
+            let best = MetalGraphSys.cast_type(g, MetalGraphSys.argmax(g, scores, 1, 0), fp, 0)
+            let ok = MetalGraphSys.cast_type(g, MetalGraphSys.finite(g, scores, 0), fp, 0)
+            let valid = MetalGraphSys.minimum(g, ok, 1, 0)
+            let chosen = MetalGraphSys.select_value(g, MetalGraphSys.ge(g, valid, MetalGraphSys.scalar(g, 1.0f64, fp), 0),
+                best, MetalGraphSys.scalar(g, -1.0f64, fp), 0)
+            decode_result(plan, h[7], chosen, batch, 1, fp)?
+        } else { decode_result(plan, h[7], scores, batch, cfg.vocab_size, fp)? }
+        handles[0] = g.raw
+        handles[1] = queue.raw
+        handles[2] = MetalSys.retain(plan.feeds).raw
+        handles[3] = MetalSys.retain(plan.outputs).raw
+    } else { fail Error.BackendUnavailable }
+}
+
+@export("hm_decode_graph")
+pub fn gpu_decode_graph(l: [u64], h: [u64], mut handles: [u64]) -> i32 {
+    provide { MetalSys, MetalGraphSys } {
+        try { make_decode(l, h, mut handles)?; 0 } catch { err => status(err) }
+    }
+}
+
+@export("hm_decode_run")
+pub fn gpu_decode_run(h: [u64]) -> i32 {
+    if h.len() != 4 { return 1 }
+    for raw in h { if raw == 0 { return 1 } }
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalGraphSys } {
+            let pool = MetalSys.pool()
+            defer MetalSys.drain(pool)
+            MetalGraphSys.run(Object { raw: h[0] }, Object { raw: h[1] }, Object { raw: h[2] }, 0, Object { raw: h[3] })
+        }
+        return 0
+    }
+    6
+}
+
+// Publish just the newly computed rows from every layer with one blit command.
+// The capacity sentinel denotes an existing row replayed solely for logits.
+priv fn decode_store(h: [u64], rows: [u64], bytes: u64) needs { MetalSys } fails { Error } {
+    if h.len() < 2 || h.len() % 2 != 0 || bytes < 4 || bytes % 4 != 0 ||
+            bytes > MAX_ITEMS * 4 || rows.len() == 0 || rows.len() > MAX_ITEMS { fail Error.Shape }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        for raw in h { if raw == 0 { fail Error.Shape } }
+        let cap = MetalSys.length(Object { raw: h[1] }) / bytes
+        for row in rows { if row > cap { fail Error.Shape } }
+        for i in 0..(h.len() / 2) {
+            if MetalSys.length(Object { raw: h[2 * i] }) != rows.len() * bytes ||
+                MetalSys.length(Object { raw: h[2 * i + 1] }) != cap * bytes ||
+                h[2 * i] == h[2 * i + 1] { fail Error.Shape }
+        }
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let queue = require_object(MetalSys.queue(device))?
+        defer MetalSys.release(queue)
+        let cmd = require_object(MetalSys.command(queue))?
+        let enc = require_object(MetalSys.blit(cmd))?
+        for pair in 0..(h.len() / 2) {
+            let src = Object { raw: h[pair * 2] }
+            let dst = Object { raw: h[pair * 2 + 1] }
+            let i = 0u64
+            while i < rows.len() {
+                let j = i + 1
+                if rows[i] != cap {
+                    while j < rows.len() && rows[j] < cap && rows[j] == rows[j - 1] + 1 { j += 1 }
+                    MetalSys.blit_copy(enc, src, i * bytes, dst, rows[i] * bytes, (j - i) * bytes)
+                }
+                i = j
+            }
+        }
+        MetalSys.end_blit(enc)
+        MetalSys.commit(cmd)
+        MetalSys.wait(cmd)
+        if MetalSys.status(cmd) != 4 { fail Error.BackendUnavailable }
+    } else { fail Error.BackendUnavailable }
+}
+
+@export("hm_decode_store")
+pub fn gpu_decode_store(handles: [u64], rows: [u64], stride: u64) -> i32 {
+    provide { MetalSys } {
+        try { decode_store(handles, rows, stride)?; 0 } catch { err => status(err) }
+    }
+}
+
+// Copy only the committed part of diverging partial pages, across all layers.
+priv fn fork_decode(h: [u64], runs: [u64], bytes: u64) needs { MetalSys } fails { Error } {
+    if h.len() == 0 || runs.len() % 3 != 0 || bytes < 4 || bytes % 4 != 0 || bytes > MAX_ITEMS * 4 {
+        fail Error.Shape
+    }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        for raw in h {
+            if raw == 0 { fail Error.Shape }
+            let cap = MetalSys.length(Object { raw }) / bytes
+            for i in 0..(runs.len() / 3) {
+                let a = runs[i * 3]
+                let b = runs[i * 3 + 1]
+                let n = runs[i * 3 + 2]
+                if n == 0 || n > cap || a > cap - n || b > cap - n ||
+                        (a + n > b && b + n > a) { fail Error.Shape }
+            }
+        }
+        let device = require_object(MetalSys.device())?
+        defer MetalSys.release(device)
+        let queue = require_object(MetalSys.queue(device))?
+        defer MetalSys.release(queue)
+        let cmd = require_object(MetalSys.command(queue))?
+        let enc = require_object(MetalSys.blit(cmd))?
+        for raw in h {
+            let buf = Object { raw }
+            for i in 0..(runs.len() / 3) {
+                MetalSys.blit_copy(enc, buf, runs[i * 3] * bytes, buf, runs[i * 3 + 1] * bytes, runs[i * 3 + 2] * bytes)
+            }
+        }
+        MetalSys.end_blit(enc)
+        MetalSys.commit(cmd)
+        MetalSys.wait(cmd)
+        if MetalSys.status(cmd) != 4 { fail Error.BackendUnavailable }
+    } else { fail Error.BackendUnavailable }
+}
+
+@export("hm_decode_fork")
+pub fn gpu_decode_fork(handles: [u64], runs: [u64], stride: u64) -> i32 {
+    provide { MetalSys } {
+        try { fork_decode(handles, runs, stride)?; 0 } catch { err => status(err) }
+    }
+}

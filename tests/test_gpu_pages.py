@@ -106,9 +106,9 @@ class StateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cache.append({0: [2]})
 
-    def test_packed_and_adapter_rejected_before_device_allocation(self):
+    def test_nf4_and_adapter_rejected_before_device_allocation(self):
         model = hm.nn.CausalLM(config())
-        for other in (hm.nn.QuantizedLM(model, "int4"), hm.nn.AdapterLM(model, rank=2)):
+        for other in (hm.nn.QuantizedLM(model, "nf4"), hm.nn.AdapterLM(model, rank=2)):
             with self.assertRaisesRegex(ValueError, "dense FP32"):
                 hm.PagedKVCache(other, device="metal")
 
@@ -178,10 +178,12 @@ class ResidentPages(unittest.TestCase):
                     before = gpu.transfers["input_bytes"]
                     self.compare(gpu.append({0: ids}), cpu.append({0: ids}))
                     if dev == "metal":
-                        # IDs, positions, query indices, one last index and one
-                        # history map for all tiles, including the partial tile.
+                        # IDs, positions, last index, padded shared history and a causal mask.
+                        n = len(ids)
+                        history = gpu.length(0) - n
+                        old = min(100, 1 << (history-1).bit_length()) if history else 0
                         self.assertEqual(gpu.transfers["input_bytes"] - before,
-                                         4*(3*len(ids) + 1 + gpu.length(0)))
+                                         4*(2*n + 1 + old + n*(old+n)))
 
     def test_generation_replay_and_inherited_device(self):
         prompts = [list(range(15)), [1, 3, 2]]
@@ -218,4 +220,6 @@ class ResidentPages(unittest.TestCase):
                 self.assertEqual(summary["input_bytes"], batch.cache.transfers["input_bytes"])
                 self.assertIn("Resident inference", (Path(root)/"report.html").read_text())
             self.assertEqual(len(spans), batch.stats.steps)
-            self.assertEqual(sum(s["output_bytes"] for s in spans), batch.cache.transfers["logit_bytes"])
+            self.assertEqual(sum(s["output_bytes"] for s in spans), batch.cache.transfers["token_id_bytes"])
+            self.assertEqual(summary["token_id_bytes"], batch.cache.transfers["token_id_bytes"])
+            self.assertEqual(summary["submissions"], batch.cache.execution_stats["submissions"])

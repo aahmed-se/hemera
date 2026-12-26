@@ -30,7 +30,7 @@ from .streams import Stream, StreamTensor, StreamStats, Event
 from .compiler import compile, GraphCompiler, CompileStats, CompiledFunction
 from .experts import ExpertParallel, ExpertStats
 
-__version__ = "0.37.0.dev0"
+__version__ = "0.38.0.dev0"
 __all__ = ["compile", "GraphCompiler", "CompileStats", "CompiledFunction",
            "ExpertParallel", "ExpertStats", "BatchStats", "DecodeChunk", "DecodeState", "ContinuousBatcher", "PagedKVCache", "TokenEvent",
            "quantize", "QuantizedWeight", "profiler", "rdma", "load_safetensors", "save_safetensors", "safetensors_metadata",

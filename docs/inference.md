@@ -1,12 +1,12 @@
 # Paged KV caching and continuous batching
 
-Hemera 0.37 batches independent prompts on CPU, Metal or WebGPU. The [GPU decoder](gpu-inference.md) supports dense FP32 models. The Blood CPU decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
+Hemera 0.38 batches independent prompts on CPU, Metal or WebGPU. The [GPU decoder](gpu-inference.md) supports dense FP32, INT4 and INT8 models. The Blood CPU decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
 
 To use this batcher over HTTP, see the [local inference server](server.md).
 
 ## Try mini-GPT
 
-Use Python 3.15 or newer. In a source checkout run `make inplace` to build native ABI 11. With the extracted starter, install its local wheel using the README. The included checkpoint is a 26,784-parameter model with a 24-byte context. It demonstrates inference mechanics and produces fragments of text.
+Use Python 3.15 or newer. In a source checkout run `make inplace` to build native ABI 12. With the extracted starter, install its local wheel using the README. The included checkpoint is a 26,784-parameter model with a 24-byte context. It demonstrates inference mechanics and produces fragments of text.
 
 ```sh
 python3.15 -m mini_gpt.generate --format nf4 --prompt "The model " --prompt "Train " --tokens 12 --stream
@@ -63,10 +63,31 @@ assert engine.cache.free_pages == 8
 ```
 
 * `submit` queues a request and returns a unique integer ID. Use `engine.cancel(id)` to remove waiting or active work and release its pages. It returns False if the request has already finished or is unknown.
-* `step()` admits queued requests in arrival order. It issues at most one native forward call with unpadded token segments, then emits at most one event per ready request. A partial prompt can yield an empty list. Continue while the engine has work.
+* `step()` admits queued requests in arrival order. It batches unpadded token segments, then emits at most one event per ready request. A partial prompt can yield an empty list. Continue while the engine has work.
 * An event contains a request ID, token ID and a finish reason of `None`, `"length"` or `"eos"`. An emitted EOS is included. Completed requests immediately return their pages. New arrivals can join on the next tick.
 * `max_batch_tokens` bounds the input rows per tick. The scheduler rotates through active requests when the budget is smaller than the active set. With a larger budget, it reserves at least one row per selected request before spending extra rows on prompts.
 * The engine is synchronous. A caller drives the loop, queues work and consumes events. Use one engine per model snapshot. Leave its cache under scheduler control while requests are active.
+
+## Share a prompt and branch
+
+`ContinuousBatcher`, `generate_batch` and the server share live prefixes by default. Pass `share_prefix=False` or use `--no-share-prefix` to isolate requests. Direct `PagedKVCache` callers opt in. Page lookup uses the full chain of preceding pages and token IDs. Equal text at a different position or after a different prompt cannot match. Reuse covers matching full pages and exact partial tails. The last reference frees a page immediately. There is no persistent cross-session prompt store.
+
+```python
+import hemera as hm
+from mini_gpt.finetune import read_base
+from mini_gpt.model import DEMO
+
+with hm.PagedKVCache(read_base(DEMO), page_size=4, max_sequences=2, share_prefix=True) as cache:
+    cache.append({0: [65, 66, 67]})
+    cache.fork(0, 1)
+    assert cache.page_table(0) == cache.page_table(1)
+    scores = cache.append({0: [68], 1: [69]})
+    assert scores.shape == (2, 256)
+    assert cache.page_table(0) != cache.page_table(1)
+    assert cache.prefix_stats["copied_pages"] == 1
+```
+
+A branch can extend the unused tail of a page. A sibling that needs a different continuation copies only its committed rows. Matching requests within one tick can share both the computation and the final logit row. If a new request matches a whole prompt from an earlier tick, the batcher replays one read-only query to recover logits. The scheduler counts actual forward rows in `forwarded_tokens`. `prefix_stats` reports skipped tokens, copied pages and current and peak page savings. `page_refcounts` exposes one reference count per physical page.
 
 ## Access last-token logits directly
 
@@ -91,15 +112,15 @@ For the native API, run `.tools/blood/blood run hemera.paged_demo.main --release
 
 ## Budget the pool
 
-A page stores keys and values for every layer. Its byte count is
+A page stores keys and values for every layer. With FP32 storage its byte count is
 
 ```text
 page_size × layers × 2 × kv_heads × (width / heads) × 4
 ```
 
-The KV pool allocates `num_pages` such pages once. Physical pages are assigned to slots as tokens arrive. `cache.nbytes` is the fixed KV allocation. `cache.weight_bytes` covers the independent projection, adapter, norm and embedding buffers. Both counts exclude page metadata, temporaries and the caller's original model.
+GPU `kv_dtype="float16"` halves this figure. The KV pool allocates `num_pages` such pages once. Physical pages are assigned to slots as tokens arrive. `cache.nbytes` is the fixed KV allocation. `cache.weight_bytes` covers the independent projection, adapter, norm and embedding buffers. Both counts exclude page metadata, temporaries and the caller's original model.
 
-The scheduler reserves room for each request's largest possible visible prefix, capped at the context length. The last output token never needs to be forwarded. This conservative policy prevents admission deadlock, though a large waiting request can hold up smaller arrivals. Requests that cannot fit alone raise `BufferError`. If omitted, the scheduler pool covers a full context per slot. The convenience batch call can size the pool from the known prompt and continuation lengths.
+The scheduler reserves room for each request's largest possible visible prefix, capped at the context length. The last output token never needs to be forwarded. Reservations assume independent histories even when pages are shared. This prevents admission deadlock, though a large waiting request can hold up smaller arrivals. Requests that cannot fit alone raise `BufferError`. If omitted, the scheduler pool covers a full context per slot. The convenience batch call can size the pool from the known prompt and continuation lengths.
 
 For the bundled model, a four-token page takes 1,024 bytes. The eight-slot benchmark allocated 48 pages (49,152 bytes), used at most 30 at once and returned all 48 at completion.
 
@@ -118,4 +139,4 @@ These small CPU results do not predict large-model throughput. This workload sta
 
 ## Current scope
 
-Paged inference uses FP32 activations and KV entries with tied, dense decoders. CPU backends include reference, parallel and Apple Accelerate. Packed projections and adapters stay separate. Dropout is disabled without changing the original model's mode. Each logical tensor and the complete KV pool must fit Hemera's 16,777,216-element limit. The HTTP server supports CPU and GPU paging. MoE decoding and cross-request prefix sharing remain separate work.
+Paged inference uses FP32 activations with tied embeddings. KV storage defaults to FP32. CPU backends include reference, parallel and Apple Accelerate. Packed projections and adapters stay separate. Dropout is disabled without changing the original model's mode. Each logical tensor and the complete KV pool must fit Hemera's 16,777,216-element limit. The HTTP server supports CPU and GPU paging. MoE decoding remains separate work.

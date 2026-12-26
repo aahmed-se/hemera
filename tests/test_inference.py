@@ -193,7 +193,8 @@ class PagedInference(unittest.TestCase):
             self.assertEqual([e.token_id for e in events], [self.model.generate(x, 1)[-1] for x in prompts])
             spans = [e for e in p.trace()["traceEvents"] if e.get("name") == "paged forward"]
             self.assertEqual(len(spans), 1)
-            self.assertEqual(spans[0]["args"]["tokens"], 15)
+            self.assertEqual(spans[0]["args"]["tokens"], 9)
+            self.assertEqual(spans[0]["args"]["reused"], 6)
             self.assertEqual(spans[0]["args"]["backend"], backend)
 
     def test_invalid_options_are_explicit(self):

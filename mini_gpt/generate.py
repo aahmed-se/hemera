@@ -18,7 +18,8 @@ def generate(args):
     elif args.format:
         model = hm.nn.QuantizedLM(model, args.format)
     batch = hm.ContinuousBatcher(model, device=args.device, page_size=args.page_size, num_pages=args.pages,
-                                 max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens)
+                                 max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
+                                 share_prefix=args.share_prefix, kv_dtype=args.kv_dtype)
     prompts = args.prompt or ["The model ", "We train ", "A tensor "]
     sequences = [hm.ByteTokenizer.encode(p) for p in prompts]
     for i, tokens in enumerate(sequences):
@@ -34,12 +35,17 @@ def generate(args):
     if trace is not None:
         trace.save(args.profile)
         hm.profiler.merge(args.profile, 1)
-    return dict(device=str(batch.cache.device), transfers=batch.cache.transfers, text=[hm.ByteTokenizer.decode(ids) for ids in sequences],
+    batch.close()
+    assert isinstance(batch.cache, hm.PagedKVCache)
+    return dict(prefix=batch.cache.prefix_stats, execution=batch.cache.execution_stats, kv_dtype=args.kv_dtype,
+                device=str(batch.cache.device), transfers=batch.cache.transfers, text=[hm.ByteTokenizer.decode(ids) for ids in sequences],
                 stats=asdict(batch.stats), pool_bytes=batch.cache.nbytes, weight_bytes=batch.cache.weight_bytes)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
+    parser.add_argument("--no-share-prefix", dest="share_prefix", action="store_false")
     parser.add_argument("--device", default="cpu", help="cpu, metal, webgpu, vulkan:N or nvidia:N")
     parser.add_argument("--base", type=Path, help="Dense or packed mini-GPT checkpoint")
     group = parser.add_mutually_exclusive_group()

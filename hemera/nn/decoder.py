@@ -5,7 +5,7 @@ import math
 import operator
 import random
 import struct
-from typing import TYPE_CHECKING, overload
+from typing import TYPE_CHECKING, Literal, overload
 
 from ..shapes import ShapeError, check_shapes
 from ..tensor import (Tensor, _op, _ROPE, _DECODER, _CHECKPOINT_DECODER, _GREEDY, _LIMIT, _leaf, _shape, _mixed, _rng, _record,
@@ -367,14 +367,17 @@ class CausalLM(Module):
         return token_cross_entropy(self(ids, key_padding_mask=key_padding_mask), targets)
 
     def generate_batch(self, prompts, max_new_tokens, *, temperature=0.0, top_k=None, seed=None,
-                       eos_id=None, max_batch_size=8, page_size=16, num_pages=None, max_batch_tokens=None, device=None):
+                       eos_id=None, max_batch_size=8, page_size=16, num_pages=None, max_batch_tokens=None, device=None,
+                       share_prefix=True, kv_dtype: Literal["float32", "float16"] = "float32"):
         """Generate in prompt order using one continuously refilled page pool."""
         from ..inference import generate_batch
         return generate_batch(self, prompts, max_new_tokens, temperature=temperature, top_k=top_k,
                               seed=seed, eos_id=eos_id, max_batch_size=max_batch_size, page_size=page_size,
-                              num_pages=num_pages, max_batch_tokens=max_batch_tokens, device=device)
+                              num_pages=num_pages, max_batch_tokens=max_batch_tokens, device=device,
+                              share_prefix=share_prefix, kv_dtype=kv_dtype)
 
-    def generate(self, prompt, max_new_tokens, *, temperature=0.0, top_k=None, seed=None, eos_id=None, paged=False, device=None):
+    def generate(self, prompt, max_new_tokens, *, temperature=0.0, top_k=None, seed=None, eos_id=None, paged=False,
+                 device=None, kv_dtype: Literal["float32", "float16"] = "float32"):
         """Return one prompt plus generated IDs. Zero temperature selects the most likely token."""
         tokens = [operator.index(i) for i in prompt]
         steps = operator.index(max_new_tokens)
@@ -388,8 +391,9 @@ class CausalLM(Module):
             raise ValueError("Invalid top_k or EOS token")
         if type(paged) is not bool:
             raise TypeError("paged must be a bool")
-        if paged or device is not None:
-            return self.generate_batch([tokens], steps, temperature=temperature, top_k=k, seed=seed, eos_id=eos_id, device=device)[0]
+        if paged or device is not None or kv_dtype != "float32":
+            return self.generate_batch([tokens], steps, temperature=temperature, top_k=k, seed=seed, eos_id=eos_id,
+                                       device=device, kv_dtype=kv_dtype)[0]
         rng = random.Random(seed)
         modes = [(m, m.training) for m in self.modules()]
         try:

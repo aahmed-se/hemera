@@ -1,12 +1,12 @@
-# Hemera 0.37 development checks
+# Hemera 0.38 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 
 | Check | Result |
 |---|---|
 | Source | 59 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
-| Python | 290 passed with Metal and WebGPU available. Two tests skipped for a second GPU and live RDMA. |
-| [GPU paged decoding](gpu-inference.md) | Metal and WebGPU on Apple Silicon. Each backend matched 51 randomized CPU logit rows across five model shapes with maximum absolute error 1.50e-6 or less. Tests cover prefill tiling, rollback, cancellation, slot reuse and GPU readbacks. All 48 streaming answers across CPU, WebGPU and Metal matched direct generation. |
+| Python | 297 passed with Metal and WebGPU available. Two tests skipped for a second GPU and live RDMA. |
+| [GPU paged decoding](gpu-inference.md) | 510 CPU comparisons over five decoder shapes on Metal and WebGPU on the same Mac. Maximum absolute logit error was 1.23e-6 or below with FP32 KV and 4.55e-4 or below with FP16 KV. All 48 INT4 streaming answers matched direct CPU decoding. Tests cover split prefill, shared tails, rollback, mixed sampling, cancellation and page reclamation. |
 | [HTTP serving](server.md) | 16 protocol and server tests. The v0.36 CPU run matched all 256 streamed answers to direct generation. Local OpenAI Python client 3.76.1 exercised model discovery, text and chat completions and both response modes. |
 | [Graph compilation](compiler.md) | Eager and compiled loss and gradient comparisons on five workloads. Maximum absolute gradient difference 8.20e-8. Fused stream tests reduced submissions from 18 to 10, including copies. |
 | [Expert parallelism](experts.md) | 69 comparisons each for ordinary and compiled execution per placement against PyTorch 2.16.0 on CPU + CPU, CPU + Metal and CPU + WebGPU. Maximum absolute error 5.66e-7. BF16 hybrid Muon resumed byte for byte on two CPU workers. |

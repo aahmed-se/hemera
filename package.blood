@@ -1,6 +1,6 @@
 Package {
     name: "hemera"
-    version: "0.37.0-dev.0"
+    version: "0.38.0-dev.0"
     entry: "hemera.demo.main"
     toolchain: "0.0.22"
     deps: [Dep { name: "arrow", source: .Blood, caps: [] }]
@@ -19,6 +19,10 @@ Package {
             "release",
             "newCommandQueue",
             "commandBuffer",
+            "concatTensor:withTensor:dimension:name:",
+            "reductionArgMaximumWithTensor:axis:name:",
+            "reductionMinimumWithTensor:axis:name:",
+            "isFiniteWithTensor:name:",
             "blitCommandEncoder",
             "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
             "endEncoding",

@@ -1,8 +1,8 @@
-# Mixed precision and online attention in Hemera 0.37
+# Mixed precision and online attention in Hemera 0.38
 
 Start with FP32 for the fastest training on the tested reference CPU. Choose BF16 or FP16 to test the effect of lower precision on matrix inputs. Choose online attention to bound score memory as the sequence grows. These settings are independent.
 
-Use Python 3.15+ and the matching 0.37 development wheel. From a source checkout, run `make inplace` to rebuild native ABI 11 before using the examples.
+Use Python 3.15+ and the matching 0.38 development wheel. From a source checkout, run `make inplace` to rebuild native ABI 12 before using the examples.
 
 ## Train and resume
 

@@ -224,7 +224,9 @@ class Profile:
             if resident:
                 inference.update(devices=sorted({r["device"] for r in resident}),
                                  input_bytes=sum(r["input_bytes"] for r in resident),
-                                 logit_bytes=sum(r["output_bytes"] for r in resident))
+                                 logit_bytes=sum(r["output_bytes"] for r in resident if not r.get("greedy")),
+                                 token_id_bytes=sum(r["output_bytes"] for r in resident if r.get("greedy")),
+                                 submissions=sum(r.get("submissions", 0) for r in resident))
         timings = [s["duration_us"] for s in steps]
         tokens = sum(s["tokens"] for s in steps)
         table: list[dict[str, Any]] = [dict(category=cat, name=name, calls=len(times), total_us=sum(times),

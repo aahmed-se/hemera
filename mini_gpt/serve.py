@@ -50,7 +50,8 @@ async def serve(args, profile=None):
     server = InferenceServer(model, model_id=args.model, tokenizer=tokenizer, api_key=key,
                              max_batch_size=args.batch_size, max_batch_tokens=args.batch_tokens,
                              page_size=args.page_size, num_pages=args.pages, max_requests=args.max_requests,
-                             max_tokens=args.max_tokens, timeout=args.timeout, profile=profile, device=args.device)
+                             max_tokens=args.max_tokens, timeout=args.timeout, profile=profile, device=args.device,
+                             kv_dtype=args.kv_dtype, share_prefix=args.share_prefix)
     del model
     stop = asyncio.Event()
     if os.name == "posix":
@@ -69,6 +70,8 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8000, help="TCP port, or zero to pick an available port")
     p.add_argument("--model", default="hemera-mini", help="Model ID reported to HTTP clients")
     p.add_argument("--api-key-env", help="Require the bearer token stored in this environment variable")
+    p.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
+    p.add_argument("--no-share-prefix", dest="share_prefix", action="store_false")
     placement = p.add_mutually_exclusive_group()
     placement.add_argument("--device", help="cpu, metal, webgpu, vulkan:N or nvidia:N")
     placement.add_argument("--backend", choices=("reference", "parallel", "accelerate"), default="reference")

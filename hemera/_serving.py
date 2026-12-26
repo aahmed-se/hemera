@@ -5,7 +5,7 @@ import logging
 from time import monotonic
 
 from ._completions import APIError, Completion, Request
-from .inference import ContinuousBatcher
+from .inference import ContinuousBatcher, PagedKVCache
 
 
 class Session(Completion):
@@ -36,13 +36,16 @@ class Scheduler:
         self._latency = self._ttft = 0.
 
     def metrics(self):
+        cache = self.batch.cache
+        assert isinstance(cache, PagedKVCache)
         return dict(batch=asdict(self._last), capacity=self.capacity, outstanding=len(self._live),
                     accepted=self.accepted, completed=self.completed, cancelled=self.cancelled,
                     rejected=self.rejected, failed=self.errors, generated_tokens=self.tokens,
                     mean_first_token_ms=1000 * self._ttft / self._first if self._first else None,
                     mean_completion_ms=1000 * self._latency / self.completed if self.completed else None,
-                    device=str(self.batch.cache.device), transfers=self.batch.cache.transfers,
-                    kv_bytes=self.batch.cache.nbytes, weight_bytes=self.batch.cache.weight_bytes)
+                    device=str(cache.device), transfers=cache.transfers,
+                    prefix=cache.prefix_stats, execution=cache.execution_stats,
+                    kv_dtype=cache.kv_dtype, kv_bytes=cache.nbytes, weight_bytes=cache.weight_bytes)
 
     def submit(self, request: Request) -> Session:
         if self.closed or self.failed:

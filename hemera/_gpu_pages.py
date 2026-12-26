@@ -1,207 +1,235 @@
-"""Dense FP32 decoder on private persistent Metal or WebGPU buffers."""
+"""Persistent device decoding. The enclosing PagedKVCache owns all lifetimes."""
 from array import array
+from collections import OrderedDict
 import math
-from typing import NamedTuple
+import os
+from typing import Any, NamedTuple
+from weakref import finalize
 
 from . import _native, profiler
-from ._kernels import Op, gpu_op
-from .devices import METAL, DeviceTensor, upload
+from .devices import METAL, upload
 from .tensor import _LIMIT, _leaf, _shape
 
 
-class _Block(NamedTuple):
-    attention_norm: DeviceTensor
-    q: DeviceTensor
-    k: DeviceTensor
-    v: DeviceTensor
-    out: DeviceTensor
-    ffn_norm: DeviceTensor
-    gate: DeviceTensor
-    up: DeviceTensor
-    down: DeviceTensor
-    keys: DeviceTensor
-    values: DeviceTensor
+class Projection(NamedTuple):
+    weight: Any
+    scale: Any | None
+    kind: int
+    block: int
+    rows: int
+    cols: int
+
+    def handles(self):
+        return (self.weight._handle(), self.scale._handle() if self.scale is not None else 0, self.kind, self.block)
 
 
-def _copy_rows(src, dst, rows):
-    """Append only the newly computed rows. Unused pool cells stay inaccessible."""
-    cols = src.shape[1]
-    if src.device == METAL:
-        _native.metal_copy_rows(src._handle(), dst._handle(), cols, rows)
-        return
-    engine = src._engine
-    with engine.lock:
-        encoder = engine.device.create_command_encoder()
-        i = 0
-        while i < len(rows):
-            j = i + 1
-            while j < len(rows) and rows[j] == rows[j-1] + 1:
-                j += 1
-            encoder.copy_buffer_to_buffer(src._live(), i * cols * 4, dst._live(),
-                                          rows[i] * cols * 4, (j-i) * cols * 4)
-            i = j
-        engine.device.queue.submit([encoder.finish()])
+class Block(NamedTuple):
+    attention_norm: Any
+    q: Projection
+    k: Projection
+    v: Projection
+    out: Projection
+    ffn_norm: Any
+    gate: Projection
+    up: Projection
+    down: Projection
+    keys: Any
+    values: Any
 
 
-def _indices(values, device):
-    # GPU transport uses four-byte cells. Preserve the unsigned index bits.
-    raw = array("f")
-    raw.frombytes(array("I", values).tobytes())
-    return upload(_leaf(_shape((len(raw),)), raw), device)
+def _bits(ids):
+    return array("f", array("I", ids).tobytes())
 
 
-def _gather(table, indices):
-    rows, cols = table.shape
-    return gpu_op(table.device, Op.GATHER, _shape((indices.numel(), cols)), (table, indices), (rows,))
+def _release(handles, pid):
+    if pid == os.getpid():
+        for handle in reversed(handles):
+            _native.metal_release(handle)
 
 
-def _norm(x, weight):
-    unit = gpu_op(x.device, Op.RMS, x.shape, (x,), (1e-6,))
-    scale = gpu_op(x.device, Op.REPEAT, x.shape, (weight,))
-    return gpu_op(x.device, Op.MUL, x.shape, (unit, scale))
+class _MetalPlan:
+    """One MPSGraph, one set of bindings and one batched KV blit per tick."""
+    def __init__(self, net, n, old, batch, greedy):
+        self.old = old
+        self.buffers = []
+
+        def empty(rows, cols=1, half=False) -> Any:
+            shape = _shape((rows, cols))
+            value = upload(_leaf(shape, _native.zeros(rows*cols)), METAL, dtype="float16" if half else "float32")
+            self.buffers.append(value)
+            return value
+
+        self.tokens = empty(n)
+        self.pos = empty(n)
+        self.last = empty(batch)
+        self.mask = empty(n, old+n)
+        self.history = empty(old) if old else None
+        self.output = empty(batch, 1 if greedy else net.config.vocab_size)
+        h = array("Q", [net.embedding._handle(), self.tokens._handle(), self.pos._handle(), self.last._handle(),
+                        self.mask._handle(), self.history._handle() if self.history is not None else 0, net.norm._handle(), self.output._handle()])
+        self.store = array("Q")
+        for layer in net.layers:
+            h.append(layer.attention_norm._handle())
+            for proj in (layer.q, layer.k, layer.v, layer.out):
+                h.extend(proj.handles())
+            h.append(layer.ffn_norm._handle())
+            for proj in (layer.gate, layer.up, layer.down):
+                h.extend(proj.handles())
+            for pool in (layer.keys, layer.values):
+                scratch = empty(n, net.kv, net.half)
+                h.extend((pool._handle(), scratch._handle()))
+                self.store.extend((scratch._handle(), pool._handle()))
+        layout = net.layout[:8] + array("Q", [net.capacity, n, old, batch, net.half, greedy])
+        self.handles = _native.decode_graph(layout, h)
+        self.release = finalize(self, _release, self.handles, os.getpid())
+        self.stride = net.kv * (2 if net.half else 4)
+
+    def close(self):
+        self.release()
+        for buf in self.buffers:
+            buf.close()
+
+    def run(self, plan, positions, writes, ends, history, visible):
+        if plan.copies:
+            runs = array("Q", (i for run in plan.copies for i in run))
+            _native.decode_fork(self.store[1::2], runs, self.stride)
+        self.tokens._overwrite(_bits(plan.tokens))
+        self.pos._overwrite(array("f", positions))
+        self.last._overwrite(_bits(ends))
+        if self.history is not None:
+            self.history._overwrite(_bits(history + [history[0]]*(self.old-len(history))))
+        # Each query sees its own causal path through the union of live rows.
+        width = self.old + len(positions)
+        mask = array("f", [-3.4028234e38]) * (len(positions)*width)
+        for r, indices in enumerate(visible):
+            offset = r * width
+            for i in indices:
+                mask[offset + (i if i >= 0 else self.old-1-i)] = 0.
+        self.mask._overwrite(mask)
+        _native.decode_run(self.handles)
+        result = self.output.cpu()
+        _native.decode_store(self.store, array("Q", writes), self.stride)
+        return result, 2 + bool(plan.copies)
 
 
-def _project(x, weight):
-    return x.matmul(weight, transpose_right=True)
-
-
-def _residual(x, branch):
-    return gpu_op(x.device, Op.LINEAR, x.shape, (x, branch), (1., 1.))
-
-
-class _Plan:
-    """Build one address plan per ragged tick and reuse it across all layers."""
-    def __init__(self, device, cfg, layout, state, segments, tokens):
-        block, pages, slots = layout[8:11]
-        counts = segments[1::2]
-        head = cfg.width // cfg.heads
-        self.rope = (head, cfg.rope_base)
-        self.params = (head, cfg.heads // cfg.kv_heads, block, cfg.kv_heads * head)
-        self.writes = array("Q")
-        self.tiles = []
-        index_bytes = 0
-        positions, last = array("f"), []
-        table = array("I")
-        metadata = array("I")
-        tables = {slot: [0] * ((state[slot]+block-1)//block) for slot in segments[::2]}
-        for page in range(pages):
-            owner = state[slots+page]-1
-            if owner in tables:
-                tables[owner][state[slots+pages+page]] = page
-        for (slot, mapping), count in zip(tables.items(), counts, strict=True):
-            end = state[slot]
-            offset = len(positions)
-            start = end-count
-            for t in range(start, end):
-                self.writes.append(mapping[t//block]*block + t%block)
-                positions.append(t)
-                if device != METAL:
-                    metadata.extend((t, 2*len(tokens) + len(table)))
-            last.append(len(positions)-1)
-            if device == METAL:
-                # Bound the temporary attention score tile on long prefills.
-                tile = min(64, _LIMIT // (cfg.heads * end))
-                if not tile:
-                    raise ValueError("Metal attention history exceeds the per-tensor limit")
-                # Reuse one physical row map per slot, even for a long prefill.
-                ki = _indices((mapping[t//block]*block + t%block for t in range(end)), device)
-                index_bytes += ki.nbytes
-                for i in range(0, count, tile):
-                    rows = min(tile, count-i)
-                    qi = _indices(range(offset+i, offset+i+rows), device)
-                    index_bytes += qi.nbytes
-                    self.tiles.append((qi, ki, len(tokens), pages*block, end, cfg.heads, cfg.kv_heads, start+i+rows))
-            else:
-                table.extend(mapping)
-        self.ids = _indices(tokens, device)
-        self.last = _indices(last, device)
-        self.positions = upload(_leaf((len(tokens), 1), positions), device)
-        self.metadata = None if device == METAL else _indices(metadata + table, device)
-        self.input_bytes = self.ids.nbytes + self.last.nbytes + self.positions.nbytes + (
-            self.metadata.nbytes if self.metadata is not None else index_bytes)
-
-    def rotate(self, x):
-        return gpu_op(x.device, Op.PAGED_ROPE, x.shape, (x, self.positions), self.rope)
-
-    def attention(self, q, layer):
-        inputs = (q, layer.keys, layer.values)
-        if self.metadata is not None:
-            return gpu_op(q.device, Op.PAGED_ATTENTION, q.shape, (*inputs, self.metadata), self.params)
-        dest = None
-        start = 0
-        for qi, ki, *params in self.tiles:
-            shape = (qi.numel(), q.shape[1])
-            result = gpu_op(q.device, Op.PAGED_ATTENTION, shape, (*inputs, qi, ki), params)
-            if shape == q.shape:
-                return result
-            if dest is None:
-                dest = gpu_op(q.device, Op.FILL, q.shape, params=(0.,))
-            _copy_rows(result, dest, array("Q", range(start, start+shape[0])))
-            start += shape[0]
-        return dest
+_MAX_MASK_ENTRIES = 1 << 20
 
 
 class GPUDecoder:
-    """The enclosing PagedKVCache serializes append, release and close."""
-    def __init__(self, cfg, device, layout, weights):
+    """One immutable weight snapshot and a bounded LRU of shape-specific plans."""
+    def __init__(self, cfg, device, layout, weights, codes, half):
         self.config = cfg
         self.device = device.resolve()
         self.layout = layout
-        self.weight_bytes = len(weights) * 4
-        self.input_bytes = self.output_bytes = 0
+        self.half = half
+        self.input_bytes = self.output_bytes = self.id_bytes = 0
+        self.builds = self.hits = self.submissions = 0
+        self.plans = OrderedDict()
         self._owned = []
         d = cfg.width
-        kv = cfg.kv_heads * (d // cfg.heads)
+        kv = self.kv = cfg.kv_heads * (d // cfg.heads)
         hidden = cfg.hidden
-        pool = (layout[8]*layout[9], kv)
-        offset = 0
+        self.capacity = layout[8]*layout[9]
+        offset, byte, desc = 0, 0, 11
+
+        def put(shape, data, compact=False):
+            value = upload(_leaf(_shape(shape), data), self.device, dtype="float16" if compact else "float32")
+            self._owned.append(value)
+            return value
 
         def take(*shape):
             nonlocal offset
             n = math.prod(_shape(shape))
-            value = upload(_leaf(shape, weights[offset:offset+n]), self.device)
+            value = put(shape, weights[offset:offset+n])
             offset += n
-            self._owned.append(value)
             return value
+
+        def project(rows, cols):
+            nonlocal byte, desc
+            kind, block, rank = layout[desc:desc+3]
+            desc += 3
+            if rank or kind > 2:
+                raise ValueError("GPU projections require dense, INT4 or INT8 weights without adapters")
+            if not kind:
+                return Projection(take(rows, cols), None, 0, 0, rows, cols)
+            n = rows*cols if kind == 1 else (rows*cols+1)//2
+            data = array("f", codes[byte:byte+n] + bytes(-n % 4))
+            byte += n
+            packed = put((len(data),), data)
+            scales = take(rows, (cols+block-1)//block)
+            return Projection(packed, scales, kind, block, rows, cols)
 
         def empty():
-            value = gpu_op(self.device, Op.FILL, pool, params=(0.,))
-            self._owned.append(value)
-            return value
+            return put((self.capacity, kv), _native.zeros(self.capacity*kv), half)
 
         self.embedding = take(cfg.vocab_size, d)
-        self.layers = [_Block(take(d), take(d, d), take(kv, d), take(kv, d), take(d, d),
-                              take(d), take(hidden, d), take(hidden, d), take(d, hidden), empty(), empty())
+        self.layers = [Block(take(d), project(d,d), project(kv,d), project(kv,d), project(d,d),
+                             take(d), project(hidden,d), project(hidden,d), project(d,hidden), empty(), empty())
                        for _ in range(cfg.layers)]
         self.norm = take(d)
-        if offset != len(weights):
+        if (offset, byte, desc) != (len(weights), len(codes), len(layout)):
             raise ValueError("Unexpected decoder snapshot length")
 
     def close(self):
+        for plan in self.plans.values():
+            plan.close()
+        self.plans.clear()
         for buffer in self._owned:
             buffer.close()
 
-    def forward(self, state, segments, tokens):
-        plan = _Plan(self.device, self.config, self.layout, state, segments, tokens)
-        self.input_bytes += plan.input_bytes
+    def forward(self, plan, greedy):
+        self.embedding._check_live()
+        limit = min(_MAX_MASK_ENTRIES, _LIMIT // self.config.heads)
+        rows = array("f")
+        for tile, keep in plan.split(limit):
+            result = self._run(tile, greedy)
+            if tile is plan:
+                return result
+            if keep:
+                rows.extend(result._read())
+        return _leaf((len(plan.spans), 1 if greedy else self.config.vocab_size), rows)
+
+    def _run(self, plan, greedy):
+        positions, writes, ends, history, visible = plan.indices()
+        n, batch = len(positions), len(ends)
+        # A growing history reuses the same plan until the next bucket.
+        old = min(self.capacity, 1 << (len(history)-1).bit_length()) if history else 0
+        if self.device == METAL:
+            if n * (old+n) * self.config.heads > _LIMIT:
+                old = len(history)
+            _shape((n, old+n, self.config.heads))
+            shape = (n, old, batch, greedy)
+            inbound = 4*(n*2 + old + batch + n*(old+n))
+        else:
+            shape = (n, old, batch, greedy)
+            inbound = 4*(4 + 3*n + batch + old + n*((old+n+31)//32))
+        executable = self.plans.pop(shape, None)
+        if executable is None:
+            if len(self.plans) >= 8:
+                self.plans.popitem(last=False)[1].close()
+            if self.device == METAL:
+                executable = _MetalPlan(self, *shape)
+            else:
+                from ._web_decode import WebPlan
+                executable = WebPlan(self, *shape)
+            self.builds += 1
+        else:
+            self.hits += 1
+        self.plans[shape] = executable
+        self.input_bytes += inbound
+        out = batch * (1 if greedy else self.config.vocab_size) * 4
         with profiler.record_function("resident decoder", category="inference", device=str(self.device),
-                                      input_bytes=plan.input_bytes, output_bytes=plan.last.numel() *
-                                      self.config.vocab_size * 4):
-            x = _gather(self.embedding, plan.ids)
-            for layer in self.layers:
-                h = _norm(x, layer.attention_norm)
-                q = plan.rotate(_project(h, layer.q))
-                _copy_rows(plan.rotate(_project(h, layer.k)), layer.keys, plan.writes)
-                _copy_rows(_project(h, layer.v), layer.values, plan.writes)
-                mixed = plan.attention(q, layer)
-                x = _residual(x, _project(mixed, layer.out))
-                y = _norm(x, layer.ffn_norm)
-                gate, up = _project(y, layer.gate), _project(y, layer.up)
-                hidden = gpu_op(self.device, Op.SWIGLU, gate.shape, (gate, up))
-                x = _residual(x, _project(hidden, layer.down))
-            last = _norm(_gather(x, plan.last), self.norm)
-            result = _project(last, self.embedding).cpu()
-            self.output_bytes += result.numel() * 4
-            if not all(map(math.isfinite, result._read())):
+                                      input_bytes=inbound, output_bytes=out, greedy=greedy,
+                                      history_rows=len(history), projections=n) as span:
+            result, submits = executable.run(plan, positions, writes, ends, history, visible)
+            self.submissions += submits
+            if span is not None:
+                span.update(submissions=submits)
+            if greedy:
+                self.id_bytes += out
+            else:
+                self.output_bytes += out
+            if (not all(map(math.isfinite, result._read())) or
+                    (greedy and any(t < 0 or t >= self.config.vocab_size for t in result._read()))):
                 raise ValueError("Nonfinite generation logits")
             return result

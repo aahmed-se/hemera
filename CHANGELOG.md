@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.38 (development) | [Packed INT4 and INT8 GPU inference](docs/gpu-inference.md) on Metal and WebGPU, FP16 KV storage, greedy token readback, cached execution plans and [live prefix sharing](docs/inference.md) with copy-on-write |
 | 0.37 (development) | [GPU-resident KV cache and attention](docs/gpu-inference.md) for dense FP32 decoders, shared decode state, per-device serving, transfer counters and cancellation tests |
 | 0.36 (development) | [CUDA-free inference server](docs/server.md) with a shared paged decoder, text and chat completions, SSE, stop strings, disconnect cancellation, capacity limits and metrics |
 | 0.35 (development) | [Graph compilation and kernel fusion](docs/compiler.md) with bounded execution plan reuse, fused gradients, stream SwiGLU, profiler counters and paired benchmarks |

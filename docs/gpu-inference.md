@@ -1,14 +1,14 @@
-# GPU inference in Hemera 0.37
+# GPU inference in Hemera 0.38
 
-Run the same dense decoder through direct generation, continuous batching or the local HTTP server. The weights and KV buffers stay on one GPU across scheduler ticks. The CPU manages page ownership, selects tokens from final logits and handles HTTP. No CUDA runtime is needed.
+Run a dense, INT4 or INT8 decoder through direct generation, continuous batching or the local HTTP server. Weights and KV buffers stay on one GPU across ticks. The CPU manages page ownership and HTTP. Greedy selection runs on the GPU. Temperature sampling uses the original per-request Python random generator. All paths are CUDA-free.
 
 ## Quick start
 
-Install the matching Python 3.15+ wheel or build native ABI 11 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
+Install the matching Python 3.15+ wheel or build native ABI 12 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
 
 ```sh
-python3.15 -m mini_gpt.generate --device metal --prompt "The model " --tokens 6 --profile profiles/gpu
-python3.15 -m mini_gpt.serve --device metal --port 8000
+python3.15 -m mini_gpt.generate --device metal --format int4 --kv-dtype float16 --prompt "The model " --tokens 6 --profile profiles/gpu
+python3.15 -m mini_gpt.serve --device metal --format int8 --kv-dtype float16 --port 8000
 ```
 
 From another terminal run `python3.15 -m mini_gpt.client --stream --prompt "The model "`. Inspect `/metrics` for device selection, active and reserved pages, and transfer counters. Stop the server with Ctrl-C.
@@ -29,13 +29,13 @@ import hemera as hm
 from mini_gpt.finetune import read_base
 from mini_gpt.model import DEMO
 
-model = read_base(DEMO).eval()
+model = hm.nn.QuantizedLM(read_base(DEMO), "int4", block_size=32).eval()
 prompts = [hm.ByteTokenizer.encode(t) for t in ("The model ", "A tensor ")]
-answers = model.generate_batch(prompts, 6, device="metal", page_size=4)
+answers = model.generate_batch(prompts, 6, device="metal", page_size=4, kv_dtype="float16")
 print([hm.ByteTokenizer.decode(seq) for seq in answers])
 
 with hm.ContinuousBatcher(model, device="metal", max_batch_size=2,
-                          max_batch_tokens=4, page_size=4) as engine:
+                          max_batch_tokens=4, page_size=4, kv_dtype="float16") as engine:
     first = engine.submit(prompts[0], 6)
     second = engine.submit(prompts[1], 6)
     engine.step()
@@ -45,19 +45,25 @@ with hm.ContinuousBatcher(model, device="metal", max_batch_size=2,
             assert event.request_id == second
             print(event.token_id)
     assert engine.stats.used_pages == 0
-    print(engine.cache.transfers)
+    print(engine.cache.transfers, engine.cache.execution_stats, engine.cache.prefix_stats)
 ```
 
 `model.generate(prompt, 6, device="metal")` selects the paged path for one request. The paged APIs inherit the active backend when the device is omitted. Explicit `device="cpu"` selects CPU even in a GPU context. `PagedKVCache`, `ContinuousBatcher` and `InferenceServer` accept the same device selectors. Use one batcher per device. Closing a batcher cancels pending work and releases owned device buffers.
 
-## What crosses the device boundary
+## Execution and memory
 
-1. Construction uploads an immutable FP32 snapshot once and allocates a fixed pool for every layer. The model passed to the constructor remains owned by the caller.
-2. Each tick reserves a candidate page table through Blood, then uploads token IDs, positions, final-row indices and address metadata. Only newly appended key and value rows are copied into the pool, directly on the GPU.
-3. Embedding lookup, weighted RMSNorm, projections, RoPE, causal grouped-query attention, residuals, SwiGLU and the tied vocabulary projection execute on the GPU. Metal gathers through a shared index vector per active slot and bounds score tiles to 64 queries. WebGPU streams the paged keys and values with online softmax, one workgroup per query head.
-4. The final logit row for each selected sequence returns to the host, including partial prefill chunks. The host checks for nonfinite results before committing the candidate. A failed append can leave values past the committed length. They remain invisible and are overwritten before use.
+* **Packed weights.** The snapshot contains the original INT4 nibbles or INT8 bytes and one FP32 scale per group. Embeddings, the tied output matrix and norms stay in FP32. No dense projection copy is uploaded. WebGPU unpacks the code and applies its scale inside each dot product. Metal performs unpack, scaling and matrix multiplication in one MPSGraph. The Metal compiler can allocate a temporary dense tensor, so budget additional scratch space.
+* **Reusable plans.** Each decoder keeps up to eight plans keyed by input rows, a power-of-two history bucket capped at pool capacity, output rows and sampling mode. A Metal plan retains the graph, queue, bindings and scratch. WebGPU caches pipelines across shapes and encodes all layers in one compute pass with reusable buffers and bind groups. A new shape can take longer, particularly on Metal.
+* **Shared attention.** The [live page table](inference.md) finds overlapping histories. Each tile uses one index per distinct physical history row before bucket padding. Causal masks exclude unrelated histories and future keys. Metal gathers a panel and computes grouped attention. WebGPU streams the panel through workgroup memory, sharing a KV head across up to 32 query rows and computing online softmax. The decoder splits oversized prefills into bounded tiles.
+* **Storage precision.** The default `kv_dtype="float32"` is supported everywhere. GPU `"float16"` halves the allocated KV bytes. Attention and projection arithmetic remain FP32. WebGPU packs two half values into each 32-bit word. The caller still owns its original model and can release it once the snapshot is constructed.
 
-The HTML profiler and JSON summary show input and logit bytes. The model upload is counted separately in the API. These counters cover logical payloads and exclude dispatch headers, internal copies and driver traffic. For three prompts with six ticks and a 256-token vocabulary, the downloaded logits total 3 × 6 × 256 × 4 = 18,432 bytes. Tests instrument GPU downloads to verify that no KV tensors or intermediate activations return to the host.
+## Transfers and profiling
+
+Each tile uploads token IDs, positions, final-row indices and page or mask metadata. Forking a shared tail copies the visible KV rows directly on the GPU. On success the scheduler publishes the new lengths and ownership. If a call fails, data past the committed length remains invisible and is overwritten before reuse.
+
+The low-level `PagedKVCache.append` always returns logits. In a batcher, a greedy tick reads back one four-byte ID per unique output row. Identical prompts can share one row. If any ready request uses a nonzero temperature the tick returns logits for host sampling. An unfinished prefill chunk may also produce a row that the scheduler discards. The model upload and decode counters measure logical payloads. They exclude alignment padding, driver traffic and internal copies.
+
+Inspect `transfers`, `prefix` and `execution` in the generator output or server metrics. `submissions` counts explicit decoder command batches per tile. WebGPU uses one submission. Native Metal uses a graph run and one KV blit, with an extra blit for a divergent partial page. These counters exclude readback commands issued internally by drivers. The HTML report and JSON summary separate input bytes, logit bytes and token ID bytes. The sample with three prompts, six greedy ticks and a 256-token vocabulary downloaded 72 bytes of IDs. Returning every logit would take 18,432 bytes.
 
 ## Other model state
 
@@ -71,22 +77,29 @@ The built-in transformer replays the visible window when positions shift. A fixe
 
 ## Limits
 
-GPU decoding currently requires a built-in dense FP32 model with tied embeddings and autocast disabled. Packed INT4, INT8, NF4, LoRA and QLoRA inference still use CPU. A merged dense adapter can be loaded as ordinary dense weights. MoE decoding and tensor parallelism are outside this release. Each tensor and the aggregate KV pool are limited to 16,777,216 elements. Metal limits each score tile to the same size. Use bounded prefill to limit temporary storage.
+GPU decoding requires a built-in decoder with tied embeddings and autocast disabled. NF4 and unmerged LoRA or QLoRA adapters use CPU. A merged dense adapter can be loaded as ordinary dense weights. MoE decoding, tensor parallelism and external checkpoint conversion are outside this milestone. Each tensor and the aggregate KV pool are limited to 16,777,216 elements. Use bounded prefill for larger batches. Some macOS versions print `Failed to import MPS module` on graph compilation. On the development Mac the graphs still executed and passed numerical checks.
 
 ## Local measurements
 
-On one M1 Pro with Python 3.15.3, the 26,784-parameter byte model gave the following results in one short loopback run. Each entry covers eight streaming requests of four output tokens each after one warmup. All 48 requests matched direct CPU generation, including usage, and no KV pages remained allocated after the runs.
+The bundled 26,784-parameter mini-GPT ran with INT4 weights on an M1 Pro, Python 3.15.3. CPU used FP32 KV and both GPU paths used FP16 KV on the same hardware. All 48 loopback completions matched the corresponding CPU token streams after text decoding. Each cell for throughput covers eight requests of four generated tokens after one warmup. The run included client overhead, new shape compilation and other local work.
 
 | Path | One client, tokens/s | Four clients, aggregate tokens/s | Four clients, median first text |
 |---|---:|---:|---:|
-| Blood reference CPU | 2,306 | 5,404 | 1.57 ms |
-| WebGPU on Apple Silicon | 107 | 277 | 19.88 ms |
-| Native Metal | 3 | 11 | 395.95 ms |
+| Blood reference CPU | 1,548 | 3,036 | 2.65 ms |
+| WebGPU on Apple Silicon | 92 | 462 | 12.18 ms |
+| Native Metal | 49 | 56 | 66.70 ms |
 
-Use CPU for the bundled demo. The native Metal implementation constructs and executes many small synchronous MPSGraph operations per tick. Graph reuse and fewer submissions are the next performance priorities. These small samples include client and loopback overhead and were collected during development with other local work running. They cannot predict larger model or NVIDIA performance.
+The second test timed four prompts with a shared 16-byte prefix and different final bytes. Each produced four greedy tokens. Both modes returned the same IDs as CPU. Sharing cut forwarded rows from 80 to 32 and peak live pages from 20 to 8. Reservations and the fixed pool allocation stayed the same. The table reports median end-to-end batch latency over 11 repetitions after one warmup per mode.
 
-To reproduce a row, run the following with `cpu`, `webgpu` or `metal`.
+| Path | Independent pages | Shared pages |
+|---|---:|---:|
+| Blood reference CPU | 1.30 ms | 0.93 ms |
+| WebGPU | 8.47 ms | 7.61 ms |
+| Native Metal | 20.27 ms | 23.54 ms |
+
+CPU is the fastest option for this tiny demo. Sharing saved work in all three cases. On Metal the shared batch took longer. These samples cannot predict larger-model or NVIDIA performance. To reproduce the GPU rows, choose `metal` or `webgpu`. For CPU use `--device cpu --kv-dtype float32`.
 
 ```sh
-python3.15 -m mini_gpt.benchmark_server --device cpu --requests 8 --concurrency 4 --tokens 4 --out timings.json
+python3.15 -m mini_gpt.benchmark_server --format int4 --device webgpu --kv-dtype float16 --requests 8 --concurrency 4 --tokens 4 --out timings.json
+python3.15 -m mini_gpt.compare_prefix --format int4 --device webgpu --kv-dtype float16 --repeats 11 --out prefix.json
 ```
