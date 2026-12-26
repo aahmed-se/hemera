@@ -28,7 +28,7 @@ for _key, _signature in {
     "hm_pack_half": _fs + [ct.POINTER(ct.c_uint16), _n],
     "hm_run_metal": _us * 2 + _fs * 4,
     "hm_metal_upload": _us + _fs + [_i] + _us,
-    "hm_metal_release": [_u], "hm_metal_read": [_u, _i] + _fs,
+    "hm_metal_release": [_u], "hm_metal_read": [_u, _i] + _fs, "hm_metal_write": [_u, _i] + _fs,
     "hm_metal_product": ([_u] + _us) * 2 + [_i, _f, _f] + _us * 2,
     "hm_sgd": _fs * 2 + [_f], "hm_momentum": _fs * 3 + [_f, _f],
     "hm_adamw": _fs * 4 + [_u, _f, _f, _f, _f, _f],
@@ -208,6 +208,10 @@ def metal_upload(shape, values, half):
 
 def metal_release(handle):
     _checked(_lib.hm_metal_release, handle)
+
+
+def metal_write(handle, values, half):
+    _checked(_lib.hm_metal_write, handle, half, *_slice(values))
 
 
 def metal_read(handle, count, half):

@@ -1,0 +1,23 @@
+namespace hemera.overlap
+
+/// Prepare the next input while the first product is in flight.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.MetalSys, std.sys.SystemStdio } {
+        let row = hemera.MetalTensor.upload([1, 2], [0.0f32, 0.0f32])?
+        defer hemera.MetalTensor.release(move row)
+        let x = hemera.MetalTensor.upload([2, 2], [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+        let w = try {
+            hemera.MetalTensor.upload([2, 1], [5.0f32, 6.0f32])?
+        } catch { err => { hemera.MetalTensor.release(move x); fail err } }
+        let job = hemera.MetalTensor.matmul_async(move x, move w)?
+        let next = try row.write([1.0f32, 1.0f32])
+        let result = hemera.PendingMetal.wait(move job)?
+        defer hemera.MetalTensor.release(move result)
+        let _ = next?
+        let total = row.matmul(result)?
+        defer hemera.MetalTensor.release(move total)
+        let value = Vec.filled(1, 0.0f32)
+        total.read(mut value.view_of_mut())?
+        std.sys.Stdio.eprintln("Sum of projected rows   ${value[0]}")
+    }
+}

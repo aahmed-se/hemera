@@ -7,7 +7,7 @@ from typing import (Annotated, Any, Callable, Protocol, Literal, TypeVar, TypeVa
                     Unpack, get_args, get_origin, get_type_hints, overload)
 
 from .dtypes import DType
-from .devices import Device, DeviceError, DeviceTensor, _matches_device, require_same_device
+from .devices import Device, DeviceError, _BufferTensor, _matches_device, require_same_device
 from .tensor import Tensor
 
 
@@ -57,9 +57,9 @@ class Shape:
         object.__setattr__(self, "axes", tuple(normalized))
 
     def _check(self, value, where, bindings):
-        if not isinstance(value, (Tensor, DeviceTensor)):
+        if not isinstance(value, (Tensor, _BufferTensor)):
             raise ShapeError(f"{where} expected a Hemera tensor, got {type(value).__name__}")
-        if isinstance(value, DeviceTensor):
+        if isinstance(value, _BufferTensor):
             value._check_live()
         if self.device is not None:
             if self.device.startswith("$"):
@@ -70,7 +70,7 @@ class Shape:
                     raise ShapeError(f"{where} expected {self.device} on {first.device} from {source}, "
                                      f"got {value.device}") from exc
             elif self.device == "gpu":
-                if not isinstance(value, DeviceTensor):
+                if value.device == "cpu":
                     raise ShapeError(f"{where} expected a GPU tensor, got {value.device}")
             elif not _matches_device(value.device, Device(self.device)):
                 raise ShapeError(f"{where} expected device {self.device}, got {value.device}")
@@ -129,7 +129,7 @@ class _TensorSpec:
 
 def _typed(hint, shape):
     kind = get_origin(hint) or hint
-    if isinstance(kind, type) and issubclass(kind, (Tensor, DeviceTensor)):
+    if isinstance(kind, type) and issubclass(kind, (Tensor, _BufferTensor)):
         return _TensorSpec(kind, shape)
     return shape
 
@@ -142,9 +142,9 @@ def _contract(hint):
                 return _typed(args[0], meta)
         return _contract(args[0])
     origin = get_origin(hint)
-    if isinstance(hint, type) and issubclass(hint, (Tensor, DeviceTensor)):
+    if isinstance(hint, type) and issubclass(hint, (Tensor, _BufferTensor)):
         return _TensorSpec(hint, Shape("..."))
-    if isinstance(origin, type) and issubclass(origin, (Tensor, DeviceTensor)):
+    if isinstance(origin, type) and issubclass(origin, (Tensor, _BufferTensor)):
         return _TensorSpec(origin, Shape(*(_axis(arg) for arg in args)))
     if get_origin(hint) is tuple and Ellipsis not in args:
         items = tuple(_contract(arg) for arg in args)

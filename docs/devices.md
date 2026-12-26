@@ -1,8 +1,10 @@
-# Device-aware tensors in Hemera 0.18
+# Device-aware tensors in Hemera 0.19
 
 A tensor's `.device` identifies the owner of its storage. `hm.backend(...)` selects where Hemera runs matrix products. A training graph can use GPU matrix products while keeping its master parameters, activations, gradients and optimizer state on the CPU.
 
-Rebuild with `make inplace` after updating the source. The new WebGPU path requires the matching Blood library. For a wheel install, use the matching 0.18 development wheel and Python 3.15 or newer.
+Use Python 3.15 or newer and the matching 0.19 development wheel. In a source checkout, rebuild with `make inplace` after updating the source.
+
+The examples here use `hm.DeviceTensor`. Use [asynchronous streams](streams.md) to queue transfers and matrix products on `hm.StreamTensor` buffers. Each stream owns its buffers, even if two streams select the same adapter.
 
 ## Upload, compute and read back
 

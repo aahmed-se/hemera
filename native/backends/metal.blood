@@ -19,6 +19,10 @@ pub extern service MetalSys {
     @target(os = "macos")
     priv fn copy_half(@ptr mut dest: [u16], src: std.ffi.Ptr<f32>, bytes: u64) -> std.ffi.MutPtr<u16> = "memcpy";
     @target(os = "macos")
+    priv fn write(dest: std.ffi.MutPtr<f32>, @ptr data: [f32], bytes: u64) -> std.ffi.MutPtr<f32> = "memcpy";
+    @target(os = "macos")
+    priv fn write_half(dest: std.ffi.MutPtr<f32>, @ptr data: [u16], bytes: u64) -> std.ffi.MutPtr<f32> = "memcpy";
+    @target(os = "macos")
     @objc("length")
     priv fn length(buffer: Object) -> u64;
     @target(os = "macos")
@@ -37,6 +41,9 @@ pub extern service MetalSys {
     @objc("release")
     priv fn release(obj: Object);
     @target(os = "macos")
+    @objc("retain")
+    priv fn retain(obj: Object) -> Object;
+    @target(os = "macos")
     @objc("newCommandQueue")
     priv fn queue(device: Object) -> Option<Object>;
     @target(os = "macos")
@@ -54,6 +61,9 @@ pub extern service MetalSys {
     @target(os = "macos")
     @objc("contents")
     priv fn contents(buffer: Object) -> std.ffi.Ptr<f32>;
+    @target(os = "macos")
+    @objc("contents")
+    priv fn mutable_contents(buffer: Object) -> std.ffi.MutPtr<f32>;
     @target(os = "macos")
     @objc("matrixDescriptorWithRows:columns:rowBytes:dataType:")
     priv fn descriptor(cls: Object, rows: u64, cols: u64, stride: u64, dtype: u32) -> Option<Object>;
@@ -171,6 +181,22 @@ priv fn metal_gemm(a: Matrix, b: Matrix, ta: bool, tb: bool, half: bool, cached:
 
 priv fn encode_product(device: Object, left: Object, right: Object, result: Object, p: Product,
         ta: bool, tb: bool, half: bool, alpha: f64, beta: f64) needs { MetalSys } fails { Error } {
+    let cmd = submit_product(device, left, right, result, p, ta, tb, half, alpha, beta)?
+    finish_product(cmd)?
+}
+
+priv fn finish_product(cmd: Object) needs { MetalSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        defer MetalSys.release(cmd)
+        MetalSys.wait(cmd)
+        if MetalSys.status(cmd) != 4 { fail Error.BackendUnavailable }
+    } else { fail Error.BackendUnavailable }
+}
+
+// Bound temporary descriptors for large batches. The final command outlives
+// the autorelease pool and is consumed exactly once by finish_product.
+priv fn submit_product(device: Object, left: Object, right: Object, result: Object, p: Product,
+        ta: bool, tb: bool, half: bool, alpha: f64, beta: f64) -> Object needs { MetalSys } fails { Error } {
     if std.os.target() is .MacOs {
         let queue = require_object(MetalSys.queue(device))?
         defer MetalSys.release(queue)
@@ -199,10 +225,10 @@ priv fn encode_product(device: Object, left: Object, right: Object, result: Obje
                 i += 1
             }
             MetalSys.commit(cmd)
+            if i == batches { return MetalSys.retain(cmd) }
             MetalSys.wait(cmd)
             if MetalSys.status(cmd) != 4 { fail Error.BackendUnavailable }
         }
-    } else {
-        fail Error.BackendUnavailable
     }
+    fail Error.BackendUnavailable
 }

@@ -1,4 +1,5 @@
 """Explicit, synchronous MPS buffers with manual gradient updates."""
+from contextlib import ExitStack
 import os
 from threading import RLock
 from weakref import finalize
@@ -7,19 +8,19 @@ from . import _native
 from .devices import METAL, Device, DeviceTensor
 from .tensor import Tensor, _as_tensor, _leaf
 
-# ctypes releases the GIL. Serialize releases and in-place operations with reads.
+# Cache mutation is shared. Independent Metal allocations have their own locks.
 _lock = RLock()
 
 
 def _release(handle, pid):
     if pid == os.getpid():
-        with _lock:
-            _native.metal_release(handle)
+        _native.metal_release(handle)
 
 
 class MetalTensor[*Dims](DeviceTensor[*Dims]):
     """An owned MTLBuffer. Use cpu() for a host copy and close() for early release."""
-    __slots__ = ("_shape", "_half", "_ptr", "_pid", "_release", "__weakref__")
+    __slots__ = ("_shape", "_half", "_ptr", "_pid", "_release", "_guard", "__weakref__")
+    _guard: RLock
 
     def __new__(cls):
         raise TypeError("Create a MetalTensor using hemera.metal.tensor")
@@ -27,6 +28,7 @@ class MetalTensor[*Dims](DeviceTensor[*Dims]):
     @classmethod
     def _owned(cls, ptr, shape, half):
         obj = object.__new__(cls)
+        obj._guard = RLock()
         obj._shape, obj._half, obj._ptr, obj._pid = shape, half, ptr, os.getpid()
         obj._release = finalize(obj, _release, ptr, obj._pid)
         return obj
@@ -44,15 +46,22 @@ class MetalTensor[*Dims](DeviceTensor[*Dims]):
         return self._ptr
 
     def close(self):
-        with _lock:
+        with self._guard:
             self._release()
 
     def cpu(self) -> Tensor[*Dims]:
-        with _lock:
+        with self._guard:
             return _leaf(self.shape, _native.metal_read(self._handle(), self.numel(), self._half))
 
+    def _overwrite(self, values):
+        with self._guard:
+            _native.metal_write(self._handle(), values, self._half)
+
     def _dispatch(self, other, shape, flags, dest, alpha, beta):
-        with _lock:
+        # A stable order permits unrelated uploads during waitUntilCompleted.
+        with ExitStack() as guards:
+            for tensor in sorted({self, other, dest} - {None}, key=id):
+                guards.enter_context(tensor._guard)
             ptr = _native.metal_product(self._handle(), self.shape, other._handle(), other.shape, flags,
                                         float(alpha), float(beta), shape, dest._handle() if dest is not None else 0)
             return dest if dest is not None else MetalTensor._owned(ptr, shape, False)

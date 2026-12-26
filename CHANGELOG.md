@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.19 (development) | [Asynchronous streams](docs/streams.md) for CPU, Metal and WebGPU, dependency tracking, bounded buffer reuse and native Blood Metal submissions |
 | 0.18 (development) | [Device-aware tensors](docs/devices.md), explicit uploads and downloads, residency contracts, indexed GPU plans and batched WebGPU products |
 | 0.17 (development) | [Decoder memory planning](docs/planning.md) in Blood and Python, hardware budgets, GPU transfer estimates and mini-GPT preflight |
 | 0.16 (development) | Parallel Blood matrix products, SIMD AdamW, transposed CPU projections and a 10M-parameter training comparison |

@@ -4,6 +4,8 @@ Use [`hm.plan`](planning.md) to check tensor sizes and host, device or unified m
 
 Hemera supports CUDA-free GPU execution, mixed-precision matrix inputs, streaming attention and synchronous data parallelism. The host tape, FP32 master parameters, normalization, attention, loss and AdamW still run in Blood on the CPU. GPU backends handle matrix products. Each worker holds a whole model and optimizer. Plan memory for both the host and device copies.
 
+For manual pipelines, [asynchronous streams](streams.md) queue transfers and products with dependency tracking. Try `python3 -m examples.pipeline --device metal` on a supported Mac. The example reuses two pairs of buffers across batches.
+
 ## CPU execution
 
 The default `reference` layer is single-threaded. The optional `parallel` backend uses Blood's CPU pool for sufficiently large shared matrix products. Both support decoder activation checkpointing. Apple systems can also choose `accelerate`. See [pretraining](pretraining.md) for selection and limits.

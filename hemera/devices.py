@@ -1,4 +1,4 @@
-"""Storage placement and synchronous GPU buffer ownership."""
+"""Storage placement and buffer ownership."""
 from abc import ABC, abstractmethod
 import math
 from typing import Literal, Self, TYPE_CHECKING, cast, overload
@@ -71,7 +71,7 @@ def require_same_device(first, *others) -> Device:
     from .tensor import Tensor
 
     def owner(x):
-        if isinstance(x, DeviceTensor):
+        if isinstance(x, _BufferTensor):
             x._check_live()
             return x._owner
         if isinstance(x, Tensor):
@@ -81,13 +81,16 @@ def require_same_device(first, *others) -> Device:
     expected = owner(first)
     for i, x in enumerate(others, 2):
         if owner(x) is not expected:
+            if x.device == first.device:
+                raise DeviceError(f"Tensor {i} has a different buffer owner on {x.device}. "
+                                  "Use a single stream or transfer through .cpu()")
             raise DeviceError(f"Tensor {i} is on {x.device}, expected the same device as tensor 1 "
                               f"({first.device}). Transfer explicitly with .cpu() or .to(device=...)")
     return first.device
 
 
-class DeviceTensor[*Dims](ABC):
-    """A process-local GPU allocation. Reading a value requires an explicit cpu() call."""
+class _BufferTensor[*Dims](ABC):
+    """A process-local allocation. Reading a value requires an explicit cpu() call."""
     __slots__ = ()
     _shape: tuple[int, ...]
     _half: bool
@@ -125,10 +128,10 @@ class DeviceTensor[*Dims](ABC):
 
     def _check_live(self) -> None:
         if self.closed:
-            raise RuntimeError(f"Closed or foreign GPU buffer on {self.device}")
+            raise RuntimeError(f"Closed or foreign buffer on {self.device}")
 
     def __reduce_ex__(self, protocol):
-        raise TypeError("GPU allocations are process-local. Transfer a host copy with .cpu()")
+        raise TypeError("Device and stream allocations are process-local. Transfer a host copy with .cpu()")
 
     def __enter__(self) -> Self:
         self._check_live()
@@ -160,7 +163,7 @@ class DeviceTensor[*Dims](ABC):
             return self
         raise DeviceError("Use .cpu().to(device=..., dtype=...) to change GPU or storage dtype")
 
-    def matmul(self, other, *, transpose_left=False, transpose_right=False) -> DeviceTensor:
+    def matmul(self, other, *, transpose_left=False, transpose_right=False) -> _BufferTensor:
         return self._product(other, transpose_left, transpose_right, None, 1.0, 0.0)
 
     __matmul__ = matmul
@@ -190,7 +193,25 @@ class DeviceTensor[*Dims](ABC):
         return self._dispatch(other, shape, flags, dest, alpha, beta)
 
     @abstractmethod
-    def _dispatch(self, other, shape, flags, dest, alpha, beta) -> DeviceTensor: ...
+    def _dispatch(self, other, shape, flags, dest, alpha, beta) -> _BufferTensor: ...
+
+
+class DeviceTensor[*Dims](_BufferTensor[*Dims]):
+    """Synchronous, process-local GPU storage."""
+    __slots__ = ()
+
+    @abstractmethod
+    def _overwrite(self, values): ...
+
+    def _synchronize(self):
+        # Native Metal products already wait on their own command buffer.
+        self._check_live()
+
+    def matmul(self, other, *, transpose_left=False, transpose_right=False) -> DeviceTensor:
+        return cast(DeviceTensor, super().matmul(other, transpose_left=transpose_left,
+                                                 transpose_right=transpose_right))
+
+    __matmul__ = matmul
 
 
 def upload[*Dims](x: Tensor[*Dims], device: str, *, dtype: DType | str | None = None) -> DeviceTensor[*Dims]:

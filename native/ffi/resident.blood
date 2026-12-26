@@ -62,6 +62,18 @@ pub fn gpu_read(raw: u64, half: i32, mut out: [f32]) -> i32 {
     }
 }
 
+@export("hm_metal_write")
+pub fn gpu_write(raw: u64, half: i32, data: [f32]) -> i32 {
+    if half != 0 && half != 1 { return 1 }
+    provide { MetalSys } {
+        try {
+            let t = borrowed_buffer(raw, [data.len()], half == 1)
+            overwrite(t, data)?
+            0
+        } catch { err => status(err) }
+    }
+}
+
 @export("hm_metal_product")
 pub fn gpu_product(a: u64, ad: [u64], b: u64, bd: [u64], flags: i32, alpha: f32, beta: f32,
         dims: [u64], mut out: [u64]) -> i32 {

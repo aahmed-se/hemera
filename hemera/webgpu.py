@@ -94,13 +94,14 @@ class _Engine:
 
     def upload(self, data):
         return self.device.create_buffer_with_data(
-            data=data, usage=self.usage.STORAGE | self.usage.COPY_SRC)
+            data=data, usage=self.usage.STORAGE | self.usage.COPY_SRC | self.usage.COPY_DST)
 
     def product(self, plan, left, right, dest=None, alpha=1.0, beta=0.0):
         m, n, _, _, batch = plan[:5]
         count = m * n * batch
         if dest is None:
-            dest = self.device.create_buffer(size=count * 4, usage=self.usage.STORAGE | self.usage.COPY_SRC)
+            dest = self.device.create_buffer(size=count * 4, usage=self.usage.STORAGE | self.usage.COPY_SRC |
+                                             self.usage.COPY_DST)
         coeffs = struct.pack("ff", alpha, beta)
         if not all(map(math.isfinite, struct.unpack("ff", coeffs))):
             raise ValueError("Expected finite FP32 coefficients")
@@ -209,6 +210,19 @@ class GPUTensor[*Dims](DeviceTensor[*Dims]):
         values = (array("f", (v for v, in struct.iter_unpack("e", raw[:self.nbytes])))
                   if self._half else array("f", raw))
         return _leaf(self.shape, values)
+
+    def _overwrite(self, values):
+        data = _native.pack_half(values) if self._half else values
+        with _lock:
+            queue = self._engine.device.queue
+            queue.write_buffer(self._live(), 0, memoryview(data).cast("B"))
+            queue.submit([])
+
+    def _synchronize(self):
+        # Capture the fence under the submission lock but wait outside it.
+        with _lock:
+            pending = self._engine.device.queue.on_submitted_work_done_async()
+        pending.sync_wait()
 
     def _dispatch(self, other, shape, flags, dest, alpha, beta):
         plan = _native.resident_plan(self.shape, other.shape, flags)

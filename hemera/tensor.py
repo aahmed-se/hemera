@@ -9,7 +9,7 @@ import random
 from typing import Any, Literal, overload
 from . import _native as native
 from . import dtypes as dt
-from .devices import CPU, Device, DeviceError, DeviceTensor, _WEBGPU, upload
+from .devices import CPU, Device, DeviceError, DeviceTensor, _BufferTensor, _WEBGPU, upload
 from .storage import Storage, strides, contiguous, _profile, acquire_grad, release_grad
 
 _backend = ContextVar("hemera_backend", default="reference")
@@ -128,7 +128,7 @@ def _broadcast_indices(shape, output):
 
 
 def _parse(data, dtype):
-    if isinstance(data, DeviceTensor):
+    if isinstance(data, _BufferTensor):
         raise DeviceError(f"Tensor on {data.device} requires an explicit .cpu() download")
     if isinstance(data, Tensor):
         if data.dtype == dtype:

@@ -62,8 +62,37 @@ pub fn MetalTensor.read(tensor: MetalTensor, mut data: [f32]) needs { MetalSys }
     download(tensor.buffer, mut data)?
 }
 
+// Copy only after validating the complete input, including FP16 narrowing.
+priv fn overwrite(b: BufferView, data: [f32]) needs { MetalSys } fails { Error } {
+    if data.len() != count(b.dims)? { fail Error.Shape }
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        validate_buffer(b)?
+        let dst = MetalSys.mutable_contents(b.handle)
+        if dst.is_null() { fail Error.BackendUnavailable }
+        if b.half {
+            let packed: Vec<u16> = Vec.with_capacity(data.len())
+            for x in data { packed.push(std.f16.to_bits(narrow(x)?)) }
+            let _ = MetalSys.write_half(dst, packed, packed.len() * 2)
+        } else {
+            let _ = MetalSys.write(dst, data, data.len() * 4)
+        }
+    } else { fail Error.BackendUnavailable }
+}
+
+pub fn MetalTensor.write(mut tensor: MetalTensor, data: [f32]) needs { MetalSys } fails { Error } {
+    overwrite(tensor.buffer, data)?
+}
+
 priv fn resident_mm(a: BufferView, b: BufferView, ta: bool, tb: bool)
         -> MetalTensor needs { MetalSys } fails { Error } {
+    let (cmd, result) = submit_mm(a, b, ta, tb)?
+    complete_mm(cmd, move result)?
+}
+
+priv fn submit_mm(a: BufferView, b: BufferView, ta: bool, tb: bool)
+        -> (Object, BufferView) needs { MetalSys } fails { Error } {
     if a.half != b.half { fail Error.Shape }
     if std.os.target() is .MacOs {
         let pool = MetalSys.pool()
@@ -77,10 +106,42 @@ priv fn resident_mm(a: BufferView, b: BufferView, ta: bool, tb: bool)
         defer MetalSys.release(device)
         let handle = require_object(MetalSys.output(device, n * 4, 0))?
         errdefer MetalSys.release(handle)
-        encode_product(device, a.handle, b.handle, handle, p, ta, tb, a.half, 1.0f64, 0.0f64)?
-        return MetalTensor { buffer: BufferView { handle, dims: move dims, half: false } }
+        let cmd = submit_product(device, a.handle, b.handle, handle, p, ta, tb, a.half, 1.0f64, 0.0f64)?
+        return (cmd, BufferView { handle, dims: move dims, half: false })
     }
     fail Error.BackendUnavailable
+}
+
+priv fn complete_mm(cmd: Object, move result: BufferView) -> MetalTensor needs { MetalSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let pool = MetalSys.pool()
+        defer MetalSys.drain(pool)
+        errdefer MetalSys.release(result.handle)
+        finish_product(cmd)?
+        return MetalTensor { buffer: move result }
+    }
+    fail Error.BackendUnavailable
+}
+
+/// A submission owns its inputs until wait. No writer can race the GPU.
+pub linear struct PendingMetal {
+    priv left: MetalTensor, priv right: MetalTensor, priv cmd: Object, priv result: BufferView
+}
+
+pub fn MetalTensor.matmul_async(move a: MetalTensor, move b: MetalTensor, transpose: Transpose = .Neither)
+        -> PendingMetal needs { MetalSys } fails { Error } {
+    errdefer MetalTensor.release(move a)
+    errdefer MetalTensor.release(move b)
+    let (cmd, result) = submit_mm(a.buffer, b.buffer, transpose != .Neither && transpose != .Right,
+        transpose != .Neither && transpose != .Left)?
+    PendingMetal { left: move a, right: move b, cmd, result: move result }
+}
+
+pub fn PendingMetal.wait(move job: PendingMetal) -> MetalTensor needs { MetalSys } fails { Error } {
+    let PendingMetal { left, right, cmd, result } = move job
+    defer MetalTensor.release(move left)
+    defer MetalTensor.release(move right)
+    complete_mm(cmd, move result)?
 }
 
 @derive(Copy, Eq)
