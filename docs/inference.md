@@ -1,6 +1,8 @@
 # Paged KV caching and continuous batching
 
-Hemera 0.35 runs multiple independent prompts in one Blood CPU pass per scheduler tick. The decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
+Hemera 0.36 runs multiple independent prompts in one Blood CPU pass per scheduler tick. The decoder accepts dense FP32 weights, INT8, INT4, NF4 and unmerged LoRA or QLoRA adapters. It takes an inference snapshot at construction. A later training update cannot mix new weights with old cached keys and values.
+
+To use this batcher over HTTP, see the [local inference server](server.md).
 
 ## Try mini-GPT
 

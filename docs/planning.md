@@ -1,6 +1,6 @@
 # Plan a decoder training step
 
-Use the 0.35 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
+Use the 0.36 development checkout and rebuild with `make inplace`. You can inspect a configuration before allocating weights or use the model and optimizer you intend to train. [Indexed device selectors](devices.md) such as `nvidia:1` work in plans and hardware profiles. Offline validation skips adapter discovery.
 
 ## Mini-GPT
 

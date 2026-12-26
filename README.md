@@ -6,7 +6,16 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.35 adds [graph compilation and kernel fusion](docs/compiler.md). Wrap a tensor function with `hm.compile` or use `--compile` for mini-GPT. Execution plans reuse Blood bytecode across batches. The compiler can fuse SwiGLU, weighted RMSNorm and square reductions, including reverse-mode gradients.
+Version 0.36 adds a [local inference server](docs/server.md) with streamed text and chat completions, bounded queues and continuous batching on the Blood CPU backend. Start with the bundled byte-level mini-GPT, packed weights, an adapter or a dense BPE training run.
+
+```sh
+make inplace
+python3.15 -m mini_gpt.serve --port 8000
+```
+
+In another terminal, run `python3.15 -m mini_gpt.client --prompt "The model " --stream`. The bundled model demonstrates the protocol and is too small for conversational use.
+
+Version 0.35 added [graph compilation and kernel fusion](docs/compiler.md). Wrap a tensor function with `hm.compile` or use `--compile` for mini-GPT. Execution plans reuse Blood bytecode across batches. The compiler can fuse SwiGLU, weighted RMSNorm and square reductions, including reverse-mode gradients.
 
 ```sh
 make inplace

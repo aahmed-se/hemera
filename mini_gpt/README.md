@@ -24,13 +24,17 @@ python3.15 -m mini_gpt.finetune --format float32 --out runs/lora --steps 40
 
 The [adapter guide](../docs/adapters.md) explains how to use custom text, select projections, compare storage and load the saved model. Each run validates the reloaded adapter against the held-out corpus.
 
+## Serve the model
+
+Run `python3.15 -m mini_gpt.serve`, then `python3.15 -m mini_gpt.client --stream` from another terminal. See the [server guide](../docs/server.md) for chat, packed weights, BPE runs, profiling and benchmarks. The [Hugging Face import proposal](../docs/huggingface.md) covers a future loader.
+
 ## Compile a training graph
 
 Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient checks. Use `--compile` with `mini_gpt.pretrain` to enable [execution plan reuse and fused kernels](../docs/compiler.md) for a training run.
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.35 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.36 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

@@ -96,13 +96,17 @@ class BPETokenizer:
     def encode(self, text: str) -> list[int]:
         return _native.bpe(bytearray(text, "utf-8"), self._table)
 
+    def token_bytes(self, token: int) -> bytes:
+        """Raw bytes of one piece. A UTF-8 character may span several pieces."""
+        i = operator.index(token)
+        if not 0 <= i < self.vocab_size:
+            raise ValueError(f"Token {i} is outside the vocabulary")
+        return self._pieces[i]
+
     def decode(self, tokens: Iterable[int], *, errors: str = "replace") -> str:
         result = bytearray()
         for token in tokens:
-            i = operator.index(token)
-            if not 0 <= i < self.vocab_size:
-                raise ValueError(f"Token {i} is outside the vocabulary")
-            result.extend(self._pieces[i])
+            result.extend(self.token_bytes(token))
         return result.decode("utf-8", errors=errors)
 
     def save(self, path: str | Path) -> None:

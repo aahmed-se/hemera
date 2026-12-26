@@ -16,6 +16,10 @@ class ByteTokenizer:
         return list(text.encode("utf-8"))
 
     @staticmethod
+    def token_bytes(token: int) -> bytes:
+        return bytes([operator.index(token)])
+
+    @staticmethod
     def decode(tokens) -> str:
         # Generated token sequences may end in the middle of a UTF-8 character.
         return bytes(tokens).decode("utf-8", errors="replace")
