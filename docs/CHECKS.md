@@ -1,12 +1,13 @@
-# Hemera 0.46 development checks
+# Hemera 0.47 development checks
 
 Tested on Apple Silicon with Python 3.15.3 and Blood 0.0.22.
 
 | Check | Result |
 |---|---|
 | Source | 62 native tests and 3 build tests passed. Blood check and lint passed with an upstream Arrow advisory. Pyright reported zero errors and warnings. |
-| Python in 0.46 | 349 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
-| Wheels in 0.46 | Eight wheels passed archive, architecture and 56 ABI export checks. The macOS arm64 wheel passed 327 tests in isolation with 25 skips. The extracted starter passed all 25 focused tests with WebGPU. The remaining targets were cross-built and inspected only. |
+| [Speculative decoding in 0.47](speculative.md) | Four paired 24-token comparisons matched ordinary IDs on an M1 Pro. A 0.6B draft gave 1.12× on Qwen3 4B and 0.98× on 1.7B. Lookup gave 0.90× on a capitals prompt and 1.55× on repetitive output. |
+| Python in 0.47 | 362 passed with Metal and WebGPU available. Two tests required a second device and one required a live RDMA endpoint. All three skipped. |
+| Wheels in 0.47 | Eight wheels passed archive, architecture and 56 ABI export checks. The macOS arm64 wheel passed 338 tests in isolation with 27 skips. The extracted starter passed all 38 focused tests with WebGPU. The remaining targets were cross-built and inspected only. |
 | WebGPU in 0.46 | Naga compiled 402 shader variants to SPIR-V. Four local HTTP requests completed with INT8 KV and a 64-token window. All KV pages were released. |
 | [Inference memory in 0.46](inference-memory.md) | Qwen3 1.7B and 4B matched the memory plan. At 32 fixed 1.7B prefixes, INT8 and INT4 KV preserved 30 and 28 FP32 top predictions respectively. On 4B, WebGPU INT8 KV matched all four greedy predictions on the Blood CPU FP32 KV path. |
 | [Local WebGPU partitions and context benchmarks in 0.44](gguf.md) | SmolLM2 and Qwen3 matched 24 reference predictions on two and three local partitions. Automatic partitioning passed with a synthetic 17,301,504-element projection. SmolLM2 at 2,048 prompt tokens decoded at 38.84 tokens/s, up from 9.10. Naga translated 338 WGSL variants to SPIR-V. |

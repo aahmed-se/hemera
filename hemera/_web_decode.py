@@ -423,6 +423,9 @@ class WebPlan:
                 writes[end] += span.pages[-1]*plan.block + span.start%plan.block
         if hasattr(self, "source"):
             ends = []
+        elif plan.all_rows:
+            # One compact causal span, with an output head at every query.
+            ends = range(n)
         old = plan.spans[0].start if visible is None else self.old
         header = array("I", [n, old, len(ends), self.capacity])
         for values in (plan.tokens, positions, writes, ends, history):

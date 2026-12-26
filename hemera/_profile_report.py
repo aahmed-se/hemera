@@ -41,10 +41,15 @@ def _timeline(events):
     start = min(e["ts"] for e in intervals)
     duration = max(1., max(e["ts"] + e["dur"] for e in intervals) - start)
     rows = {}
+    lanes = {"paged forward": "paged forward", "draft tokens": "draft tokens",
+             "verify draft": "verify draft", "speculative step": "decode step",
+             "resident decoder": "resident"}
+    colors = {"draft tokens": "#6769ad", "verify draft": "#167f77",
+              "decode step": "#24484e", "resident": "#198ead"}
     for e in intervals:
         label = e["args"].get("lane", e["cat"]) if e["cat"] == "stream" else e["cat"]
-        if e["cat"] == "inference" and e["name"] == "paged forward":
-            label = "paged forward"
+        if e["cat"] == "inference":
+            label = lanes.get(e["name"], label)
         rows.setdefault((e["pid"]-1, label), []).append(e)
     height = 45 + len(rows)*27
     pieces = [f'<svg role="img" aria-label="Host timeline by rank and category" viewBox="0 0 1000 {height}">']
@@ -59,6 +64,8 @@ def _timeline(events):
             x = 165 + 780*(e["ts"]-start)/duration
             w = max(.7, 780*e["dur"]/duration)
             color = _COLORS.get(e["cat"], "#767b80")
+            if e["cat"] == "inference":
+                color = colors.get(label, color)
             title = f'Rank {rank} · {e["name"]} · {e["dur"]/1000:.4f} ms'
             pieces.append(f'<rect x="{x:.2f}" y="{y}" width="{w:.2f}" height="16" rx="2" fill="{color}">'
                           f'<title>{escape(title)}</title></rect>')
@@ -87,7 +94,7 @@ def render(path, ranks, events, skew):
     if decode:
         title, unit = "Inference profile", "ticks"
         rate = decode["tokens_per_second"]
-        cards = [("Output tokens", decode["generated"]), ("Tokens per second¹", f"{rate:,.0f}" if rate else "—"),
+        cards = [("Output tokens", decode["generated"]), ("Tokens per second¹", f"{rate:,.2f}" if rate is not None else "—"),
                  ("Peak batch size", decode["peak_batch"]), ("Peak KV pages", decode["peak_pages"])]
     text = [f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>Hemera {title}</title><style>{_STYLE}</style><main><header><b>HEMERA / PROFILER</b>'
@@ -103,6 +110,13 @@ def render(path, ranks, events, skew):
                            [(decode["ticks"], decode["forwarded"], decode["replays"], _ms(decode["p50_us"]),
                              _ms(decode["p95_us"]), _size(first["peak_process_bytes"]))]))
         text.append("</section><p>¹ Generated tokens divided by time inside captured scheduler ticks, including prefill. Peak RSS covers the process lifetime.</p>")
+        if decode.get("speculative_steps"):
+            rate = decode["acceptance_rate"]
+            text.append("<h2>Speculative decoding</h2><section>")
+            text.append(_table(["Verified blocks", "Proposed", "Accepted", "Discarded", "Acceptance"],
+                               [(decode["verification_steps"], decode["proposed"], decode["accepted"],
+                                 decode["discarded"], f"{rate:.1%}" if rate is not None else "—")]))
+            text.append("</section><p>Discarded counts include all proposals after the first mismatch.</p>")
         if decode.get("mesh_ranks"):
             text.append("<h2>Tensor parallelism</h2><section>")
             text.append(_table(["Ranks", "Sum reductions", "Logical collective bytes"],

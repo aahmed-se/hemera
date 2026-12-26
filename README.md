@@ -6,10 +6,13 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Hemera 0.46 runs GGUF and SafeTensors text decoders on CPU, WebGPU and native Metal. [Plan model memory](docs/inference-memory.md) before loading a checkpoint. You can place leading layers and their KV pages on CPU, compress KV on CPU and WebGPU, or limit each query to a rolling window. FP32 KV and full causal attention remain the defaults. Use Python 3.15+ and Blood ABI 16. No CUDA runtime is required.
+Hemera 0.47 adds [speculative decoding](docs/speculative.md) for single requests. Try prompt lookup on repetitive text or a smaller model with the same token IDs. The target checks several predictions in one pass. Use the paired benchmark to check speed and exact output IDs on your own prompts.
+
+Hemera runs GGUF and SafeTensors text decoders on CPU, WebGPU and native Metal. [Plan model memory](docs/inference-memory.md) before loading a checkpoint. You can place leading layers and their KV pages on CPU, compress KV on CPU and WebGPU, or limit each query to a rolling window. FP32 KV and full causal attention remain the defaults. Use Python 3.15+ and Blood ABI 16. No CUDA runtime is required.
 
 ```sh
 make inplace
+python3.15 -m mini_gpt.speculate ./model.gguf --draft lookup --tokens 24 --repeats 3
 python3.15 -m mini_gpt.pretrained ./model.gguf --device auto --kv-dtype int8 --memory-budget 2GiB --offload auto --plan-only
 python3.15 -m mini_gpt.pretrained ./model.gguf --mesh cpu cpu cpu --prompt "The capital of France is" --tokens 8
 python3.15 -m mini_gpt.pretrained ./model.gguf --mesh webgpu --kv-dtype float16 --prompt "The capital of France is" --tokens 8

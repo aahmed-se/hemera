@@ -23,7 +23,10 @@ class Span:
 class PagePlan:
     """Stage unique rows in dependency order. No published metadata is mutated."""
 
-    def __init__(self, live, batch, block, capacity, sharing, window=0):
+    def __init__(self, live, batch, block, capacity, sharing, window=0, *, all_rows=False):
+        if all_rows and sharing:
+            raise ValueError("Verification requires unshared query rows")
+        self.all_rows = all_rows
         self.window = window
         # Equal suffixes from different absolute positions or ancestors
         # must never alias. Explicit forks still share their stored pages.
@@ -102,6 +105,10 @@ class PagePlan:
             self.last.append(endings[end])
         self.refs = Counter(p for entry in self.live.values() for p in entry.pages)
 
+    @property
+    def output_rows(self):
+        return len(self.tokens) if self.all_rows else len(self.spans)
+
     def requests(self):
         out = array("Q", [len(self.spans)])
         for span in self.spans:
@@ -127,14 +134,14 @@ class PagePlan:
                 raise ValueError("One attention row exceeds the device limit")
             while pos < stop:
                 count = min(stop-pos, entries//stop)
-                tile = PagePlan({}, [], self.block, self.capacity, False, self.window)
+                tile = PagePlan({}, [], self.block, self.capacity, False, self.window, all_rows=self.all_rows)
                 tile.spans = [Span(pos, count, span.pages, span.readonly, span.base)]
                 tile.tokens = self.tokens[offset:offset+count]
                 if not offset:
                     tile.copies = self.copies
                 offset += count
                 pos += count
-                yield tile, pos == stop
+                yield tile, self.all_rows or pos == stop
 
     def indices(self, *, compact=False):
         """Map each query to visible rows, gathering a shared history only once."""

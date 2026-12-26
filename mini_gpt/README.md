@@ -10,6 +10,10 @@ Pass a [GGUF file](../docs/gguf.md) directly to `python3.15 -m mini_gpt.pretrain
 
 See the [checkpoint guide](../docs/huggingface.md) for supported models and tokenizers. For a local SmolLM2-135M-Instruct directory run `python3.15 -m mini_gpt.pretrained ./smollm --mesh cpu cpu cpu --chat --prompt "What is the capital of France?" --tokens 12`. To expose it on loopback use `python3.15 -m mini_gpt.serve --hf ./smollm --mesh cpu cpu cpu`. The small demo and its training corpus are independent of these external weights.
 
+## Compare speculative decoding
+
+Run `python3.15 -m mini_gpt.speculate ./model.gguf --draft lookup --tokens 24 --repeats 3` to compare against ordinary generation. For a smaller draft model, replace `lookup` with a compatible checkpoint path. Add `--device webgpu --profile runs/speculative` for a separate trace. The [guide](../docs/speculative.md) covers token IDs, sampling, memory and when drafting helps.
+
 ## GPU inference
 
 Run `python3.15 -m mini_gpt.generate --device metal --format int4 --kv-dtype float16 --profile profiles/gpu` on a supported Mac. For a local HTTP endpoint, run `python3.15 -m mini_gpt.serve --device metal`. Replace `metal` with `webgpu`, `nvidia:0` or `vulkan:0` for a compatible device and the optional WebGPU extra. The [GPU guide](../docs/gpu-inference.md) covers packed weights, storage precision and profiling. Run `python3.15 -m mini_gpt.compare_prefix` to compare four prompts with and without live prefix sharing. Use `--no-share-prefix` with the generator or HTTP server for isolated pages.
@@ -46,7 +50,7 @@ Run `python3.15 -m mini_gpt.compare_compile` for paired timings and gradient che
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.46 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.47 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2

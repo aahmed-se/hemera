@@ -537,7 +537,19 @@ class ParallelLM:
             raise ValueError("Pass token IDs for a model without a tokenizer")
         return self.tokenizer.encode(text)
 
-    def stream(self, prompt, max_tokens=32, **sampling):
+    def stream(self, prompt, max_tokens=32, *, draft=None, draft_tokens=3, adaptive=True, **sampling):
+        """Stream verified text fragments or IDs, optionally using a draft model or "lookup"."""
+        if draft is not None:
+            from .speculative import SpeculativeDecoder
+
+            decoder = SpeculativeDecoder(
+                self, draft, draft_tokens=draft_tokens, adaptive=adaptive, page_size=sampling.pop("page_size", 16)
+            )
+            yield from decoder.stream(prompt, max_tokens, **sampling)
+            return
+        yield from self._stream(prompt, max_tokens, **sampling)
+
+    def _stream(self, prompt, max_tokens, **sampling):
         """Yield complete UTF-8 fragments for text or individual IDs for a token prompt."""
         import codecs
         from .inference import ContinuousBatcher
@@ -569,7 +581,15 @@ class ParallelLM:
 
         return generate_batch(self, prompts, max_new_tokens, **options)
 
-    def generate(self, prompt, max_new_tokens=32, **options):
+    def generate(self, prompt, max_new_tokens=32, *, draft=None, draft_tokens=3, adaptive=True, **options):
+        """Generate from a single prompt. Pass draft="lookup" or a compatible ParallelLM to speculate."""
+        if draft is not None:
+            from .speculative import SpeculativeDecoder
+
+            decoder = SpeculativeDecoder(
+                self, draft, draft_tokens=draft_tokens, adaptive=adaptive, page_size=options.pop("page_size", 16)
+            )
+            return decoder.generate(prompt, max_new_tokens, **options)
         text = isinstance(prompt, str)
         ids = self._encode(prompt) if text else list(prompt)
         answer = self.generate_batch([ids], max_new_tokens, **options)[0]
@@ -991,7 +1011,7 @@ class MeshState:
     def _tile(self, plan):
         model = self.model
         c = model.config
-        batch = len(plan.spans)
+        batch = plan.output_rows
         _shape((batch, c.vocab_size))
         x = _native.zeros(len(plan.tokens) * c.width)
         # Gather only the requested rows, once per touched vocabulary chunk.
@@ -1058,11 +1078,14 @@ class MeshState:
                     _native.accumulate(x, total)
                 self.reductions += int(count > 1)
                 self.collective_bytes += elapsed_bytes
-        last = array("f")
-        end = 0
-        for span in plan.spans:
-            end += span.count * c.width
-            last.extend(x[end - c.width : end])
+        if plan.all_rows:
+            last = x
+        else:
+            last = array("f")
+            end = 0
+            for span in plan.spans:
+                end += span.count * c.width
+                last.extend(x[end - c.width : end])
         h = _native.mesh_norm(last, model._final, c.eps)
         logits = _native.zeros(batch * c.vocab_size)
 

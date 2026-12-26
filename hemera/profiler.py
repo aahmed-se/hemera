@@ -204,7 +204,7 @@ class Profile:
                     traffic[k] += fields[k]
             if event["cat"] == "training" and "tokens" in fields:
                 steps.append(dict(duration_us=event["dur"], **fields))
-        batches = [e for e in events if e["cat"] == "inference" and e["name"] == "continuous batch"
+        batches = [e for e in events if e["cat"] == "inference" and e["name"] in ("continuous batch", "speculative step")
                    and {"generated", "forwarded", "replays", "pages", "sequences"} <= e["args"].keys()
                    and "error" not in e["args"]]
         inference: dict[str, Any] = {}
@@ -218,6 +218,15 @@ class Profile:
                              peak_batch=max(b["args"]["sequences"] for b in batches),
                              tokens_per_second=emitted * 1e6 / sum(durations) if sum(durations) else None,
                              p50_us=_percentile(durations, .5), p95_us=_percentile(durations, .95))
+            speculation = [b["args"] for b in batches if b["name"] == "speculative step"
+                           and {"proposed", "accepted"} <= b["args"].keys()]
+            if speculation:
+                proposed = sum(s["proposed"] for s in speculation)
+                accepted = sum(s["accepted"] for s in speculation)
+                inference.update(speculative_steps=len(speculation), proposed=proposed,
+                                 accepted=accepted, discarded=proposed-accepted,
+                                 verification_steps=sum(s["proposed"] > 0 for s in speculation),
+                                 acceptance_rate=accepted/proposed if proposed else None)
             resident = [e["args"] for e in events if e["cat"] == "inference"
                         and e["name"] == "resident decoder" and "error" not in e["args"]
                         and {"device", "input_bytes", "output_bytes"} <= e["args"].keys()]

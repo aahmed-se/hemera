@@ -96,7 +96,7 @@ class _MetalPlan:
             _native.decode_fork(self.store[1::2], runs, self.stride)
         self.tokens._overwrite(_bits(plan.tokens))
         self.pos._overwrite(array("f", positions))
-        self.last._overwrite(_bits(ends))
+        self.last._overwrite(_bits(range(len(positions)) if plan.all_rows else ends))
         if self.history is not None:
             self.history._overwrite(_bits(history + [history[0]]*(self.old-len(history))))
         # Each query sees its own causal path through the union of live rows.
@@ -196,13 +196,13 @@ class GPUDecoder:
                 if tile is plan:
                     return result
                 rows.extend(result._read())
-        return _leaf((len(plan.spans), 1 if greedy else self.config.vocab_size), rows)
+        return _leaf((plan.output_rows, 1 if greedy else self.config.vocab_size), rows)
 
     def _run(self, plan, greedy, *, emit=True):
         compact = self.device != METAL and len(plan.spans) == 1
         positions, writes, ends, history, visible = plan.indices(compact=compact)
         history_rows = plan.spans[0].start if compact else len(history)
-        n, batch = len(positions), len(ends)
+        n, batch = len(positions), plan.output_rows
         # A growing history reuses the same plan until the next bucket.
         requested = max(self.min_history, history_rows)
         old = min(self.capacity, 1 << (requested-1).bit_length()) if requested else 0
