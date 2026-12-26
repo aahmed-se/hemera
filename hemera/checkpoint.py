@@ -1,5 +1,6 @@
 """Versioned JSON training checkpoints and Safetensors model weights."""
 from array import array
+from copy import copy
 from dataclasses import asdict
 import json
 import math
@@ -9,7 +10,7 @@ from pathlib import Path
 from ._files import atomic_write
 from .safetensors import load_safetensors, save_safetensors
 from . import dtypes as dt
-from .optim import Adam, AdamW, SGD
+from .optim import Adam, AdamW, Muon, MuonWithAdamW, SGD
 from .nn.decoder import CausalLM
 from .tensor import Tensor, _shape, _leaf, _rng
 
@@ -94,6 +95,11 @@ def _names(model, optimizer):
 
 def _optimizer_record(model, optimizer, *, store=lambda values: values.tolist()):
     optimizer._validate()
+    options: dict[str, object]
+    if isinstance(optimizer, MuonWithAdamW):
+        return dict(kind=type(optimizer).__name__, names=_names(model, optimizer), ratio=optimizer._ratio,
+                    muon=_optimizer_record(model, optimizer.muon, store=store),
+                    adamw=_optimizer_record(model, optimizer.adamw, store=store))
     if isinstance(optimizer, Adam):
         options = dict(lr=optimizer.lr, betas=optimizer.betas, eps=optimizer.eps)
         if isinstance(optimizer, AdamW):
@@ -102,8 +108,11 @@ def _optimizer_record(model, optimizer, *, store=lambda values: values.tolist())
         for p in optimizer.params:
             state = optimizer.moments.get(p)
             slots.append(None if state is None else [store(state[0]), store(state[1]), state[2]])
-    elif isinstance(optimizer, SGD):
+    elif isinstance(optimizer, (SGD, Muon)):
         options = dict(lr=optimizer.lr, momentum=optimizer.momentum)
+        if isinstance(optimizer, Muon):
+            options.update(nesterov=optimizer.nesterov, ns_steps=optimizer.ns_steps, eps=optimizer.eps,
+                           weight_decay=optimizer.weight_decay, adjust_lr_fn=optimizer.adjust_lr_fn)
         slots = [store(optimizer.velocity[p]) if p in optimizer.velocity else None for p in optimizer.params]
     else:
         raise TypeError("Unsupported optimizer")
@@ -129,6 +138,19 @@ def _restore_optimizer(record, model, optimizer, *, read=_floats):
     if (not isinstance(record, dict) or record.get("kind") != type(optimizer).__name__
             or record.get("names") != _names(model, optimizer)):
         raise ValueError("Optimizer type or parameter order mismatch")
+    if isinstance(optimizer, MuonWithAdamW):
+        fresh = copy(optimizer)
+        muon = _restore_optimizer(record.get("muon"), model, optimizer.muon, read=read)
+        adamw = _restore_optimizer(record.get("adamw"), model, optimizer.adamw, read=read)
+        if not isinstance(muon, Muon) or not isinstance(adamw, AdamW):
+            raise ValueError("Invalid optimizer groups")
+        fresh.muon, fresh.adamw = muon, adamw
+        ratio = record.get("ratio")
+        if isinstance(ratio, bool) or not isinstance(ratio, (float, int)) or not 0 <= ratio < math.inf:
+            raise ValueError("Invalid saved Muon learning rate ratio")
+        fresh._ratio = ratio
+        fresh._validate()
+        return fresh
     slots = record.get("slots")
     if not isinstance(slots, list) or len(slots) != len(optimizer.params):
         raise ValueError("Invalid optimizer state")
@@ -148,7 +170,7 @@ def _restore_optimizer(record, model, optimizer, *, read=_floats):
             if any(v < 0 for v in second):
                 raise ValueError("Negative Adam second moment")
             fresh.moments[p] = [read(slot[0], n), second, slot[2]]
-        elif isinstance(fresh, SGD):
+        elif isinstance(fresh, (SGD, Muon)):
             fresh.velocity[p] = read(slot, n)
     return fresh
 

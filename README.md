@@ -6,7 +6,9 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-The 0.21 [resident decoder](mini_gpt/resident.py) takes integer token IDs and trains with tied embeddings, RMSNorm, rotary attention, SwiGLU and masked token loss. [Training on a stream](docs/resident-training.md) keeps the forward pass, gradients, parameters and AdamW moments on the selected device. Try `--device metal` on a compatible Mac or `--device nvidia:0` with the WebGPU extra and an NVIDIA Vulkan driver.
+Version 0.22 adds [Muon with AdamW](docs/muon.md) for mini-GPT. Use `--optimizer muon` for hidden projection matrices and keep AdamW for embeddings, normalization weights and the output head. AdamW remains the default. Run `python3 -m mini_gpt.compare_optimizers` to compare held-out loss, throughput and optimizer state on the same training batches.
+
+The [resident decoder](mini_gpt/resident.py) takes integer token IDs and trains with tied embeddings, RMSNorm, rotary attention, SwiGLU and masked token loss. [Training on a stream](docs/resident-training.md) keeps the forward pass, gradients, parameters and optimizer buffers on the selected device. Try `--device metal` on a compatible Mac or `--device nvidia:0` with the WebGPU extra and an NVIDIA Vulkan driver.
 
 Build with Python 3.15+ and Blood 0.0.22. Try the [double-buffered pipeline](examples/pipeline.py) and the resident training example on CPU first. The remaining commands [estimate training memory](docs/planning.md), then [train and resume mini-GPT](docs/pretraining.md) on the bundled corpus. That general trainer still uses the synchronous host tape.
 
@@ -78,7 +80,7 @@ For a native training loop, run `blood run hemera.language.main`. The [Blood exa
 | Area | Start here |
 |---|---|
 | Tensor shapes | [Checked dimensions](examples/typed.py), [batched matrix products](examples/batched.py) and broadcasting |
-| Neural networks | [Dense classifiers](examples/classify.py), [convolutions](examples/vision.py), [transformers](examples/transformer.py), SGD, Adam and AdamW |
+| Neural networks | [Dense classifiers](examples/classify.py), [convolutions](examples/vision.py), [transformers](examples/transformer.py), SGD, Adam, AdamW and [Muon](docs/muon.md) |
 | Language models | [Causal decoding](docs/language-models.md), rotary positions, grouped-query attention, RMSNorm, SwiGLU and tied embeddings |
 | Execution | [Streaming attention](native/nn/streaming.blood), [resident buffers](examples/resident.py), FP16 matrix inputs and [local data parallelism](docs/execution.md) |
 | Packaging | [Build Python wheels](docs/build.md#cross-compilation) for macOS, Windows and Linux with glibc or musl on x86-64 and ARM64 |

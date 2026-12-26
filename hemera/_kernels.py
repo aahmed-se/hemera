@@ -31,10 +31,16 @@ class Op(IntEnum):
     SCATTER = 17
     NLL = 18
     NLL_BACK = 19
+    MUON = 20   # Metal computes the whole direction as one graph.
+    UNIT = 21   # CPU and WebGPU use existing stream products after normalization.
 
 
 def _reference(op, rows, cols, x, p):
     match op:
+        case Op.UNIT:
+            data = x[0]._read()
+            denom = max(sqrt(_native.norm2(data)), p[0])
+            return _leaf(x[0].shape, array("f", (v / denom for v in data)))
         case Op.LINEAR:
             return x[0] * p[0] + x[1] * p[1]
         case Op.MUL:
@@ -205,6 +211,39 @@ def _body(op):
     """
 
 
+# One workgroup owns a matrix. Reduce the maximum first to avoid squaring
+# unscaled gradients, then divide by the clamped Frobenius norm on device.
+_UNIT = """
+var<workgroup> scratch: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) lane: u32) {
+    var peak = p.a;
+    for (var i=lane; i<p.n; i+=256u) { peak = max(peak, abs(x[i])); }
+    scratch[lane] = peak;
+    workgroupBarrier();
+    for (var step=128u; step>0u; step/=2u) {
+        if (lane < step) { scratch[lane] = max(scratch[lane], scratch[lane+step]); }
+        workgroupBarrier();
+    }
+    let scale = scratch[0];
+    workgroupBarrier();
+    var total = 0.0;
+    for (var i=lane; i<p.n; i+=256u) {
+        let v = x[i] / scale;
+        total += v*v;
+    }
+    scratch[lane] = total;
+    workgroupBarrier();
+    for (var step=128u; step>0u; step/=2u) {
+        if (lane < step) { scratch[lane] += scratch[lane+step]; }
+        workgroupBarrier();
+    }
+    let denom = max(sqrt(scratch[0]), p.a / scale);
+    for (var i=lane; i<p.n; i+=256u) { dst[i] = (x[i] / scale) / denom; }
+}
+"""
+
+
 @lru_cache(maxsize=64)
 def _pipeline(engine, op, count):
     def element(name):
@@ -217,6 +256,8 @@ def _pipeline(engine, op, count):
     @group(0) @binding(0) var<storage,read> p: Params;
     {' '.join(buffers)}
     @group(0) @binding({count+1}) var<storage,read_write> dst: array<f32>;
+    """
+    source += _UNIT if op == Op.UNIT else f"""
     @compute @workgroup_size(64)
     fn main(@builtin(global_invocation_id) pos: vec3<u32>) {{
         let i = pos.y * p.width + pos.x;
@@ -236,7 +277,7 @@ def _webgpu(engine, op, rows, cols, buffers, params, dst):
         count = cols
     else:
         count = rows * cols
-    groups = (count + 63) // 64
+    groups = 1 if op == Op.UNIT else (count + 63) // 64
     width = min(groups, engine.limit)
     header = engine.upload(struct.pack("4I4f", rows, cols, count, width * 64, *params, *([0.] * (4-len(params)))))
     engine.dispatch(pipeline, (header, *buffers, dst), width, (groups + width - 1) // width)

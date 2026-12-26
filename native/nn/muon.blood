@@ -1,0 +1,85 @@
+namespace hemera
+
+/// FP32 Muon for a single matrix. Keep one velocity buffer per weight.
+@derive(Copy)
+pub struct MuonConfig {
+    pub momentum: f32 = 0.95f32,
+    pub nesterov: bool = true,
+    pub ns_steps: u64 = 5,
+    pub eps: f32 = 0.0000001f32,
+    pub decay: f32 = 0.01f32,
+    pub match_rms: bool = false
+}
+
+priv fn muon_rate(rows: u64, cols: u64, lr: f32, cfg: MuonConfig) -> f32 fails { Error } {
+    if !lr.is_finite() || lr < 0.0f32 || !cfg.eps.is_finite() || cfg.eps <= 0.0f32 ||
+            cfg.ns_steps == 0 || cfg.ns_steps > 100 || cfg.decay < 0.0f32 ||
+            !(lr * cfg.decay).is_finite() || !(cfg.momentum >= 0.0f32 && cfg.momentum < 1.0f32) {
+        fail Error.InvalidOptimizer
+    }
+    let rate = lr
+    if cfg.match_rms {
+        let dim = if rows > cols { rows } else { cols }
+        rate *= 0.2f32 * std.f32.sqrt(dim.to_f32())
+    } else if rows > cols {
+        rate *= std.f32.sqrt(rows.to_f32() / cols.to_f32())
+    }
+    if !rate.is_finite() { fail Error.InvalidOptimizer }
+    rate
+}
+
+// Form the smaller square Gram matrix regardless of the stored orientation.
+// Reuse X and the polynomial output across iterations. No explicit transpose.
+priv fn orthogonalize(mut x: Matrix, cfg: MuonConfig) needs { Compute } fails { Error } {
+    let norm = std.f64.sqrt(squared_norm(x.data)?)
+    let denom = if norm > cfg.eps.to_f64() { norm } else { cfg.eps.to_f64() }
+    for v in mut x.data { v = (v.to_f64() / denom).to_f32() }
+    let tall = x.dims[0] > x.dims[1]
+    for _i in 0..cfg.ns_steps {
+        let gram = Compute.gemm(x, x, Gemm { ta: tall, tb: !tall })?
+        let poly = Compute.gemm(gram, gram, Gemm {})?
+        for i in 0..poly.data.len() {
+            poly.data[i] = 2.0315f32 * poly.data[i] - 4.775f32 * gram.data[i]
+        }
+        let delta = if tall { Compute.gemm(x, poly, Gemm {})? } else { Compute.gemm(poly, x, Gemm {})? }
+        for i in 0..x.data.len() { x.data[i] = 3.4445f32 * x.data[i] + delta.data[i] }
+    }
+}
+
+pub fn muon(mut weight: [f32], grad: [f32], mut velocity: [f32], rows: u64, cols: u64,
+        lr: f32, config: MuonConfig = MuonConfig {}) needs { Compute } fails { Error } {
+    let n = size(rows, cols)?
+    if weight.len() != n || grad.len() != n || velocity.len() != n { fail Error.Shape }
+    let rate = muon_rate(rows, cols, lr, config)?
+    let mu = config.momentum
+    let mix = 1.0f32 - mu
+    let direction = zeros([rows, cols])?
+    for i in 0..n {
+        let m = mu * velocity[i] + mix * grad[i]
+        direction.data[i] = if config.nesterov { mu * m + mix * grad[i] } else { m }
+    }
+    orthogonalize(mut direction, config)?
+    let shrink = 1.0f32 - lr * config.decay
+    for i in 0..n {
+        velocity[i] = mu * velocity[i] + mix * grad[i]
+        weight[i] = shrink * weight[i] - rate * direction.data[i]
+    }
+}
+
+@export("hm_muon")
+pub fn update_muon(mut weight: [f32], grad: [f32], mut velocity: [f32],
+        rows: u64, cols: u64, lr: f32, mu: f32, decay: f32, eps: f32, steps: u64, flags: i32, mode: i32) -> i32 {
+    if flags < 0 || flags > 3 { return 8 }
+    let cfg = MuonConfig { momentum: mu, nesterov: flags & 1 != 0, ns_steps: steps,
+        eps, decay, match_rms: flags & 2 != 0 }
+    try {
+        if mode == 0 {
+            provide { Reference } { muon(mut weight, grad, mut velocity, rows, cols, lr, cfg)? }
+        } else if mode == 3 {
+            provide { std.tasks.PoolTasks, Parallel } { muon(mut weight, grad, mut velocity, rows, cols, lr, cfg)? }
+        } else if mode == 1 && std.os.macos() {
+            provide { Apple, Accelerate } { muon(mut weight, grad, mut velocity, rows, cols, lr, cfg)? }
+        } else { return 6 }
+        0
+    } catch { err => status(err) }
+}

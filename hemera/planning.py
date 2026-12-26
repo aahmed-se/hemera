@@ -9,7 +9,7 @@ from .dtypes import DType, float32, float16, bfloat16
 from .devices import Device, _WEBGPU
 from .nn.decoder import CausalLM, DecoderConfig, _stock
 from .nn.modules import Linear
-from .optim import Adam, AdamW, SGD
+from .optim import Adam, AdamW, Muon, MuonWithAdamW, SGD
 from .tensor import _LIMIT, _mixed, get_backend
 
 _CPU = ("reference", "parallel", "accelerate")
@@ -186,26 +186,50 @@ def _model_config(model):
 
 def _optimizer_bytes(model, optimizer, weights):
     if isinstance(optimizer, str):
+        if optimizer == "muon":
+            cfg = model if isinstance(model, DecoderConfig) else model.config
+            hidden = sum(k * m * n for k, m, n in _hidden_projections(cfg))
+            return 2 * weights - 4 * hidden
         if optimizer not in ("sgd", "adam", "adamw"):
-            raise ValueError("Expected sgd, adam or adamw")
+            raise ValueError("Expected sgd, adam, adamw or muon")
         return 0 if optimizer == "sgd" else 2 * weights
-    if type(optimizer) not in (SGD, Adam, AdamW) or not isinstance(model, CausalLM):
+    if type(optimizer) not in (SGD, Adam, AdamW, Muon, MuonWithAdamW) or not isinstance(model, CausalLM):
         raise TypeError("An optimizer instance requires its CausalLM")
     optimizer._validate()
     if not set(optimizer.params).issubset(model.parameters()):
         raise ValueError("Optimizer contains parameters outside the model")
+    if isinstance(optimizer, MuonWithAdamW):
+        return sum(p.nbytes for p in optimizer.muon.params) + 2 * sum(p.nbytes for p in optimizer.adamw.params)
+    if isinstance(optimizer, Muon):
+        return sum(p.nbytes for p in optimizer.params)
     slots = int(optimizer.momentum != 0) if isinstance(optimizer, SGD) else 2
     return slots * sum(p.nbytes for p in optimizer.params)
 
 
-def _projections(cfg):
+def _hidden_projections(cfg):
     # (number of matrices, input width, output width)
     d, layers = cfg.width, cfg.layers
     yield 2 * layers, d, d
     yield 2 * layers, d, d // cfg.heads * cfg.kv_heads
     yield 2 * layers, d, cfg.hidden
     yield layers, cfg.hidden, d
-    yield 1, d, cfg.vocab_size
+
+
+def _projections(cfg):
+    yield from _hidden_projections(cfg)
+    yield 1, cfg.width, cfg.vocab_size
+
+
+def _muon_workspace(cfg, optimizer):
+    if optimizer == "muon":
+        shapes = ((m, n) for _, m, n in _hidden_projections(cfg))
+    elif isinstance(optimizer, (MuonWithAdamW, Muon)):
+        group = optimizer.muon if isinstance(optimizer, MuonWithAdamW) else optimizer
+        shapes = (p.shape for p in group.params)
+    else:
+        return 0
+    # Updated parameter copy, direction, GEMM output, packed transpose and two Gram buffers.
+    return 4 * max(4 * m * n + 2 * min(m, n)**2 for m, n in shapes)
 
 
 def _gpu_buffers(cfg, batch, tokens, precision, accumulation, device):
@@ -252,7 +276,7 @@ def _expanded_tape(cfg, tokens, steps, precision, gpu):
     return 4 * leaves, 4 * values
 
 
-def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | str = "adamw",
+def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | Muon | MuonWithAdamW | str = "adamw",
          device: Hardware | str | None = None, batch_size: int = 1, sequence_length: int | None = None,
          accumulation_steps: int = 1, checkpoint_blocks: bool | None = None,
          precision: DType | str | None = None) -> TrainingPlan:
@@ -300,6 +324,7 @@ def plan(model: CausalLM | DecoderConfig, *, optimizer: SGD | Adam | str = "adam
         extra, activations = _expanded_tape(cfg, tokens, steps, dtype, gpu)
     # Keep temporary projection gradients and a live activation adjoint.
     scratch += 4 * (tokens * max(cfg.width, cfg.hidden) + largest_weight * (batch_size if batched else 1))
+    scratch += _muon_workspace(cfg, optimizer)
     cached, workspace, largest, sent, received = (
         _gpu_buffers(cfg, batch_size, tokens, dtype, accumulation_steps, hw.device) if gpu else (0,) * 5)
     return TrainingPlan(

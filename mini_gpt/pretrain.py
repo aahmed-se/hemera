@@ -1,4 +1,4 @@
-"""Cache training tokens once and resume AdamW at an exact update boundary."""
+"""Cache training tokens once and resume AdamW or hybrid Muon at an update boundary."""
 import argparse
 from dataclasses import asdict, dataclass, replace
 import hashlib
@@ -19,6 +19,8 @@ class RunPlan:
     pack: bool
     checkpoint_blocks: bool
     tokenizer_sha256: str
+    optimizer: str = "adamw"
+    muon_lr: float = 0.02
 
 
 def decoder(vocab_size: int, preset: str):
@@ -38,10 +40,10 @@ def documents(text, arrow, column):
             yield from lines
 
 
-def preflight(args, cfg, batch_size, accumulation, checkpoint_blocks):
+def preflight(args, cfg, batch_size, accumulation, checkpoint_blocks, optimizer):
     budget = None if args.memory_mib is None else args.memory_mib * 2**20
     hardware = hm.Hardware(args.backend, host_bytes=budget, host_reserve_bytes=args.reserve_mib * 2**20)
-    estimate = hm.plan(cfg, optimizer="adamw", device=hardware, batch_size=batch_size,
+    estimate = hm.plan(cfg, optimizer=optimizer, device=hardware, batch_size=batch_size,
                        accumulation_steps=accumulation, checkpoint_blocks=checkpoint_blocks)
     if args.plan_only or budget is not None:
         print(estimate.memory_report(), flush=True)
@@ -55,12 +57,14 @@ def prepare(args):
     if args.accumulate < 1 or args.batch_size < 1 or not 0 <= args.workers <= 64:
         raise ValueError("Invalid batch size, accumulation or worker count")
     schedule = hm.LRSchedule(args.lr, args.total_steps, args.warmup, minimum=args.lr / 10)
+    if args.optimizer == "muon" and not (args.lr > 0 and 0 < args.muon_lr <= 3.40282346e38):
+        raise ValueError("Hybrid Muon needs positive peak learning rates")
     if not 256 <= args.vocab_size <= 8192:
         raise ValueError("Choose a vocabulary size from 256 to 8192")
     tokenizer = hm.BPETokenizer.train(documents(args.text, args.arrow, args.column),
                                       vocab_size=args.vocab_size, max_bytes=65536)
     cfg = decoder(tokenizer.vocab_size, args.preset)
-    preflight(args, cfg, args.batch_size, args.accumulate, args.checkpoint_blocks)
+    preflight(args, cfg, args.batch_size, args.accumulate, args.checkpoint_blocks, args.optimizer)
     if args.plan_only:
         return None
     path.mkdir(parents=True, exist_ok=True)
@@ -69,7 +73,7 @@ def prepare(args):
     tokenizer.save(path / "tokenizer.json")
     digest = hashlib.sha256((path / "tokenizer.json").read_bytes()).hexdigest()
     plan = RunPlan(asdict(cfg), args.batch_size, args.accumulate, asdict(schedule),
-                   args.pack, args.checkpoint_blocks, digest)
+                   args.pack, args.checkpoint_blocks, digest, args.optimizer, args.muon_lr)
     (path / "plan.json").write_text(json.dumps(asdict(plan), indent=2), encoding="utf-8")
     return plan
 
@@ -81,7 +85,7 @@ def train(args):
         if hashlib.sha256((root / "tokenizer.json").read_bytes()).hexdigest() != plan.tokenizer_sha256:
             raise ValueError("Tokenizer differs from the saved run plan")
         preflight(args, hm.nn.DecoderConfig(**plan.config), plan.batch_size, plan.accumulation,
-                  plan.checkpoint_blocks)
+                  plan.checkpoint_blocks, plan.optimizer)
         if args.plan_only:
             return
     else:
@@ -95,20 +99,28 @@ def train(args):
     hm.manual_seed(7)
     model = hm.nn.CausalLM(cfg, checkpoint_blocks=plan.checkpoint_blocks)
     schedule = hm.LRSchedule(**plan.schedule)
-    optimizer = hm.optim.AdamW(model.parameters(), lr=schedule.peak, betas=(0.9, 0.95))
+    if plan.optimizer == "muon":
+        optimizer = hm.optim.MuonWithAdamW.for_decoder(model, lr=schedule.peak, muon_lr=plan.muon_lr)
+    elif plan.optimizer == "adamw":
+        optimizer = hm.optim.AdamW(model.parameters(), lr=schedule.peak, betas=(0.9, 0.95))
+    else:
+        raise ValueError("Invalid optimizer in training plan")
     trainer = hm.Trainer(model, optimizer, dataset, schedule=schedule,
                          accumulation_steps=plan.accumulation)
     checkpoint = root / "trainer.safetensors"
     if args.resume:
         trainer.load(checkpoint)
     print(f"{sum(p.numel() for p in model.parameters()):,} parameters, {dataset.token_count:,} cached IDs, "
-          f"{hm.get_backend()} CPU", flush=True)
+          f"{hm.get_backend()} CPU, {type(optimizer).__name__}", flush=True)
     remaining = args.steps
     while remaining:
         chunk = min(remaining, args.save_every)
         losses = trainer.train(chunk)
         trainer.save(checkpoint)
-        print(f"Update {trainer.step}   Targets {trainer.tokens:,}   LR {optimizer.lr:.6g}   "
+        rates = f"LR {optimizer.lr:.6g}"
+        if isinstance(optimizer, hm.optim.MuonWithAdamW):
+            rates = f"AdamW {rates}   Muon LR {optimizer.muon.lr:.6g}"
+        print(f"Update {trainer.step}   Targets {trainer.tokens:,}   {rates}   "
               f"Mean update loss {sum(losses) / chunk:.5f}", flush=True)
         remaining -= chunk
     hm.save_safetensors(dict(model.named_parameters()), root / "model.safetensors",
@@ -136,16 +148,20 @@ def main(argv=None):
     init.add_argument("--batch-size", type=int)
     init.add_argument("--accumulate", type=int)
     init.add_argument("--lr", type=float)
+    init.add_argument("--optimizer", choices=("adamw", "muon"), help="Use AdamW or hybrid Muon with AdamW")
+    init.add_argument("--muon-lr", type=float, help="Peak rate for hidden matrices with --optimizer muon")
     init.add_argument("--total-steps", type=int, help="Length of warmup and cosine decay together")
     init.add_argument("--warmup", type=int)
     init.add_argument("--pack", action="store_true", default=None, help="Allow cross-document context")
     init.add_argument("--checkpoint-blocks", action="store_true", default=None)
     args = p.parse_args(argv)
+    if args.muon_lr is not None and args.optimizer != "muon":
+        p.error("--muon-lr requires --optimizer muon")
     if args.steps < 1 or args.save_every < 1:
         p.error("Expected positive steps and save interval")
     defaults = dict(text=TRAIN, arrow=None, column="text", preset="mini", vocab_size=320,
                     batch_size=1 if args.preset == "10m" else 2, accumulate=1,
-                    lr=0.0003 if args.preset == "10m" else 0.003,
+                    lr=0.0003 if args.preset == "10m" else 0.003, optimizer="adamw", muon_lr=0.02,
                     total_steps=500, warmup=5, pack=False, checkpoint_blocks=False)
     for key, value in defaults.items():
         if getattr(args, key) is None:

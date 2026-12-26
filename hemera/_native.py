@@ -33,6 +33,7 @@ for _key, _signature in {
     "hm_metal_graph": [_i, _u, _u] + _us + _fs + _us,
     "hm_sgd": _fs * 2 + [_f], "hm_momentum": _fs * 3 + [_f, _f],
     "hm_adamw": _fs * 4 + [_u, _f, _f, _f, _f, _f],
+    "hm_muon": _fs * 3 + [_u, _u, _f, _f, _f, _f, _u, _i, _i],
     "hm_weighted_mean": _fs + [ct.POINTER(ct.c_double), _n] + _fs,
     "hm_dropout_mask": _fs + [_f, _u],
     "hm_mm_accelerate": _fs * 3 + [_u, _u, _u],
@@ -159,6 +160,13 @@ def sgd(values, grad, lr, velocity=None, momentum=0.0):
         _checked(_lib.hm_sgd, *_slice(values), *_slice(grad), lr)
     else:
         _checked(_lib.hm_momentum, *_slice(values), *_slice(grad), *_slice(velocity), lr, momentum)
+
+
+def muon(values, grad, velocity, shape, opt, backend):
+    flags = int(opt.nesterov) | (int(opt.adjust_lr_fn == "match_rms_adamw") << 1)
+    mode = {"parallel": 3, "accelerate": 1}.get(backend, 0)
+    _checked(_lib.hm_muon, *_slice(values), *_slice(grad), *_slice(velocity), *shape,
+             opt.lr, opt.momentum, opt.weight_decay, opt.eps, opt.ns_steps, flags, mode)
 
 
 def adam(values, grad, lr, first, second, step, betas, eps):

@@ -1,0 +1,68 @@
+namespace hemera
+
+// Divide by a maximum first to keep the FP32 sum of squares in range.
+priv fn graph_muon(g: Object, input: Object, rows: u64, cols: u64, epsilon: f32, steps: u64)
+        -> Object needs { MetalGraphSys } fails { Error } {
+    if std.os.target() is .MacOs {
+        let eps = MetalGraphSys.scalar(g, epsilon.to_f64(), 0x10000020)
+        let peaks = MetalGraphSys.maximum(g, MetalGraphSys.abs(g, input, 0), 1, 0)
+        let scale = MetalGraphSys.larger(g, eps, MetalGraphSys.maximum(g, peaks, 0, 0), 0)
+        let small = MetalGraphSys.div(g, input, scale, 0)
+        let sums = MetalGraphSys.sum(g, MetalGraphSys.mul(g, small, small, 0), 1, 0)
+        let norm = MetalGraphSys.sqrt(g, MetalGraphSys.sum(g, sums, 0, 0), 0)
+        let denom = MetalGraphSys.larger(g, norm, MetalGraphSys.div(g, eps, scale, 0), 0)
+        let x = MetalGraphSys.div(g, small, denom, 0)
+        let a = MetalGraphSys.scalar(g, 3.4445f64, 0x10000020)
+        let b = MetalGraphSys.scalar(g, -4.775f64, 0x10000020)
+        let c = MetalGraphSys.scalar(g, 2.0315f64, 0x10000020)
+        if rows > cols { x = MetalGraphSys.transpose(g, x, 0, 1, 0) }
+        for _i in 0..steps {
+            let gram = MetalGraphSys.mm(g, x, MetalGraphSys.transpose(g, x, 0, 1, 0), 0)
+            let square = MetalGraphSys.mm(g, gram, gram, 0)
+            let poly = MetalGraphSys.add(g, MetalGraphSys.mul(g, b, gram, 0),
+                MetalGraphSys.mul(g, c, square, 0), 0)
+            x = MetalGraphSys.add(g, MetalGraphSys.mul(g, a, x, 0), MetalGraphSys.mm(g, poly, x, 0), 0)
+        }
+        if rows > cols { return MetalGraphSys.transpose(g, x, 0, 1, 0) }
+        return x
+    }
+    fail Error.BackendUnavailable
+}
+
+pub linear struct MetalMuon { priv velocity: Object, priv rows: u64, priv cols: u64 }
+
+pub fn MetalMuon.init(weight: MetalTensor) -> MetalMuon needs { MetalSys, MetalGraphSys } fails { Error } {
+    if weight.buffer.half || weight.buffer.dims.len() != 2 { fail Error.Shape }
+    validate_buffer(weight.buffer)?
+    let rows = weight.buffer.dims[0]
+    let cols = weight.buffer.dims[1]
+    let velocity = metal_graph(8, rows, cols, [], [0.0f32], 0)?
+    MetalMuon { velocity, rows, cols }
+}
+
+pub fn MetalMuon.release(move opt: MetalMuon) needs { MetalSys } {
+    let MetalMuon { velocity, rows: _, cols: _ } = move opt
+    release_temporary(velocity, 0)
+}
+
+pub fn MetalMuon.step(mut opt: MetalMuon, mut weight: MetalTensor, grad: MetalTensor,
+        lr: f32, config: MuonConfig = MuonConfig {}) needs { MetalSys, MetalGraphSys } fails { Error } {
+    let rows = opt.rows
+    let cols = opt.cols
+    if weight.buffer.half || grad.buffer.half || !same(weight.buffer.dims, [rows, cols]) ||
+            !same(grad.buffer.dims, [rows, cols]) { fail Error.Shape }
+    let rate = muon_rate(rows, cols, lr, config)?
+    let mu = config.momentum
+    let g = grad.buffer.handle.raw
+    let v = metal_graph(1, rows, cols, [opt.velocity.raw, g], [mu, 1.0f32 - mu], 0)?
+    errdefer release_temporary(v, 0)
+    let update = if config.nesterov { metal_graph(1, rows, cols, [v.raw, g], [mu, 1.0f32 - mu], 0)? } else { v }
+    defer release_temporary(update, if config.nesterov { 0u64 } else { v.raw })
+    let delta = metal_graph(20, rows, cols, [update.raw], [config.eps, config.ns_steps.to_f32()], 0)?
+    defer release_temporary(delta, 0)
+    let next = metal_graph(1, rows, cols, [weight.buffer.handle.raw, delta.raw], [1.0f32 - lr * config.decay, -rate], 0)?
+    release_temporary(weight.buffer.handle, 0)
+    release_temporary(opt.velocity, 0)
+    weight.buffer.handle = next
+    opt.velocity = v
+}

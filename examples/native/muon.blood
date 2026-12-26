@@ -1,0 +1,28 @@
+namespace hemera.muon_demo
+
+/// Minimize half the squared error, retaining parameters, gradients and velocity on Metal.
+pub fn main() fails { hemera.Error } {
+    provide { hemera.MetalSys, hemera.MetalGraphSys, std.sys.SystemStdio } {
+        let x = hemera.MetalTensor.upload([2, 2], [1.0f32, 1.0f32, 1.0f32, -1.0f32])?
+        defer hemera.MetalTensor.release(move x)
+        let target = hemera.MetalTensor.upload([2, 1], [5.0f32, -1.0f32])?
+        defer hemera.MetalTensor.release(move target)
+        let weight = hemera.MetalTensor.upload([2, 1], [0.0f32, 0.0f32])?
+        defer hemera.MetalTensor.release(move weight)
+        let opt = hemera.MetalMuon.init(weight)?
+        defer hemera.MetalMuon.release(move opt)
+        for _step in 0..60 {
+            let y = x.matmul(weight)?
+            defer hemera.MetalTensor.release(move y)
+            let dy = y.difference(target)?
+            defer hemera.MetalTensor.release(move dy)
+            let (dx, dw) = x.matmul_backward(weight, dy)?
+            defer hemera.MetalTensor.release(move dx)
+            defer hemera.MetalTensor.release(move dw)
+            opt.step(mut weight, dw, 0.1f32)?
+        }
+        let values = Vec.filled(2, 0.0f32)
+        weight.read(mut values.view_of_mut())?
+        std.sys.Stdio.eprintln("Weights after 60 Muon steps   ${values[0]}, ${values[1]}")
+    }
+}

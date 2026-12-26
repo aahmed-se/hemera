@@ -1,0 +1,45 @@
+namespace hemera
+
+test "Muon normalizes a rank-one update, applies decay and validates before mutation" {
+    let w = Vec.filled(2, 1.0f32)
+    let v = Vec.filled(2, 0.0f32)
+    provide { Reference } {
+        muon(mut w.view_of_mut(), [3.0f32, 0.0f32], mut v.view_of_mut(), 1, 2, 0.1f32,
+            MuonConfig { ns_steps: 1, decay: 0.2f32 })?
+    }
+    assert (w[0] - 0.9099f32).abs() < 0.000001f32
+    assert (w[1] - 0.98f32).abs() < 0.000001f32
+    assert (v[0] - 0.15f32).abs() < 0.000001f32 && v[1] == 0.0f32
+    let before = w[0]
+    let old = v[0]
+    assert update_muon(mut w.view_of_mut(), [1.0f32, 2.0f32], mut v.view_of_mut(), 1, 2,
+        0.1f32, 0.9f32, 0.0f32, 0.0000001f32, 0, 1, 0) != 0
+    assert w[0] == before && v[0] == old
+}
+
+test "Metal Muon tracks the Blood reference on tall matrices with both momentum modes" {
+    let w = Vec.filled(6, 1.0f32)
+    let v = Vec.filled(6, 0.0f32)
+    let grad = [1.0f32, 2.0f32, -3.0f32, 0.0f32, -0.6f32, 1.0f32]
+    let cfg = MuonConfig { nesterov: false, match_rms: true }
+    provide { Reference } {
+        muon(mut w.view_of_mut(), grad, mut v.view_of_mut(), 3, 2, 0.02f32, cfg)?
+        muon(mut w.view_of_mut(), grad, mut v.view_of_mut(), 3, 2, 0.02f32)?
+    }
+    assert w[0] < 1.0f32 && w[2] > 1.0f32
+    if has_metal() == 1 {
+        provide { MetalSys, MetalGraphSys } {
+            let values = Vec.filled(6, 1.0f32)
+            let weight = MetalTensor.upload([3, 2], values.view_of())?
+            defer MetalTensor.release(move weight)
+            let g = MetalTensor.upload([3, 2], grad)?
+            defer MetalTensor.release(move g)
+            let opt = MetalMuon.init(weight)?
+            defer MetalMuon.release(move opt)
+            opt.step(mut weight, g, 0.02f32, cfg)?
+            opt.step(mut weight, g, 0.02f32)?
+            weight.read(mut values.view_of_mut())?
+            for i in 0..6 { assert (values[i] - w[i]).abs() < 0.00001f32 }
+        }
+    }
+}

@@ -5,7 +5,7 @@ import math
 from typing import TYPE_CHECKING
 
 from ._kernels import Op, dispatch
-from .devices import DeviceError, require_same_device
+from .devices import METAL, DeviceError, require_same_device
 from .dtypes import float32, int32
 from .tensor import _record, _shape, no_grad
 
@@ -220,9 +220,25 @@ def backward(root, gradient):
                     grads[parent] = delta if parent not in grads else grads[parent] + delta
 
 
-def step(optimizer):
-    """Build independent replacements before publishing any new parameter version."""
-    from .optim import SGD
+def _muon(t, opt):
+    mu = c_float(opt.momentum).value
+    old = opt.velocity.get(t)
+    velocity = scale(t.grad, 1-mu) if old is None else linear(old, t.grad, mu, 1-mu)
+    update = linear(velocity, t.grad, mu, 1-mu) if opt.nesterov else velocity
+    if t.device == METAL:
+        x = apply(t._stream, Op.MUON, t.shape, (update,), (opt.eps, opt.ns_steps))
+    else:
+        x = apply(t._stream, Op.UNIT, t.shape, (update,), (opt.eps,))
+        tall = t.shape[0] > t.shape[1]
+        for _ in range(opt.ns_steps):
+            gram = x.matmul(x, transpose_left=tall, transpose_right=not tall)
+            poly = linear(gram, gram @ gram, -4.775, 2.0315)
+            x = linear(x, x @ poly if tall else poly @ x, 3.4445, 1.)
+    return linear(t, x, 1-opt.lr*opt.weight_decay, -opt._rate(t.shape)), velocity
+
+
+def _updates(optimizer):
+    from .optim import Muon, SGD
     active = []
     for t in optimizer.params:
         t._check_live()
@@ -232,6 +248,10 @@ def step(optimizer):
     updates = []
     with no_grad():
         for t in active:
+            if isinstance(optimizer, Muon):
+                value, state = _muon(t, optimizer)
+                updates.append((t, value, state))
+                continue
             if isinstance(optimizer, SGD):
                 velocity = t.grad
                 if optimizer.momentum:
@@ -252,10 +272,17 @@ def step(optimizer):
             coeffs = (1 - optimizer.lr * decay, optimizer.lr / (1-b1**k), 1 / (1-b2**k), optimizer.eps)
             value = apply(t._stream, Op.ADAM, t.shape, (t, m, v), coeffs)
             updates.append((t, value, [m, v, k]))
-    for t, value, state in updates:
-        t._adopt(value)
-        if isinstance(optimizer, SGD):
-            if optimizer.momentum:
+    return updates
+
+
+def step(*optimizers):
+    """Build all groups' replacements before publishing any new parameter version."""
+    from .optim import SGD, Muon
+    groups = [(opt, _updates(opt)) for opt in optimizers]
+    for optimizer, updates in groups:
+        for t, value, state in updates:
+            t._adopt(value)
+            if isinstance(optimizer, Muon) or (isinstance(optimizer, SGD) and optimizer.momentum):
                 optimizer.velocity[t] = state
-        else:
-            optimizer.moments[t] = state
+            elif not isinstance(optimizer, SGD):
+                optimizer.moments[t] = state

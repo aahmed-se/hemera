@@ -4,7 +4,7 @@ Start with a tiny byte-level decoder, watch it learn the patterns in a text file
 
 ## Resume a run at an optimizer step
 
-Use the [indexed starter](../docs/pretraining.md) in the 0.21 development checkout. Run `make inplace` once. The bundled text is the default.
+Use the [indexed starter](../docs/pretraining.md) in the 0.22 development checkout. Run `make inplace` once. The bundled text is the default.
 
 ```sh
 python3 -m mini_gpt.pretrain --plan-only --accumulate 2
@@ -14,6 +14,10 @@ python3 -m mini_gpt.score_stream runs/indexed
 ```
 
 Use `--preset 10m --backend parallel --checkpoint-blocks` for a larger model on the Blood CPU backend. Add `--plan-only` to [check its memory budget](../docs/planning.md) without creating a run. With `--pack`, each sequence can span multiple lines. Omit that flag for document isolation.
+
+## Compare AdamW and Muon
+
+Run `python3 -m mini_gpt.compare_optimizers` to compare the same training batches and held-out targets across three seeds. Use `--json` to retain individual results. Add `--optimizer muon` to a new indexed or resident run to use [Muon for hidden matrices and AdamW for other parameters](../docs/muon.md). AdamW is the default.
 
 ## Train a tiny decoder on one device
 

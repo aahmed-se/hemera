@@ -116,6 +116,110 @@ class AdamW(Adam):
         _native.adamw(values, grad, self.lr, m, v, step, self.betas, self.eps, self.weight_decay)
 
 
+class Muon(_Optimizer):
+    """FP32 matrix momentum with a quintic Newton–Schulz update."""
+    def __init__(self, params, lr=0.02, *, momentum=0.95, nesterov=True, ns_steps=5,
+                 eps=1e-7, weight_decay=0.01, adjust_lr_fn="original"):
+        self.momentum = float(momentum)
+        self.nesterov, self.ns_steps = nesterov, ns_steps
+        self.eps, self.weight_decay = float(eps), float(weight_decay)
+        self.adjust_lr_fn = adjust_lr_fn
+        self.velocity = {}
+        super().__init__(params, lr)
+
+    def _rate(self, shape):
+        m, n = shape
+        scale = (math.sqrt(max(1., m / n)) if self.adjust_lr_fn == "original"
+                 else 0.2 * math.sqrt(max(m, n)))
+        return self.lr * scale
+
+    def _validate(self):
+        super()._validate()
+        if not (0 <= self.momentum and c_float(self.momentum).value < 1):
+            raise ValueError("Muon momentum must be in [0, 1)")
+        if type(self.nesterov) is not bool or type(self.ns_steps) is not int or not 1 <= self.ns_steps <= 100:
+            raise ValueError("Expected boolean nesterov and 1 to 100 Newton–Schulz iterations")
+        if not 0 < c_float(self.eps).value < math.inf:
+            raise ValueError("Expected a positive finite FP32 epsilon")
+        if self.adjust_lr_fn not in ("original", "match_rms_adamw"):
+            raise ValueError("Expected original or match_rms_adamw for adjust_lr_fn")
+        if not (0 <= self.weight_decay <= 3.40282346e38 and math.isfinite(c_float(self.lr * self.weight_decay).value)):
+            raise ValueError("Expected nonnegative finite decay and finite lr * weight_decay")
+        for p in self.params:
+            if p.ndim != 2 or p.dtype != dtypes.float32:
+                raise ValueError("Muon requires FP32 matrices. Put vectors and scalars in the AdamW group")
+            if not math.isfinite(c_float(self._rate(p.shape)).value):
+                raise ValueError("Adjusted Muon learning rate exceeds FP32 range")
+
+    def _update(self, p, values, grad):
+        from .tensor import get_backend
+        velocity = self.velocity.get(p)
+        if velocity is None:
+            velocity = _native.zeros(p.numel())
+        _native.muon(values, grad, velocity, p.shape, self, get_backend())
+        self.velocity[p] = velocity
+
+
+class MuonWithAdamW:
+    """Disjoint matrix and auxiliary groups with a shared learning-rate schedule."""
+    def __init__(self, muon_params, adamw_params, *, lr=0.003, muon_lr=0.02,
+                 momentum=0.95, nesterov=True, ns_steps=5, muon_eps=1e-7,
+                 adjust_lr_fn="original", betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01):
+        self.muon = Muon(muon_params, lr=muon_lr, momentum=momentum, nesterov=nesterov,
+                         ns_steps=ns_steps, eps=muon_eps, adjust_lr_fn=adjust_lr_fn, weight_decay=weight_decay)
+        self.adamw = AdamW(adamw_params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        if self.adamw.lr == 0:
+            raise ValueError("Use a positive initial AdamW rate to set the group ratio")
+        self._ratio = self.muon.lr / self.adamw.lr
+        self._validate()
+
+    @classmethod
+    def for_decoder(cls, model, **options):
+        """Route hidden projection matrices to Muon, including all seven projections per block."""
+        from .nn.decoder import CausalLM
+        if not isinstance(model, CausalLM):
+            raise TypeError("Expected a CausalLM. Supply explicit groups for other models")
+        matrices, other = [], []
+        for name, p in model.named_parameters():
+            (matrices if p.ndim == 2 and name.startswith("blocks.") else other).append(p)
+        return cls(matrices, other, **options)
+
+    @property
+    def params(self):
+        return self.muon.params + self.adamw.params
+
+    @property
+    def lr(self):
+        return self.adamw.lr
+
+    @lr.setter
+    def lr(self, value):
+        self.adamw.lr = float(value)
+        self.muon.lr = self.adamw.lr * self._ratio
+
+    def _validate(self):
+        from .devices import require_same_device
+        self.muon._validate()
+        self.adamw._validate()
+        if not 0 <= self._ratio < math.inf or not math.isclose(self.muon.lr, self.lr * self._ratio):
+            raise ValueError("Invalid Muon learning rate ratio")
+        if set(self.muon.params).intersection(self.adamw.params):
+            raise ValueError("Muon and AdamW parameter groups overlap")
+        require_same_device(*self.params)
+
+    def zero_grad(self):
+        self.muon.zero_grad()
+        self.adamw.zero_grad()
+
+    def step(self):
+        self._validate()
+        if self.muon._resident:
+            from ._reverse import step
+            return step(self.muon, self.adamw)
+        self.muon.step()
+        self.adamw.step()
+
+
 def clip_grad_norm_(parameters, max_norm: float) -> float:
     """Clip tracked gradients jointly before step(). Return their original L2 norm."""
     if not 0 <= max_norm <= 3.40282346e38:

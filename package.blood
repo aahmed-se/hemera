@@ -1,6 +1,6 @@
 Package {
     name: "hemera"
-    version: "0.21.0-dev.0"
+    version: "0.22.0-dev.0"
     entry: "hemera.demo.main"
     toolchain: "0.0.22"
     deps: [Dep { name: "arrow", source: .Blood, caps: [] }]
@@ -31,6 +31,10 @@ Package {
             "waitUntilCompleted",
             "status",
             "MPSGraph",
+            "absoluteWithTensor:name:",
+            "maximumWithPrimaryTensor:secondaryTensor:name:",
+            "matrixMultiplicationWithPrimaryTensor:secondaryTensor:name:",
+            "transposeTensor:dimension:withDimension:name:",
             "MPSGraphTensorData",
             "NSNumber",
             "NSMutableArray",

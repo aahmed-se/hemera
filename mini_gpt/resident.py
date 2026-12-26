@@ -7,7 +7,7 @@ from random import Random
 import hemera as hm
 
 
-def train(device: str = "cpu", steps: int = 12, length: int = 24):
+def train(device: str = "cpu", steps: int = 12, length: int = 24, *, optimizer: str = "adamw"):
     """Deliberately overfit one sample to check the entire training path."""
     if not 2 <= length <= 256 or steps < 1:
         raise ValueError("Expected 2 to 256 tokens and at least one step")
@@ -28,8 +28,14 @@ def train(device: str = "cpu", steps: int = 12, length: int = 24):
         query, key, value, out = (matrix(width, width) for _ in range(4))
         gate, up, down = matrix(width, 2*width), matrix(width, 2*width), matrix(2*width, width)
         attn_gain, ffn_gain, final_gain = (s.parameter(hm.ones(width)) for _ in range(3))
-        opt = hm.optim.AdamW([table, query, key, value, out, gate, up, down,
-                              attn_gain, ffn_gain, final_gain], lr=0.025)
+        matrices = [query, key, value, out, gate, up, down]
+        other = [table, attn_gain, ffn_gain, final_gain]
+        if optimizer == "muon":
+            opt = hm.optim.MuonWithAdamW(matrices, other, lr=0.025, muon_lr=0.02, betas=(0.9, 0.999))
+        elif optimizer == "adamw":
+            opt = hm.optim.AdamW([*matrices, *other], lr=0.025)
+        else:
+            raise ValueError("Expected adamw or muon")
 
         def objective():
             x = table.gather_rows(indices)
@@ -64,8 +70,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cpu", help="cpu, metal, webgpu, vulkan:0 or nvidia:0")
     parser.add_argument("--steps", type=int, default=12)
+    parser.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
     parser.add_argument("--length", type=int, default=24)
     args = parser.parse_args()
-    start, end, stats = train(args.device, args.steps, args.length)
-    print(f"{args.device}  {args.steps} updates  loss {start:.6f} -> {end:.6f} nats/token")
+    start, end, stats = train(args.device, args.steps, args.length, optimizer=args.optimizer)
+    print(f"{args.device}  {args.optimizer}  {args.steps} updates  loss {start:.6f} -> {end:.6f} nats/token")
     print(f"Training downloads 0  Final scalar downloads {stats.downloads}  Buffer reuses {stats.reuses}")

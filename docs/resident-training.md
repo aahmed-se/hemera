@@ -1,4 +1,4 @@
-# Resident training in Hemera 0.21
+# Resident training in Hemera 0.22
 
 A stream can hold FP32 weights, activations, gradients and optimizer buffers on one device for an entire training loop. Python records the graph and schedules its reverse pass. The tensor values stay on the selected device until you explicitly request a host copy.
 
@@ -18,6 +18,8 @@ python3.15 -m mini_gpt.resident --device nvidia:0 --steps 12
 Metal uses the system frameworks on a compatible Mac. For WebGPU, install `wgpu>=0.33,<0.34` and a supported driver. The `nvidia:0` selector requires an NVIDIA Vulkan adapter. The example needs no CUDA toolkit.
 
 The example fits the next-character targets for the first 24 characters in the bundled text. A single attention head uses rotary position embeddings (RoPE). RMSNorm precedes both the attention and SwiGLU blocks. The same table maps input IDs to embeddings and projects the final hidden states back to vocabulary logits.
+
+Try `python3 -m mini_gpt.resident --device cpu --optimizer muon` for the [hybrid optimizer](muon.md). Muon keeps one velocity per hidden matrix and AdamW keeps both moments for the embedding and three normalization gains. The native Metal example is `examples/native/muon.blood`.
 
 On the development Mac, 12 AdamW updates reduced loss from 2.87585 to 0.36356 nats per token on CPU, Metal and WebGPU. Each run read back two scalar tensors after training. Fitting one window checks the update. It gives no estimate of validation quality or large-model throughput.
 

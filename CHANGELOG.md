@@ -2,6 +2,7 @@
 
 | Version | Main additions |
 |---|---|
+| 0.22 (development) | [Muon and hybrid Muon with AdamW](docs/muon.md), resident matrix updates, optimizer memory estimates, exact training resume and a paired mini-GPT benchmark |
 | 0.21 (development) | [Resident decoder operations](docs/resident-training.md), integer token buffers, embedding lookup with repeated-ID gradients, RMSNorm, RoPE, SwiGLU and masked token cross entropy |
 | 0.20 (development) | [Resident FP32 training](docs/resident-training.md), reverse-mode stream operations, SGD, Adam and AdamW, a causal decoder example and native Metal backward and AdamW APIs |
 | 0.19 (development) | [Asynchronous streams](docs/streams.md) for CPU, Metal and WebGPU, dependency tracking, bounded buffer reuse and native Blood Metal submissions |

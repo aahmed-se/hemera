@@ -3,6 +3,18 @@ namespace hemera
 // MPSGraph reads and writes the same FP32 MTLBuffers as the matrix backend.
 pub extern service MetalGraphSys {
     @target(os = "macos")
+    @objc("absoluteWithTensor:name:")
+    priv fn abs(g: Object, x: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("maximumWithPrimaryTensor:secondaryTensor:name:")
+    priv fn larger(g: Object, a: Object, b: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("matrixMultiplicationWithPrimaryTensor:secondaryTensor:name:")
+    priv fn mm(g: Object, a: Object, b: Object, name: u64) -> Object;
+    @target(os = "macos")
+    @objc("transposeTensor:dimension:withDimension:name:")
+    priv fn transpose(g: Object, x: Object, a: u64, b: u64, name: u64) -> Object;
+    @target(os = "macos")
     @objc_class("MPSGraph")
     priv fn graph_class() -> Object;
     @target(os = "macos")
@@ -204,10 +216,13 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
         10 => (3u64, 4u64),
         15 => (1u64, 3u64),
         19 => (3u64, 0u64),
+        20 => (1u64, 2u64),
         _ => { fail Error.Shape }
     }
     if handles.len() != inputs || p.len() != params { fail Error.Shape }
     for v in p { if !v.is_finite() { fail Error.InvalidOptimizer } }
+    if op == 20 && (p[0] <= 0.0f32 || p[1] < 1.0f32 || p[1] > 100.0f32 ||
+            std.f32.floor(p[1]) != p[1]) { fail Error.InvalidOptimizer }
     if (op == 13 || op == 14) && p[0] <= 0.0f32 { fail Error.Shape }
     if op == 15 && (cols % 2 != 0 || p[0] < 1.0f32 || p[0] > rows.to_f32() ||
             rows % p[0].to_u64() != 0 || p[1] <= 0.0f32) { fail Error.Shape }
@@ -246,6 +261,7 @@ priv fn metal_graph(op: i32, rows: u64, cols: u64, handles: [u64], p: [f32], dst
             x.push(tensor)
         }
         let y = if op <= 12 { graph_expr(g, op, x, p, out_shape)? }
+                else if op == 20 { graph_muon(g, x[0], rows, cols, p[0], p[1].to_u64())? }
                 else { decoder_expr(g, op, x, p, rows, cols, out_shape)? }
         let out = if dst == 0 { require_object(MetalSys.output(device, a * b * 4, 0))? } else { Object { raw: dst } }
         errdefer release_temporary(out, dst)
