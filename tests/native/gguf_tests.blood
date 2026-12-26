@@ -1,0 +1,25 @@
+namespace hemera
+
+test "GGUF preserves original lanes across two partial Q4_0 blocks" {
+    let data = [0xf1u8; 36]
+    data[0] = 0
+    data[1] = 60
+    data[18] = 0
+    data[19] = 64
+    let out = [0.0f32; 4]
+    assert gguf_rows(2, 30, 4, data, mut out) == 0
+    assert out[0] == 7.0f32 && out[1] == 7.0f32
+    assert out[2] == -14.0f32 && out[3] == -14.0f32
+    assert gguf_rows(2, 32, 4, data, mut out) != 0
+    assert gguf_rows(2, 30, 4, data[0..18], mut out) != 0
+}
+
+test "GGUF projection reuses the row across all prompt tokens" {
+    let data = [0u8; 34]
+    data[1] = 60
+    data[2] = 254
+    data[3] = 3
+    let x = panel([1.0f32, 2.0f32, 0.0f32, 1.0f32], 0, 2, 2)?
+    let y = ggml_linear(x, 1, 8, 0, data)?
+    assert y.data[0] == 4.0f32 && y.data[1] == 3.0f32
+}

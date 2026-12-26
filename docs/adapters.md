@@ -1,6 +1,6 @@
 # Fine-tune mini-GPT with LoRA and QLoRA
 
-Hemera 0.40 uses Python 3.15+ and native ABI 13. From a source checkout, run `make inplace` once. With the extracted starter, install the matching wheel using the command in its README. CPU execution uses Python and Blood. The weights and byte-level training data are local.
+Hemera 0.41 uses Python 3.15+ and native ABI 14. From a source checkout, run `make inplace` once. With the extracted starter, install the matching wheel using the command in its README. CPU execution uses Python and Blood. The weights and byte-level training data are local.
 
 ## Run a comparison
 

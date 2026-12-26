@@ -10,6 +10,7 @@ from .weights import read_json
 
 # Only recognized, data-only chat formats are rendered. Never run a template.
 _CHAT = {
+    "5595e8741bb5500f9d395e05a0aefe6ca1e8d54c5dd8b98bcf7760d895fdc6e6": "qwen3",
     "872be49dbb638044ad01b60388f48d469ff2980e5f0dccdc22ec907db54d0788": "smollm2",
     "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8": "qwen3",
 }
@@ -117,12 +118,72 @@ class HFTokenizer:
             or steps[-1].get("use_regex", True) == self.qwen
         ):
             raise ValueError("Unsupported byte pretokenizer")
-        vocab = model.get("vocab")
+        self._build(model.get("vocab"), model["merges"], data.get("added_tokens", []), info, vocab_size)
+
+    @classmethod
+    def from_gguf(cls, metadata, *, vocab_size):
+        """Read only the supported byte BPE profiles. Never evaluate Jinja."""
+
+        def get(key, default=None):
+            return metadata.get("tokenizer.ggml." + key, default)
+
+        mode = get("pre")
+        if (
+            get("model") != "gpt2"
+            or mode not in ("smollm", "qwen2", "gpt-2", "gpt2")
+            or any(
+                get(key, False) is not False
+                for key in ("add_space_prefix", "add_bos_token", "add_eos_token", "remove_extra_whitespaces")
+            )
+        ):
+            raise ValueError("Unsupported GGUF tokenizer profile or automatic special tokens")
+        pieces, types, merges = get("tokens"), get("token_type"), get("merges")
+        if (
+            not isinstance(pieces, tuple)
+            or not 1 <= len(pieces) <= vocab_size
+            or not isinstance(types, tuple)
+            or len(types) != len(pieces)
+            or not isinstance(merges, tuple)
+            or any(not isinstance(s, str) for s in merges)
+        ):
+            raise ValueError("Invalid GGUF token or merge table")
+        vocab, added = {}, []
+        unused = False
+        for i, (text, kind) in enumerate(zip(pieces, types, strict=True)):
+            if type(kind) is not int or not isinstance(text, str):
+                raise ValueError("Invalid GGUF token")
+            if kind == 5:
+                unused = True
+                continue
+            if unused or kind not in (1, 3, 4) or not text or text in vocab:
+                raise ValueError("Noncontiguous, unsupported or duplicate GGUF token")
+            vocab[text] = i
+            if kind != 1:
+                if len(added) >= 4096 or len(text) > 1024:
+                    raise ValueError("Oversized GGUF added token table")
+                added.append(dict(content=text, id=i, special=kind == 3))
+        template = metadata.get("tokenizer.chat_template", "")
+        if not isinstance(template, str):
+            raise ValueError("Invalid GGUF chat template")
+        info = {"chat_template": template}
+        for name in ("bos_token", "eos_token"):
+            index = get(name + "_id")
+            if index is not None:
+                if type(index) is not int or not 0 <= index < len(vocab):
+                    raise ValueError(f"Invalid GGUF {name} ID")
+                info[name] = pieces[index]
+        tok = cls.__new__(cls)
+        tok.qwen = tok.nfc = mode == "qwen2"
+        tok.digits = mode == "smollm"
+        tok._build(vocab, merges, added, info, vocab_size)
+        return tok
+
+    def _build(self, vocab, merges, added_tokens, info, vocab_size):
         if not isinstance(vocab, dict) or not all(_BYTES[j] in vocab for j in range(32, 127)):
             raise ValueError("Missing byte vocabulary")
         self.special_ids = set()
         added = {}
-        for token in data.get("added_tokens", []):
+        for token in added_tokens:
             piece, index = token["content"], token["id"]
             if (
                 not piece
@@ -154,7 +215,7 @@ class HFTokenizer:
                 raise ValueError("Invalid byte alphabet") from exc
         self._ids = tuple(vocab.get(c) for c in _BYTES)
         self._merges = {}
-        for i, pair in enumerate(model["merges"]):
+        for i, pair in enumerate(merges):
             try:
                 a, b = pair.split(" ") if isinstance(pair, str) else pair
                 key = (vocab[a], vocab[b])

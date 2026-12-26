@@ -1,10 +1,12 @@
-# Hemera 0.40 · Local inference server
+# Hemera 0.41 · Local inference server
 
 Serve a single decoder on one device or a tensor-parallel mesh with a shared KV page pool. The default CPU path uses Blood. Hemera provides a text-only subset of the OpenAI-style HTTP interface. The server and example client use the Python 3.15+ standard library and Hemera. CPU and native Metal serving need no additional Python dependencies. WebGPU uses the optional extra. All paths work without CUDA or a hosted account.
 
+For a [GGUF checkpoint](gguf.md), run `python3.15 -m mini_gpt.serve --gguf ./model.gguf --mesh cpu cpu cpu --model local`. CPU ranks retain quantized weights. GPU meshes default to FP32 conversion. Check memory capacity before loading a large file.
+
 ## First request
 
-In a source checkout, run `make inplace` for native ABI 13. With the extracted starter, install the local wheel as shown in its README. Start the server in the first terminal.
+In a source checkout, run `make inplace` for native ABI 14. With the extracted starter, install the local wheel as shown in its README. Start the server in the first terminal.
 
 ```sh
 python3.15 -m mini_gpt.serve --port 8000 --profile profiles/server

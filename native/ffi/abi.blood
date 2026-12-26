@@ -235,7 +235,7 @@ priv fn evaluate_plan(program: [u64], weights: [u64], data: [f32], seed: [f32], 
 }
 
 @export("hm_abi")
-pub fn abi_version() -> i32 { 13 }
+pub fn abi_version() -> i32 { 14 }
 
 @export("hm_has_accelerate")
 pub fn has_accelerate() -> i32 { if std.os.macos() { 1 } else { 0 } }

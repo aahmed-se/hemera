@@ -34,6 +34,21 @@ pub fn mesh_norm(mut data: [f32], gain: [f32], eps: f32) -> i32 {
     try { mesh_rms(mut data, gain, eps)?; 0 } catch { err => status(err) }
 }
 
+// Kinds 100+ carry a GGML type ID and a leading lane count.
+priv fn mesh_project(x: Matrix, rows: u64, desc: [u64], data: [f32], codes: [u8], mut cur: PageCursor)
+        -> Matrix needs { Compute } fails { Error } {
+    let tag = desc[cur.descriptor]
+    if tag < 100 { return page_project(x, rows, desc, data, codes, mut cur)? }
+    let kind = tag - 100
+    let skip = desc[cur.descriptor + 1]
+    let stride = ggml_stride(kind, skip, x.dims[1])?
+    if rows > (codes.len() - cur.bytes) / stride { fail Error.Shape }
+    let base = cur.bytes
+    cur.bytes += rows * stride
+    cur.descriptor += 3
+    ggml_linear(x, rows, kind, skip, codes[base..cur.bytes])?
+}
+
 priv fn mesh_run(l: [u64], x: [f32], data: [f32], codes: [u8], requests: [u64], mut pool: [f32],
         eps: f32) -> Matrix needs { Compute } fails { Error } {
     let cfg = mesh_config(l)?
@@ -41,27 +56,31 @@ priv fn mesh_run(l: [u64], x: [f32], data: [f32], codes: [u8], requests: [u64], 
     let n = l[9]
     if x.len() != n * d { fail Error.Shape }
     let input = panel(x, 0, n, d)?
-    if l[10] == 2 { return page_dense(input, data, cfg.hidden)? }
+    if l[10] == 2 {
+        if l.len() == 14 && data.len() == 0 { return ggml_linear(input, cfg.hidden, l[12], l[13], codes)? }
+        if l.len() != 12 || codes.len() != 0 { fail Error.Shape }
+        return page_dense(input, data, cfg.hidden)?
+    }
     let desc = l[12..l.len()]
     let expected = if l[10] == 0 { 12u64 } else { 9u64 }
     if desc.len() != expected { fail Error.Shape }
     for i in 0..(expected / 3) {
-        if desc[3 * i + 2] != 0 || desc[3 * i] > 2 { fail Error.Shape }
+        if desc[3 * i + 2] != 0 || (desc[3 * i] > 2 && desc[3 * i] < 100) { fail Error.Shape }
     }
     let cur = PageCursor { floats: 0, bytes: 0, descriptor: 0 }
     let branch = if l[10] == 1 {
-        let gate = page_project(input, cfg.hidden, desc, data, codes, mut cur)?
-        let up = page_project(input, cfg.hidden, desc, data, codes, mut cur)?
+        let gate = mesh_project(input, cfg.hidden, desc, data, codes, mut cur)?
+        let up = mesh_project(input, cfg.hidden, desc, data, codes, mut cur)?
         let hidden = gated_product(gate, up)?
-        page_project(hidden, d, desc, data, codes, mut cur)?
+        mesh_project(hidden, d, desc, data, codes, mut cur)?
     } else {
         let kv = l[0] * cfg.kv_heads
         if count([l[7], l[8], 2, kv])? != pool.len() { fail Error.Shape }
         let batch = mapped_pages(cfg, l[7], l[8], requests, n)?
         let table = rotation_table(batch.longest, l[0], cfg.rope_base)?
-        let q = page_project(input, cfg.width, desc, data, codes, mut cur)?
-        let k = page_project(input, kv, desc, data, codes, mut cur)?
-        let v = page_project(input, kv, desc, data, codes, mut cur)?
+        let q = mesh_project(input, cfg.width, desc, data, codes, mut cur)?
+        let k = mesh_project(input, kv, desc, data, codes, mut cur)?
+        let v = mesh_project(input, kv, desc, data, codes, mut cur)?
         if l[11] == 1 {
             let start = cur.floats
             if data.len() - start < 2 * l[0] { fail Error.Shape }
@@ -70,7 +89,7 @@ priv fn mesh_run(l: [u64], x: [f32], data: [f32], codes: [u8], requests: [u64], 
             cur.floats += 2 * l[0]
         }
         let mix = page_attention(cfg, batch, l[8], table, mut pool, move q, k, v)?
-        page_project(mix, d, desc, data, codes, mut cur)?
+        mesh_project(mix, d, desc, data, codes, mut cur)?
     }
     if cur.floats != data.len() || cur.bytes != codes.len() { fail Error.Shape }
     move branch

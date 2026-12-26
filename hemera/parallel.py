@@ -15,6 +15,7 @@ from .mesh import DeviceMesh, _collect, bounds
 from .quantization import QuantizedWeight
 from .tensor import _leaf, _shape, _LIMIT
 from .weights import MappedWeight
+from .gguf import GGUFTensor, _PackedRows
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,7 @@ class Partition:
 
 
 def _interleave(values, head, cols):
-    out = array("f")
+    out = values[:0]
     for base in range(0, len(values), head * cols):
         for pair in range(head // 2):
             for i in (pair, pair + head // 2):
@@ -65,7 +66,7 @@ def _interleave(values, head, cols):
 
 
 def _read(w, rows=None, cols=None):
-    if isinstance(w, MappedWeight):
+    if isinstance(w, (MappedWeight, GGUFTensor)):
         start, stop = (0, None) if rows is None else rows
         left, right = (0, None) if cols is None else cols
         return w.read(start, stop, left, right)._read()
@@ -171,11 +172,20 @@ class _Stage:
             m = rows[1] - rows[0] if rows else w.shape[0]
             k = cols[1] - cols[0] if cols else w.shape[1]
             _shape((m, k))
+            if rank.format == "gguf" and isinstance(w, GGUFTensor) and w.quantized:
+                packed = w._packed(rows, cols)
+                codes = packed.codes
+                if rope and c.split_half:
+                    codes = _interleave(codes, p.head_dim, packed.stride)
+                self.desc.extend((100 + packed.kind, packed.skip, 0))
+                self.codes.extend(codes)
+                rank.nbytes += len(codes)
+                return
             if isinstance(w, QuantizedWeight):
                 kind, block, codes, data = _packed_slice(w, rows, cols)
             elif (
                 cols
-                and rank.format != "float32"
+                and rank.format in ("int4", "int8")
                 and (cols[0] % rank.block_size or (cols[1] != w.shape[1] and cols[1] % rank.block_size))
             ):
                 kind, block, codes, data = _pack_columns(w, cols, rank.format, rank.block_size)
@@ -184,7 +194,7 @@ class _Stage:
                 if rope and c.split_half:
                     data = _interleave(data, p.head_dim, k)
                 kind, block, codes = 0, 0, b""
-                if rank.format != "float32":
+                if rank.format in ("int4", "int8"):
                     kind = 1 if rank.format == "int8" else 2
                     block = rank.block_size
                     codes, scales = _native.quantize(m, k, kind - 1, block, data)
@@ -237,14 +247,24 @@ class _Rank:
         for i in range(cfg.layers):
             prefix = f"model.layers.{i}."
             self.layers.append((_Stage(self, weights, prefix, False), _Stage(self, weights, prefix, True)))
+
         # Each embedding/head chunk is independently addressable. No complete
         # vocabulary matrix is passed to a native kernel or an adapter.
+        def vocab_rows(name, start, stop):
+            w = weights[name]
+            if self.format == "gguf" and isinstance(w, GGUFTensor) and w.quantized:
+                packed = w._packed((start, stop))
+                self.nbytes += len(packed.codes)
+                return packed
+            values = _read(w, (start, stop))
+            self.nbytes += 4 * len(values)
+            return values
+
         step = _LIMIT // cfg.width
         for a in range(first, last, step):
             b = min(a + step, last)
-            emb = _read(weights["model.embed_tokens.weight"], (a, b))
-            head = emb if cfg.tie_embeddings else _read(weights["lm_head.weight"], (a, b))
-            self.nbytes += 4 * len(emb) * (1 if cfg.tie_embeddings else 2)
+            emb = vocab_rows("model.embed_tokens.weight", a, b)
+            head = emb if cfg.tie_embeddings else vocab_rows("lm_head.weight", a, b)
             dest = head if self.device == CPU else self.put((b - a, cfg.width), head)
             self.vocab.append((a, b, emb, dest))
 
@@ -298,7 +318,12 @@ class ParallelLM:
     def __init__(self, cfg, weights, mesh, dtype, block_size, kv_dtype, tokenizer=None, eos_ids=()):
         if not isinstance(mesh, DeviceMesh):
             raise TypeError("Expected DeviceMesh")
-        if dtype not in ("float32", "int4", "int8") or kv_dtype not in ("float16", "float32"):
+        if dtype == "gguf" and (
+            any(d != CPU for d in mesh.devices)
+            or not isinstance(weights.get("model.embed_tokens.weight"), GGUFTensor)
+        ):
+            raise ValueError("Packed gguf execution requires GGUF weights and an all-CPU mesh")
+        if dtype not in ("float32", "int4", "int8", "gguf") or kv_dtype not in ("float16", "float32"):
             raise ValueError("Expected float32, int4 or int8 projections and float32 or float16 KV")
         if kv_dtype == "float16" and CPU in mesh.devices:
             raise ValueError("FP16 KV storage requires an all-GPU mesh")
@@ -521,7 +546,12 @@ class _RankState:
                     l = self.layout[:]
                     l[4] = n
                     l.extend((batch, 2, 0))
-                    data = _native.mesh_part(l, x, weight, bytearray(), array("Q"), array("f"), 1e-6, batch * n)
+                    codes = bytearray()
+                    if isinstance(weight, _PackedRows):
+                        l.extend((weight.kind, weight.skip))
+                        codes = weight.codes
+                        weight = array("f")
+                    data = _native.mesh_part(l, x, weight, codes, array("Q"), array("f"), 1e-6, batch * n)
                 else:
                     result = inp.matmul(weight, transpose_right=True)
                     try:
@@ -610,7 +640,9 @@ class MeshState:
                 for a, b, emb, _ in rank.rank.vocab:
                     if a <= token < b:
                         pos = (token - a) * c.width
-                        x.extend(emb[pos : pos + c.width])
+                        x.extend(
+                            emb.row(token - a) if isinstance(emb, _PackedRows) else emb[pos : pos + c.width]
+                        )
                         break
                 else:
                     continue

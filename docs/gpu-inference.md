@@ -1,10 +1,10 @@
-# GPU inference in Hemera 0.40
+# GPU inference in Hemera 0.41
 
 Run a dense, INT4 or INT8 decoder through direct generation, continuous batching or the local HTTP server. Weights and KV buffers stay on one GPU across ticks. The CPU manages page ownership and HTTP. Greedy selection runs on the GPU. Temperature sampling uses the original per-request Python random generator. All paths are CUDA-free.
 
 ## Quick start
 
-Install the matching Python 3.15+ wheel or build native ABI 13 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
+Install the matching Python 3.15+ wheel or build native ABI 14 with `make inplace` from a checkout. Use the bundled mini-GPT from the source tree or extracted starter.
 
 ```sh
 python3.15 -m mini_gpt.generate --device metal --format int4 --kv-dtype float16 --prompt "The model " --tokens 6 --profile profiles/gpu

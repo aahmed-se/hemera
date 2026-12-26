@@ -16,6 +16,7 @@ _us = [ct.POINTER(_u), _n]
 _bytes = [ct.POINTER(ct.c_uint8), _n]
 _halves = [ct.POINTER(ct.c_uint16), _n]
 for _key, _signature in {
+    "hm_gguf_rows": [_u] * 3 + _bytes + _fs,
     "hm_mesh_part": _us + _fs * 2 + _bytes + _us + _fs + [_f] + _fs,
     "hm_mesh_graph": _us * 2 + [_f] + _us,
     "hm_mesh_norm": _fs * 2 + [_f],
@@ -91,7 +92,7 @@ def _call(fn, *args):
         _lib.blood_thread_leave()
 
 
-if _call(_lib.hm_abi) != 13:
+if _call(_lib.hm_abi) != 14:
     raise ImportError("Incompatible Hemera shared library")
 HAS_ACCELERATE = bool(_call(_lib.hm_has_accelerate))
 HAS_METAL = bool(_call(_lib.hm_has_metal))
@@ -168,6 +169,12 @@ def paged_reserve(layout, segments, tokens, state):
     candidate = state[:]
     _checked(_lib.hm_paged_reserve, *_slice(layout), *_slice(segments), tokens, *_slice(candidate))
     return candidate
+
+
+def gguf_rows(kind, skip, cols, codes, rows):
+    out = zeros(rows * cols)
+    _checked(_lib.hm_gguf_rows, kind, skip, cols, *_octets(codes), *_slice(out))
+    return out
 
 
 def mesh_part(layout, x, weights, codes, requests, pool, eps, count):

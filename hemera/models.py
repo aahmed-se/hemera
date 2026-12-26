@@ -1,9 +1,12 @@
 """Strict, data-only Hugging Face import. No remote code, pickle or template execution."""
 
+from dataclasses import replace
 import math
 from pathlib import Path
 import re
 
+from .devices import CPU
+from .gguf import GGUFFile
 from .hf_tokenizer import HFTokenizer
 from .mesh import DeviceMesh
 from .parallel import DecoderSpec, ParallelLM
@@ -150,7 +153,7 @@ def from_pretrained(
     mesh=None,
     device=None,
     parallelism="tensor",
-    dtype="float32",
+    dtype=None,
     kv_dtype="float32",
     block_size=64,
     context_length=None,
@@ -158,11 +161,25 @@ def from_pretrained(
     revision="main",
     download=False,
 ) -> ParallelLM:
-    """Load local Llama or Qwen3 SafeTensors and a matching byte-level tokenizer."""
+    """Load a local GGUF file, SafeTensors directory or explicitly cached Hub model."""
     if parallelism != "tensor" or (mesh is not None and device is not None):
         raise ValueError("Use tensor parallelism with either a mesh or a device")
     if mesh is None:
         mesh = DeviceMesh([device or "cpu"])
+    path = Path(source).expanduser()
+    if path.suffix.lower() == ".gguf" and not path.is_dir():
+        if download or cache_dir is not None or revision != "main":
+            raise ValueError("GGUF requires a local file without Hub options")
+        return from_gguf(
+            path,
+            mesh=mesh,
+            dtype=dtype,
+            kv_dtype=kv_dtype,
+            block_size=block_size,
+            context_length=context_length,
+        )
+    if dtype is None:
+        dtype = "float32"
     root = _resolve(source, cache_dir, revision, download)
     obj = read_json(root / "config.json")
     cfg = _config(obj, context_length)
@@ -185,3 +202,114 @@ def from_pretrained(
         if tok.bos_token_id is not None and bos is not None and tok.bos_token_id != bos:
             raise ValueError("Mismatched tokenizer and model BOS")
         return ParallelLM(cfg, weights, mesh, dtype, block_size, kv_dtype, tok, eos)
+
+
+_GGUF_LAYERS = {
+    "attn_norm": "input_layernorm",
+    "ffn_norm": "post_attention_layernorm",
+    "attn_q": "self_attn.q_proj",
+    "attn_k": "self_attn.k_proj",
+    "attn_v": "self_attn.v_proj",
+    "attn_output": "self_attn.o_proj",
+    "attn_q_norm": "self_attn.q_norm",
+    "attn_k_norm": "self_attn.k_norm",
+    "ffn_gate": "mlp.gate_proj",
+    "ffn_up": "mlp.up_proj",
+    "ffn_down": "mlp.down_proj",
+}
+
+
+def _gguf_weights(file):
+    fixed = {
+        "token_embd.weight": "model.embed_tokens.weight",
+        "output_norm.weight": "model.norm.weight",
+        "output.weight": "lm_head.weight",
+    }
+    result = {}
+    for name, value in file.items():
+        if name in fixed:
+            dest = fixed[name]
+        else:
+            match = re.fullmatch(r"blk\.(0|[1-9][0-9]*)\.([a-z_]+)\.weight", name)
+            if not match or match[2] not in _GGUF_LAYERS:
+                raise ValueError(f"Unsupported GGUF tensor {name}")
+            dest = f"model.layers.{match[1]}.{_GGUF_LAYERS[match[2]]}.weight"
+        result[dest] = value
+    return result
+
+
+def _gguf_spec(file, limit):
+    arch = file.metadata.get("general.architecture")
+    if arch not in ("llama", "qwen3"):
+        raise ValueError("GGUF requires a Llama or Qwen3 decoder")
+    options = {
+        key.removeprefix(arch + "."): value
+        for key, value in file.metadata.items()
+        if key.startswith(arch + ".")
+    }
+    if (
+        "token_embd.weight" not in file
+        or len(file["token_embd.weight"].shape) != 2
+        or options.get("rope.scaling.type", "none") != "none"
+        or options.get("attention.causal", True) is not True
+        or any(
+            k.startswith(
+                (
+                    "expert",
+                    "attention.sliding_window",
+                    "attention.logit_softcap",
+                    "final_logit_softcap",
+                    "rope.scaling.factor",
+                    "rope.scale_linear",
+                    "attention.scale",
+                    "embedding_scale",
+                    "residual_scale",
+                )
+            )
+            for k in options
+        )
+    ):
+        raise ValueError("Unsupported GGUF decoder metadata or rotary scaling")
+    obj = dict(
+        model_type=arch,
+        vocab_size=options.get("vocab_size", file["token_embd.weight"].shape[0]),
+        hidden_size=options.get("embedding_length"),
+        num_hidden_layers=options.get("block_count"),
+        intermediate_size=options.get("feed_forward_length"),
+        num_attention_heads=options.get("attention.head_count"),
+        max_position_embeddings=options.get("context_length"),
+        rms_norm_eps=options.get("attention.layer_norm_rms_epsilon"),
+        rope_theta=options.get("rope.freq_base", 10000),
+        tie_word_embeddings="output.weight" not in file,
+    )
+    for key, name in (("attention.head_count_kv", "num_key_value_heads"), ("attention.key_length", "head_dim")):
+        if key in options:
+            obj[name] = options[key]
+    spec = _config(obj, limit)
+    for key in ("attention.value_length", "rope.dimension_count"):
+        if key in options and (type(options[key]) is not int or options[key] != spec.head_dim):
+            raise ValueError(f"Unsupported GGUF {key}")
+    # Llama conversion interleaves Q/K rows before quantizing. Qwen3 stores
+    # split halves, including Q/K normalization gains, in Transformers order.
+    return replace(spec, split_half=arch == "qwen3")
+
+
+def from_gguf(
+    source, *, mesh=None, device=None, dtype=None, kv_dtype="float32", block_size=64, context_length=None
+) -> ParallelLM:
+    """Load a local GGUF decoder. CPU meshes preserve quantized blocks by default."""
+    if mesh is not None and device is not None:
+        raise ValueError("Use either a mesh or a device")
+    if mesh is None:
+        mesh = DeviceMesh([device or "cpu"])
+    if not isinstance(mesh, DeviceMesh):
+        raise TypeError("Expected DeviceMesh")
+    if dtype is None:
+        dtype = "gguf" if all(d == CPU for d in mesh.devices) else "float32"
+    with GGUFFile(source) as file:
+        spec = _gguf_spec(file, context_length)
+        weights = _gguf_weights(file)
+        _validate(weights, spec)
+        tok = HFTokenizer.from_gguf(file.metadata, vocab_size=spec.vocab_size)
+        eos = () if tok.eos_token_id is None else (tok.eos_token_id,)
+        return ParallelLM(spec, weights, mesh, dtype, block_size, kv_dtype, tok, eos)

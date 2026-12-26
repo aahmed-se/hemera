@@ -1,6 +1,8 @@
-# Running Hugging Face checkpoints with Hemera 0.40
+# Running Hugging Face checkpoints with Hemera 0.41
 
-Hemera imports selected Llama and Qwen3 causal decoders for inference. The runtime uses Python 3.15+ and Blood ABI 13. Build with `make inplace` in a checkout or install the matching wheel. PyTorch and Transformers are optional reference tools for developers.
+For local quantized files see [GGUF inference](gguf.md).
+
+Hemera imports selected Llama and Qwen3 causal decoders for inference. The runtime uses Python 3.15+ and Blood ABI 14. Build with `make inplace` in a checkout or install the matching wheel. PyTorch and Transformers are optional reference tools for developers.
 
 ## Quick start
 

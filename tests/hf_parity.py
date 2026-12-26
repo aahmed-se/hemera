@@ -8,7 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def reference(root, out, steps):
+def reference(root, out, steps, gguf):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -17,7 +17,7 @@ def reference(root, out, steps):
         root,
         local_files_only=True,
         trust_remote_code=False,
-        use_safetensors=True,
+        **({"gguf_file": str(gguf.resolve())} if gguf else {"use_safetensors": True}),
         dtype=torch.float32,
         attn_implementation="eager",
     ).eval()
@@ -76,6 +76,9 @@ def check(root, out, mesh, tolerance):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkpoint", type=Path)
+    p.add_argument(
+        "--gguf", type=Path, help="Compare this GGUF using the local checkpoint config and tokenizer"
+    )
     p.add_argument("--reference-python", type=Path)
     p.add_argument("--reference-output", type=Path, help=argparse.SUPPRESS)
     p.add_argument("--mesh", nargs="+", default=["cpu", "cpu"])
@@ -85,7 +88,7 @@ def main():
     if args.steps <= 0:
         p.error("Use a positive step count")
     if args.reference_output:
-        reference(args.checkpoint, args.reference_output, args.steps)
+        reference(args.checkpoint, args.reference_output, args.steps, args.gguf)
         return
     if not args.reference_python:
         p.error("Provide --reference-python with PyTorch and Transformers installed")
@@ -95,6 +98,7 @@ def main():
                 args.reference_python,
                 Path(__file__),
                 args.checkpoint,
+                *(["--gguf", args.gguf] if args.gguf else []),
                 "--reference-output",
                 tmp,
                 "--steps",
@@ -102,8 +106,8 @@ def main():
             ],
             check=True,
         )
-        check(args.checkpoint, Path(tmp), ["cpu"], args.atol)
-        check(args.checkpoint, Path(tmp), args.mesh, args.atol)
+        check(args.gguf or args.checkpoint, Path(tmp), ["cpu"], args.atol)
+        check(args.gguf or args.checkpoint, Path(tmp), args.mesh, args.atol)
 
 
 if __name__ == "__main__":

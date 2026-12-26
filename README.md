@@ -6,7 +6,15 @@ A small tensor and automatic differentiation engine written in [Blood](https://g
 
 ## Development build
 
-Version 0.40 imports [Hugging Face checkpoints](docs/huggingface.md) for selected Llama and Qwen3 decoders. Version 0.39 added [tensor parallel inference](docs/tensor-parallel.md). Partition a model over CPU ranks or separate GPU adapters and inspect the collective and memory counters. Both features use Python 3.15+ and Blood ABI 13.
+Version 0.41 loads [local GGUF files](docs/gguf.md) with embedded byte-level BPE for selected Llama and Qwen3 models. Blood decodes ten GGML formats. CPU ranks keep quantized projections and vocabulary weights packed. GPU meshes expand them to FP32 by default, with optional INT4 or INT8 conversion at load time. Rebuild with Python 3.15+ and Blood ABI 14.
+
+```sh
+make inplace
+python3.15 -m mini_gpt.pretrained ./model.gguf --mesh cpu cpu cpu --prompt "The capital of France is" --tokens 8
+python3.15 -m mini_gpt.serve --gguf ./model.gguf --port 8000
+```
+
+Version 0.40 introduced [Hugging Face checkpoints](docs/huggingface.md) for selected Llama and Qwen3 decoders. Version 0.39 added [tensor parallel inference](docs/tensor-parallel.md). Partition a model over CPU ranks or separate GPU adapters and inspect the collective and memory counters.
 
 ```sh
 make inplace

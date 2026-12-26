@@ -1,0 +1,153 @@
+namespace hemera
+
+// GGML type IDs. Each pair gives values and bytes per independently
+// decodable block, including the scales stored inline with its codes.
+priv fn ggml_geometry(kind: u64) -> (u64, u64) fails { Error } {
+    match kind {
+        2 => (32u64, 18u64)
+        3 => (32u64, 20u64)
+        6 => (32u64, 22u64)
+        7 => (32u64, 24u64)
+        8 => (32u64, 34u64)
+        10 => (256u64, 84u64)
+        11 => (256u64, 110u64)
+        12 => (256u64, 144u64)
+        13 => (256u64, 176u64)
+        14 => (256u64, 210u64)
+        _ => fail Error.InvalidProgram
+    }
+}
+
+priv fn ggml_half(b: [u8], i: u64) -> f32 fails { Error } {
+    let value = std.f16.to_f32(std.f16.from_bits(b[i].to_u16() | (b[i + 1].to_u16() << 8)))
+    if !value.is_finite() { fail Error.PrecisionOverflow }
+    value
+}
+
+priv fn ggml_signed(byte: u8) -> f32 {
+    if byte < 128 { byte.to_f32() } else { byte.to_f32() - 256.0f32 }
+}
+
+priv fn ggml_field(byte: u8, shift: u64, mask: u64) -> u64 {
+    (byte.to_u64() >> shift) & mask
+}
+
+// Caller has validated the exact input and output lengths against geometry.
+priv fn ggml_block(kind: u64, b: [u8], mut out: [f32]) fails { Error } {
+    if kind <= 8 {
+        let d = ggml_half(b, 0)?
+        if kind == 8 {
+            for i in 0..32u64 { out[i] = d * ggml_signed(b[i + 2]) }
+            return
+        }
+        let affine = kind == 3 || kind == 7
+        let bias = if affine { ggml_half(b, 2)? } else { 0.0f32 }
+        let zero = if affine { 0.0f32 } else if kind >= 6 { 16.0f32 } else { 8.0f32 }
+        let codes = b.len() - 16
+        for i in 0..32u64 {
+            let q = ggml_field(b[codes + i % 16], 4 * (i / 16), 15)
+            if kind >= 6 { q += 16 * ggml_field(b[codes - 4 + i / 8], i % 8, 1) }
+            out[i] = d * (q.to_f32() - zero) + bias
+        }
+    } else if kind == 12 || kind == 13 {
+        // Eight groups of 32. Groups 4..7 borrow the two upper bits of
+        // the first eight scale/min bytes to form six-bit multipliers.
+        let d = ggml_half(b, 0)?
+        let m = ggml_half(b, 2)?
+        for g in 0..8u64 {
+            let scale = if g < 4 { b[4 + g].to_u64() & 63 } else {
+                (b[8 + g].to_u64() & 15) + 16 * (b[g].to_u64() >> 6)
+            }
+            let bias = if g < 4 { b[8 + g].to_u64() & 63 } else {
+                (b[8 + g].to_u64() >> 4) + 16 * (b[4 + g].to_u64() >> 6)
+            }
+            let start = b.len() - 128 + (g / 2) * 32
+            for j in 0..32u64 {
+                let q = ggml_field(b[start + j], 4 * (g % 2), 15)
+                if kind == 13 { q += 16 * ggml_field(b[16 + j], g, 1) }
+                out[g * 32 + j] = d * scale.to_f32() * q.to_f32() - m * bias.to_f32()
+            }
+        }
+    } else {
+        let d = ggml_half(b, if kind == 10 { 80u64 } else { b.len() - 2 })?
+        let m = if kind == 10 { ggml_half(b, 82)? } else { 0.0f32 }
+        for g in 0..16u64 {
+            let bias = if kind == 10 { m * (b[g] >> 4).to_f32() } else { 0.0f32 }
+            let scale = if kind == 10 { (b[g] & 15).to_f32() } else if kind == 11 {
+                let lo = ggml_field(b[96 + g % 8], (g / 8) * 4, 15)
+                let hi = ggml_field(b[104 + g % 4], (g / 4) * 2, 3)
+                (lo + 16 * hi).to_f32() - 32.0f32
+            } else { ggml_signed(b[192 + g]) }
+            for i in (16 * g)..(16 * g + 16) {
+                let pos = (i / 128) * 32 + i % 32
+                let shift = ((i / 32) % 4) * 2
+                let q = if kind == 10 { ggml_field(b[16 + pos], shift, 3).to_f32() }
+                else if kind == 11 {
+                    let lo = ggml_field(b[32 + pos], shift, 3)
+                    let high = ggml_field(b[i % 32], i / 32, 1)
+                    (lo + 4 * high).to_f32() - 4.0f32
+                } else {
+                    let lo = ggml_field(b[(i / 128) * 64 + i % 64], (i / 64) % 2 * 4, 15)
+                    let hi = ggml_field(b[128 + pos], shift, 3)
+                    (lo + 16 * hi).to_f32() - 32.0f32
+                }
+                out[i] = d * scale * q - bias
+            }
+        }
+    }
+}
+
+// Column partitions may start or finish in the middle of a quantization
+// block. Store whole boundary blocks and discard only the unwanted lanes.
+priv fn ggml_stride(kind: u64, skip: u64, cols: u64) -> u64 fails { Error } {
+    let (width, bytes) = ggml_geometry(kind)?
+    if skip >= width || cols == 0 || cols > MAX_ITEMS { fail Error.Shape }
+    ((skip + cols + width - 1) / width) * bytes
+}
+
+priv fn ggml_row(kind: u64, skip: u64, data: [u8], mut out: [f32]) fails { Error } {
+    let (width, bytes) = ggml_geometry(kind)?
+    let edge = [0.0f32; 256]
+    for j in 0..(data.len() / bytes) {
+        let block = data[j * bytes..(j + 1) * bytes]
+        let start = j * width
+        if start >= skip && start + width <= skip + out.len() {
+            ggml_block(kind, block, mut out[start - skip..start - skip + width])?
+        } else {
+            ggml_block(kind, block, mut edge[0..width])?
+            for i in 0..width {
+                if start + i >= skip && start + i < skip + out.len() {
+                    out[start + i - skip] = edge[i]
+                }
+            }
+        }
+    }
+}
+
+@export("hm_gguf_rows")
+pub fn gguf_rows(kind: u64, skip: u64, cols: u64, codes: [u8], mut out: [f32]) -> i32 {
+    try {
+        let stride = ggml_stride(kind, skip, cols)?
+        if out.len() == 0 || out.len() > MAX_ITEMS || out.len() % cols != 0 ||
+                codes.len() != (out.len() / cols) * stride { return 1 }
+        for i in 0..(out.len() / cols) {
+            ggml_row(kind, skip, codes[i * stride..(i + 1) * stride], mut out[i * cols..(i + 1) * cols])?
+        }
+        0
+    } catch { err => status(err) }
+}
+
+priv fn ggml_linear(x: Matrix, rows: u64, kind: u64, skip: u64, codes: [u8]) -> Matrix fails { Error } {
+    let cols = x.dims[1]
+    let stride = ggml_stride(kind, skip, cols)?
+    if rows > MAX_ITEMS || codes.len() != stride * rows { fail Error.Shape }
+    let result = zeros([x.dims[0], rows])?
+    let row = Vec.filled(cols, 0.0f32)
+    for i in 0..rows {
+        ggml_row(kind, skip, codes[i * stride..(i + 1) * stride], mut row.view_of_mut())?
+        for r in 0..x.dims[0] {
+            result.data[r * rows + i] = feature_dot(x.data, r * cols, row, 0, cols)
+        }
+    }
+    move result
+}

@@ -17,7 +17,7 @@ from .model import DEMO
 def load_model(args):
     if getattr(args, "hf", None):
         mesh = hm.DeviceMesh(args.mesh or [args.device or "cpu"])
-        imported = hm.from_pretrained(args.hf, mesh=mesh, dtype=args.format or "float32",
+        imported = hm.from_pretrained(args.hf, mesh=mesh, dtype=args.format,
                                       kv_dtype=args.kv_dtype, context_length=args.context_length)
         return imported, imported.tokenizer
     if args.run:
@@ -80,17 +80,17 @@ def main(argv=None):
     p.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
     p.add_argument("--no-share-prefix", dest="share_prefix", action="store_false")
     placement = p.add_mutually_exclusive_group()
-    placement.add_argument("--mesh", nargs="+", help="Tensor-parallel devices for --hf")
+    placement.add_argument("--mesh", nargs="+", help="Tensor-parallel devices for --hf or --gguf")
     placement.add_argument("--device", help="cpu, metal, webgpu, vulkan:N or nvidia:N")
     placement.add_argument("--backend", choices=("reference", "parallel", "accelerate"), default="reference")
     source = p.add_mutually_exclusive_group()
-    source.add_argument("--hf", type=Path, help="Local Hugging Face model directory")
-    p.add_argument("--context-length", type=int, help="Optional shorter HF context")
+    source.add_argument("--hf", "--gguf", type=Path, help="Local SafeTensors directory or GGUF file")
+    p.add_argument("--context-length", type=int, help="Optional shorter model context")
     source.add_argument("--base", type=Path, help="Byte-level dense or packed mini-GPT checkpoint")
     source.add_argument("--run", type=Path, help="Dense mini_gpt.pretrain output with a saved BPE tokenizer")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--adapter", type=Path, help="Byte-level LoRA or QLoRA run directory")
-    mode.add_argument("--format", choices=("int8", "int4", "nf4"), help="Pack a dense model at startup")
+    mode.add_argument("--format", choices=("int8", "int4", "nf4", "float32", "gguf"), help="Weight format at startup")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--batch-tokens", type=int, default=64)
     p.add_argument("--page-size", type=int, default=4)
@@ -102,10 +102,12 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not 0 <= args.port <= 65535:
         p.error("Expected port 0 to 65535")
+    if not args.hf and args.format in ("float32", "gguf"):
+        p.error("Explicit float32 or gguf requires --hf or --gguf")
     if args.hf and (args.adapter or args.format=="nf4" or args.backend!="reference"):
-        p.error("--hf supports dense, INT4 or INT8 with --device or --mesh")
+        p.error("--hf and --gguf require the reference backend without NF4 or adapters")
     if not args.hf and (args.mesh or args.context_length is not None):
-        p.error("--mesh and --context-length require --hf")
+        p.error("--mesh and --context-length require --hf or --gguf")
     if args.run and args.adapter:
         p.error("The byte-level adapter cannot be paired with a BPE run")
     try:

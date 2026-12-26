@@ -1,4 +1,4 @@
-"""Generate from a local Hugging Face checkpoint, or explicitly cache a public Hub model."""
+"""Generate from local GGUF or SafeTensors weights, or explicitly cache a public Hub model."""
 
 import argparse
 from contextlib import nullcontext
@@ -11,14 +11,14 @@ import hemera as hm
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("source", help="Checkpoint directory or public owner/model ID")
+    p.add_argument("source", help="GGUF file, SafeTensors directory or public owner/model ID")
     p.add_argument(
         "--download", action="store_true", help="Enable a first public Hub download into --cache-dir"
     )
     p.add_argument("--cache-dir", type=Path)
     p.add_argument("--revision", default="main")
     p.add_argument("--mesh", nargs="+", default=["cpu"])
-    p.add_argument("--format", choices=("float32", "int8", "int4"), default="float32")
+    p.add_argument("--format", choices=("gguf", "float32", "int8", "int4"))
     p.add_argument("--kv-dtype", choices=("float32", "float16"), default="float32")
     p.add_argument("--context-length", type=int)
     p.add_argument("--prompt", default="The capital of France is")
@@ -77,6 +77,7 @@ def main(argv=None):
                     first_token_seconds=first,
                     seconds=seconds,
                     prompt_tokens=len(ids),
+                    format=model.format,
                     weight_bytes=model.weight_bytes,
                     kv_bytes=cache.nbytes,
                     transfers=cache.transfers,

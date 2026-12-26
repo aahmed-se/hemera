@@ -45,18 +45,13 @@ def shard_map(index):
     return names
 
 
-@dataclass(frozen=True)
-class MappedWeight:
-    """An immutable logical weight. Byte offsets are relative to the pinned file."""
-
+class _WeightRows:
     shape: tuple[int, ...]
-    dtype: dtypes.DType
-    offset: int
-    end: int
-    _view: memoryview
 
     def read(self, start=0, stop=None, left=0, right=None):
-        """Materialize a checked rectangle as a contiguous FP32 tensor."""
+        raise NotImplementedError
+
+    def _window(self, start, stop, left, right):
         rows, cols = self.shape if len(self.shape) == 2 else (1, self.shape[0])
         stop = rows if stop is None else stop
         right = cols if right is None else right
@@ -64,17 +59,7 @@ class MappedWeight:
             0 <= start < stop <= rows and 0 <= left < right <= cols
         ):
             raise ValueError("Weight slice outside mapped dimensions")
-        shape = _shape((stop - start, right - left) if len(self.shape) == 2 else (right - left,))
-        raw = array(self.dtype.typecode)
-        size = self.dtype.itemsize
-        if left == 0 and right == cols:
-            raw.frombytes(self._view[self.offset + start * cols * size : self.offset + stop * cols * size])
-        else:
-            for i in range(start, stop):
-                base = self.offset + i * cols * size
-                raw.frombytes(self._view[base + left * size : base + right * size])
-        data = raw if self.dtype == dtypes.float32 else _native.unpack16(raw, self.dtype == dtypes.bfloat16)
-        return _leaf(shape, data)
+        return start, stop, left, right, cols
 
     def blocks(self, max_elements=_LIMIT):
         if type(max_elements) is not int or not 0 < max_elements <= _LIMIT:
@@ -88,7 +73,60 @@ class MappedWeight:
             yield i, self.read(i, min(i + step, rows))
 
 
-class MappedWeights(Mapping[str, MappedWeight]):
+@dataclass(frozen=True)
+class MappedWeight(_WeightRows):
+    """An immutable logical weight. Byte offsets are relative to the pinned file."""
+
+    shape: tuple[int, ...]
+    dtype: dtypes.DType
+    offset: int
+    end: int
+    _view: memoryview
+
+    def read(self, start=0, stop=None, left=0, right=None):
+        """Materialize a checked rectangle as a contiguous FP32 tensor."""
+        start, stop, left, right, cols = self._window(start, stop, left, right)
+        shape = _shape((stop - start, right - left) if len(self.shape) == 2 else (right - left,))
+        raw = array(self.dtype.typecode)
+        size = self.dtype.itemsize
+        if left == 0 and right == cols:
+            raw.frombytes(self._view[self.offset + start * cols * size : self.offset + stop * cols * size])
+        else:
+            for i in range(start, stop):
+                base = self.offset + i * cols * size
+                raw.frombytes(self._view[base + left * size : base + right * size])
+        data = raw if self.dtype == dtypes.float32 else _native.unpack16(raw, self.dtype == dtypes.bfloat16)
+        return _leaf(shape, data)
+
+
+class _MappedFiles[T](Mapping[str, T]):
+    _entries: dict[str, T]
+    _files: list
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __getitem__(self, key):
+        return self._entries[key]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        self._entries.clear()
+        for view, data in self._files:
+            view.release()
+            data.close()
+        self._files.clear()
+
+
+class MappedWeights(_MappedFiles[MappedWeight]):
     """Open a directory, index or single file. Views expire when the mapping closes."""
 
     def __init__(self, path):
@@ -129,25 +167,3 @@ class MappedWeights(Mapping[str, MappedWeight]):
         except BaseException:
             self.close()
             raise
-
-    def __len__(self):
-        return len(self._entries)
-
-    def __iter__(self):
-        return iter(self._entries)
-
-    def __getitem__(self, key):
-        return self._entries[key]
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-
-    def close(self):
-        self._entries.clear()
-        for view, data in self._files:
-            view.release()
-            data.close()
-        self._files.clear()
